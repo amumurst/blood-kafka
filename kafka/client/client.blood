@@ -332,3 +332,10 @@ fn Client.authenticate(mut c: Client, mut conn: Connection, sasl: Sasl) needs { 
         fail ClientError.Auth { reason: r.error_message ?? kafka.protocol.KafkaError { code: r.error_code }.name() }
     }
 }
+
+/// Records a broker address learned outside metadata (such as a group coordinator).
+pub fn Client.remember_broker(mut c: Client, node: i32, host: str, port: u16) {
+    if !c.brokers.contains(node) {
+        c.brokers.insert(node, BrokerAddress { host: host.clone(), port })
+    }
+}

@@ -131,3 +131,80 @@ test "broker: read_committed hides aborted transactions, read_uncommitted shows 
         assert all == want_all
     }
 }
+
+test "broker: a group member owns every partition, commits, and a successor resumes from the commit" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let group = "it-group-${std.sys.Clock.now()}"
+        let marker = "group-${std.sys.Clock.now()}"
+        let topics: Vec<str> = ["it-produce"]
+        let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics.clone())
+        let _ = g.poll(mut c)?
+        assert g.assignment().len() == 3
+        assert g.generation_id >= 1
+        let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("hello group") }]
+        let meta = c.produce(ProducerConfig {}, records)?
+        let seen = false
+        for _ in 0..20u64 {
+            for r in g.poll(mut c)? {
+                if text(r.key) == marker {
+                    seen = true
+                }
+            }
+            if seen {
+                break
+            }
+        }
+        assert seen
+        assert g.commit(mut c)? == .Stable
+        g.close(mut c)?
+
+        let next = GroupConsumer.new(GroupConfig { group_id: group }, ConsumerConfig { max_wait_ms: 200, reset: .Earliest }, topics)
+        let again = false
+        for _ in 0..3u64 {
+            for r in next.poll(mut c)? {
+                if text(r.key) == marker {
+                    again = true
+                }
+            }
+        }
+        assert !again
+        assert (next.consumer.position("it-produce", meta[0].partition) ?? -1) >= meta[0].offset + 1
+        next.close(mut c)?
+    }
+}
+
+// Mixed group with a Java member (tools/java-reference/group-member.scala) in the group named by
+// KAFKA_IT_MIXED_GROUP. Polls for KAFKA_IT_MIXED_SECONDS (default 20) and prints each assignment change.
+test "broker: shares a group with a Java consumer" {
+    provide { std.sys.Host } {
+        let .Some(group) = std.sys.Env.var("KAFKA_IT_MIXED_GROUP") else { return }
+        let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let topics: Vec<str> = ["it-produce"]
+        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval_ms: 1000 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
+        let start = std.sys.Clock.now()
+        let last: str = ""
+        let shared = false
+        while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+            let _ = g.poll(mut c)?
+            let now: Vec<str> = []
+            for p in g.assignment() {
+                now.push("${p.partition}")
+            }
+            now.sort()
+            let shown = std.text.join(now, ",")
+            if shown != last {
+                let _ = dbg("blood generation ${g.generation_id} assigned $shown")
+                last = shown
+            }
+            if now.len() > 0 && now.len() < 3 {
+                shared = true
+            }
+        }
+        g.close(mut c)?
+        assert shared
+    }
+}

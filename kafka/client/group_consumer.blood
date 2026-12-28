@@ -1,0 +1,346 @@
+/// A consumer in a consumer group (the classic protocol, eager rebalancing, range assignment).
+namespace kafka
+
+pub struct GroupConfig {
+    pub group_id: str
+    /// Static membership (`group.instance.id`): the member keeps its partitions across restarts.
+    pub group_instance_id: Option<str> = .None
+    pub session_timeout_ms: i32 = 45_000
+    pub rebalance_timeout_ms: i32 = 300_000
+    pub heartbeat_interval_ms: u64 = 3_000
+}
+
+/// What a commit or heartbeat tells the caller about group membership.
+@derive(Copy, Eq)
+pub enum Membership {
+    Stable
+    /// A rebalance started; the next `poll` rejoins. Positions not yet committed may be reprocessed elsewhere.
+    Rebalancing
+}
+
+pub struct GroupConsumer {
+    pub group: GroupConfig
+    pub consumer: Consumer
+    pub topics: Vec<str>
+    pub member_id: str = ""
+    pub generation_id: i32 = -1
+    priv coordinator: i32 = -1
+    priv joined: bool = false
+    priv last_heartbeat_ns: u64 = 0
+}
+
+pub fn GroupConsumer.new(move group: GroupConfig, move config: ConsumerConfig, move topics: Vec<str>) -> GroupConsumer {
+    GroupConsumer { group, consumer: Consumer.new(config), topics }
+}
+
+/// The partitions this member owns in the current generation.
+pub fn GroupConsumer.assignment(g: GroupConsumer) -> Vec<Position> {
+    g.consumer.positions.clone()
+}
+
+/// Joins the group if needed, heartbeats when due, and fetches. Call it more often than the session
+/// timeout: heartbeats are sent from here, so a gap longer than `session_timeout_ms` loses membership.
+pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+    if !g.joined {
+        g.join(mut c)?
+    } else if std.sys.Clock.now() - g.last_heartbeat_ns >= g.group.heartbeat_interval_ms * 1_000_000 {
+        if g.heartbeat(mut c)? == .Rebalancing {
+            g.join(mut c)?
+        }
+    }
+    g.consumer.poll(mut c)?
+}
+
+/// Commits the current positions (the offset of the next record to read) for every owned partition.
+pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    if !g.joined {
+        return .Rebalancing
+    }
+    let topics: Vec<kafka.protocol.OffsetCommitTopic> = []
+    for p in g.consumer.positions {
+        let .Some(offset) = p.offset else { continue }
+        let cp = kafka.protocol.OffsetCommitPartition { partition: p.partition, offset }
+        let placed = for t in mut topics {
+            if t.topic == p.topic {
+                t.partitions.push(cp.clone())
+                break true
+            }
+        } else { false }
+        if !placed {
+            topics.push(kafka.protocol.OffsetCommitTopic { topic: p.topic.clone(), partitions: [cp] })
+        }
+    }
+    if topics.is_empty() {
+        return .Stable
+    }
+    let req = kafka.protocol.OffsetCommitRequest {
+        group_id: g.group.group_id.clone(),
+        generation_id: g.generation_id,
+        member_id: g.member_id.clone(),
+        group_instance_id: g.group.group_instance_id.clone(),
+        topics,
+    }
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_offset_commit_request(id, c.config.client_id, req)
+    let body = g.call_coordinator(mut c, kafka.protocol.OFFSET_COMMIT, id, frame)?
+    let results = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("offset commit response", move e)
+    }
+    for r in results {
+        if r.error_code == kafka.protocol.NONE {
+            continue
+        }
+        if g.lost_membership(r.error_code) {
+            return .Rebalancing
+        }
+        fail ClientError.Broker { context: "commit ${r.topic}-${r.partition}", error: kafka.protocol.KafkaError { code: r.error_code }, message: .None }
+    }
+    .Stable
+}
+
+/// Leaves the group so its partitions are reassigned right away instead of after the session timeout.
+pub fn GroupConsumer.close(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    if !g.joined || g.group.group_instance_id.is_some() {
+        // Static members keep their partitions through restarts; leaving would trigger a rebalance.
+        return
+    }
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_leave_group_request(id, c.config.client_id, g.group.group_id, g.member_id, .None)
+    let body = g.call_coordinator(mut c, kafka.protocol.LEAVE_GROUP, id, frame)?
+    let _ = try { kafka.protocol.decode_leave_group_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("leave group response", move e)
+    }
+    g.joined = false
+    g.member_id = ""
+    g.generation_id = -1
+}
+
+/// Reacts to an error code that means this member must rejoin. Returns whether it did.
+fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
+    if code == kafka.protocol.REBALANCE_IN_PROGRESS {
+        g.joined = false
+        return true
+    }
+    if code == kafka.protocol.ILLEGAL_GENERATION || code == kafka.protocol.UNKNOWN_MEMBER_ID || code == kafka.protocol.FENCED_INSTANCE_ID {
+        g.joined = false
+        g.member_id = ""
+        g.generation_id = -1
+        return true
+    }
+    if code == kafka.protocol.NOT_COORDINATOR || code == kafka.protocol.COORDINATOR_NOT_AVAILABLE {
+        g.coordinator = -1
+        g.joined = false
+        return true
+    }
+    false
+}
+
+fn GroupConsumer.heartbeat(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_heartbeat_request(id, c.config.client_id, g.group.group_id, g.generation_id, g.member_id, g.group.group_instance_id)
+    let body = g.call_coordinator(mut c, kafka.protocol.HEARTBEAT, id, frame)?
+    let code = try { kafka.protocol.decode_heartbeat_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("heartbeat response", move e)
+    }
+    g.last_heartbeat_ns = std.sys.Clock.now()
+    if code == kafka.protocol.NONE {
+        return .Stable
+    }
+    if g.lost_membership(code) {
+        return .Rebalancing
+    }
+    fail ClientError.Broker { context: "heartbeat", error: kafka.protocol.KafkaError { code }, message: .None }
+}
+
+/// Sends to the coordinator, finding it first if needed. A connection failure forgets the coordinator.
+fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafka.protocol.Api, id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    if g.coordinator < 0 {
+        g.coordinator = c.find_coordinator(g.group.group_id)?
+    }
+    let r = try c.call(g.coordinator, api, id, frame)
+    match move r {
+        .Ok(body) => body
+        .Err(e) => {
+            g.coordinator = -1
+            fail e
+        }
+    }
+}
+
+/// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
+/// each assigned partition at the group's committed offset (or per the reset policy).
+fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+    c.ensure_topics(g.topics)?
+    let attempts: u32 = 0
+    loop {
+        attempts += 1
+        if attempts > 50 {
+            fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.REBALANCE_IN_PROGRESS }, message: .Some("gave up after 50 attempts") }
+        }
+        let join = g.send_join(mut c)?
+        if join.error_code == kafka.protocol.MEMBER_ID_REQUIRED {
+            // Brokers from 2.2 hand out the member id first and expect us to rejoin with it.
+            g.member_id = join.member_id.clone()
+            continue
+        }
+        if join.error_code != kafka.protocol.NONE {
+            let join_err = kafka.protocol.KafkaError { code: join.error_code }
+            if g.lost_membership(join.error_code) || join_err.is_retriable() {
+                std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64()))
+                continue
+            }
+            fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: join.error_code }, message: .None }
+        }
+        if join.protocol_name != RANGE {
+            fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.INCONSISTENT_GROUP_PROTOCOL }, message: .Some("group chose ${join.protocol_name}") }
+        }
+        g.member_id = join.member_id.clone()
+        g.generation_id = join.generation_id
+        let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(mut c, join)? } else { [] }
+        let sync = g.send_sync(mut c, assignments)?
+        if sync.error_code != kafka.protocol.NONE {
+            let sync_err = kafka.protocol.KafkaError { code: sync.error_code }
+            if g.lost_membership(sync.error_code) || sync_err.is_retriable() {
+                continue
+            }
+            fail ClientError.Broker { context: "sync group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: sync.error_code }, message: .None }
+        }
+        let assignment = try { kafka.protocol.decode_assignment(sync.assignment)? } catch {
+            e => fail decode_error("group assignment", move e)
+        }
+        g.take_assignment(mut c, assignment)?
+        g.joined = true
+        g.last_heartbeat_ns = std.sys.Clock.now()
+        break
+    }
+}
+
+fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.topics.clone() })
+    let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
+    let req = kafka.protocol.JoinGroupRequest {
+        group_id: g.group.group_id.clone(),
+        session_timeout_ms: g.group.session_timeout_ms,
+        rebalance_timeout_ms: g.group.rebalance_timeout_ms,
+        member_id: g.member_id.clone(),
+        group_instance_id: g.group.group_instance_id.clone(),
+        protocols,
+    }
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_join_group_request(id, c.config.client_id, req)
+    let body = g.call_coordinator(mut c, kafka.protocol.JOIN_GROUP, id, frame)?
+    try { kafka.protocol.decode_join_group_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("join group response", move e)
+    }
+}
+
+fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let req = kafka.protocol.SyncGroupRequest {
+        group_id: g.group.group_id.clone(),
+        generation_id: g.generation_id,
+        member_id: g.member_id.clone(),
+        group_instance_id: g.group.group_instance_id.clone(),
+        assignments,
+    }
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_sync_group_request(id, c.config.client_id, req)
+    let body = g.call_coordinator(mut c, kafka.protocol.SYNC_GROUP, id, frame)?
+    try { kafka.protocol.decode_sync_group_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("sync group response", move e)
+    }
+}
+
+/// As leader: decode every member's subscription and compute the range assignment.
+fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let members: Vec<MemberSubscription> = []
+    let all_topics: Vec<str> = []
+    for m in join.members {
+        let s = try { kafka.protocol.decode_subscription(m.metadata)? } catch {
+            e => fail decode_error("subscription of member ${m.member_id}", move e)
+        }
+        for t in s.topics {
+            if !all_topics.contains(t) {
+                all_topics.push(t.clone())
+            }
+        }
+        members.push(MemberSubscription { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), topics: s.topics.clone() })
+    }
+    c.refresh_metadata(all_topics)?
+    let counts: Vec<TopicPartitionCount> = []
+    for t in all_topics {
+        if c.topic(t) is .Some(info) {
+            counts.push(TopicPartitionCount { topic: t.clone(), partitions: info.partitions.len().to_u32() })
+        }
+    }
+    let out: Vec<kafka.protocol.SyncGroupAssignment> = []
+    for a in range_assign(members, counts) {
+        let bytes = kafka.protocol.encode_assignment(kafka.protocol.Assignment { partitions: a.partitions.clone() })
+        out.push(kafka.protocol.SyncGroupAssignment { member_id: a.member_id.clone(), assignment: bytes })
+    }
+    out
+}
+
+/// Replaces the consumer's partitions with `assignment`, starting each at its committed offset.
+fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment: kafka.protocol.Assignment) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    g.consumer.positions.clear()
+    if assignment.partitions.is_empty() {
+        return
+    }
+    let fetch: Vec<kafka.protocol.OffsetFetchTopic> = []
+    for tp in assignment.partitions {
+        fetch.push(kafka.protocol.OffsetFetchTopic { topic: tp.topic.clone(), partitions: tp.partitions.clone() })
+    }
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_offset_fetch_request(id, c.config.client_id, g.group.group_id, .Some(fetch))
+    let body = g.call_coordinator(mut c, kafka.protocol.OFFSET_FETCH, id, frame)?
+    let committed = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("offset fetch response", move e)
+    }
+    if committed.error_code != kafka.protocol.NONE {
+        fail ClientError.Broker { context: "fetch committed offsets", error: kafka.protocol.KafkaError { code: committed.error_code }, message: .None }
+    }
+    let reset: StartFrom = match g.consumer.config.reset {
+        .Latest => .Latest
+        _ => .Earliest
+    }
+    for tp in assignment.partitions {
+        let parts: Vec<i32> = []
+        for p in tp.partitions {
+            let offset = committed_offset(committed, tp.topic, p)
+            let start: StartFrom = if offset >= 0 { .Offset { offset } } else { reset }
+            let one: Vec<i32> = [p]
+            g.consumer.assign(mut c, tp.topic, .Some(one), start)?
+            parts.push(p)
+        }
+    }
+}
+
+fn committed_offset(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
+    for o in r.offsets {
+        if o.topic == topic && o.partition == partition && o.error_code == kafka.protocol.NONE {
+            return o.offset
+        }
+    }
+    -1
+}
+
+/// The coordinator of `group_id`, retrying while the coordinator is loading or unavailable.
+pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    for attempt in 0..20u64 {
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_find_coordinator_request(id, c.config.client_id, group_id, kafka.protocol.COORDINATOR_GROUP)
+        let body = c.call_any(kafka.protocol.FIND_COORDINATOR, id, frame)?
+        let r = try { kafka.protocol.decode_find_coordinator_response(mut kafka.wire.Decoder.new(body))? } catch {
+            e => fail decode_error("find coordinator response", move e)
+        }
+        if r.error_code == kafka.protocol.NONE {
+            c.remember_broker(r.node_id, r.host, r.port.to_u16())
+            return r.node_id
+        }
+        let err = kafka.protocol.KafkaError { code: r.error_code }
+        if !err.is_retriable() || attempt == 19 {
+            fail ClientError.Broker { context: "find coordinator for $group_id", error: err, message: r.error_message.clone() }
+        }
+    }
+    -1
+}

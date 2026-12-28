@@ -1,0 +1,56 @@
+namespace kafka
+
+fn assigned(a: [MemberAssignment], member: str, topic: str) -> Vec<i32> {
+    for m in a {
+        if m.member_id == member {
+            for tp in m.partitions {
+                if tp.topic == topic {
+                    return tp.partitions.clone()
+                }
+            }
+        }
+    }
+    []
+}
+
+// Expected assignment from the Java client's RangeAssignor (tools/java-reference/assignor.scala).
+test "range assignment matches the Java client, static members first" {
+    let both: Vec<str> = ["orders", "users"]
+    let orders_only: Vec<str> = ["orders"]
+    let members: Vec<MemberSubscription> = [
+        MemberSubscription { member_id: "m-b", group_instance_id: .None, topics: both.clone() },
+        MemberSubscription { member_id: "m-a", group_instance_id: .None, topics: both },
+        MemberSubscription { member_id: "s-1", group_instance_id: .Some("i-1"), topics: orders_only },
+    ]
+    let counts: Vec<TopicPartitionCount> = [
+        TopicPartitionCount { topic: "orders", partitions: 7 },
+        TopicPartitionCount { topic: "users", partitions: 2 },
+    ]
+    let a = range_assign(members, counts)
+    let s1: Vec<i32> = [0, 1, 2]
+    let ma_orders: Vec<i32> = [3, 4]
+    let mb_orders: Vec<i32> = [5, 6]
+    let ma_users: Vec<i32> = [0]
+    let mb_users: Vec<i32> = [1]
+    assert assigned(a, "s-1", "orders") == s1
+    assert assigned(a, "m-a", "orders") == ma_orders
+    assert assigned(a, "m-b", "orders") == mb_orders
+    assert assigned(a, "m-a", "users") == ma_users
+    assert assigned(a, "m-b", "users") == mb_users
+    assert assigned(a, "s-1", "users").is_empty()
+}
+
+test "more members than partitions leaves some members empty" {
+    let t: Vec<str> = ["orders"]
+    let members: Vec<MemberSubscription> = [
+        MemberSubscription { member_id: "a", group_instance_id: .None, topics: t.clone() },
+        MemberSubscription { member_id: "b", group_instance_id: .None, topics: t.clone() },
+        MemberSubscription { member_id: "c", group_instance_id: .None, topics: t },
+    ]
+    let counts: Vec<TopicPartitionCount> = [TopicPartitionCount { topic: "orders", partitions: 2 }]
+    let a = range_assign(members, counts)
+    assert a.len() == 3
+    assert assigned(a, "a", "orders").len() == 1
+    assert assigned(a, "b", "orders").len() == 1
+    assert assigned(a, "c", "orders").is_empty()
+}

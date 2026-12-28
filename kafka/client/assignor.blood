@@ -1,0 +1,84 @@
+/// The "range" partition assignor, matching the Java client's `RangeAssignor` (without rack awareness).
+namespace kafka
+
+pub const RANGE: str = "range"
+
+pub struct MemberSubscription {
+    pub member_id: str
+    pub group_instance_id: Option<str>
+    pub topics: Vec<str>
+}
+
+pub struct MemberAssignment {
+    pub member_id: str
+    pub partitions: Vec<kafka.protocol.TopicPartitions>
+}
+
+pub struct TopicPartitionCount {
+    pub topic: str
+    pub partitions: u32
+}
+
+/// Java's member order: static members (by instance id) first, then dynamic members by member id.
+fn member_order(a: MemberSubscription, b: MemberSubscription) -> Ordering {
+    match (a.group_instance_id, b.group_instance_id) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => a.member_id.cmp(b.member_id)
+    }
+}
+
+/// For each topic, its subscribers in member order split the partitions into contiguous ranges;
+/// the first `partitions % members` subscribers get one extra. Topics missing from `counts` are skipped.
+pub fn range_assign(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
+    let sorted = members.to_vec()
+    sorted.sort_by { a, b => member_order(a, b) }
+    let out: Vec<MemberAssignment> = []
+    for m in sorted {
+        out.push(MemberAssignment { member_id: m.member_id.clone(), partitions: [] })
+    }
+    let topics: Vec<str> = []
+    for m in sorted {
+        for t in m.topics {
+            if !topics.contains(t) {
+                topics.push(t.clone())
+            }
+        }
+    }
+    topics.sort()
+    for topic in topics {
+        let total: u32 = 0
+        for c in counts {
+            if c.topic == topic {
+                total = c.partitions
+            }
+        }
+        let subscribers: Vec<u64> = []
+        for i in 0..sorted.len() {
+            if sorted[i].topics.contains(topic) {
+                subscribers.push(i)
+            }
+        }
+        if total == 0 || subscribers.is_empty() {
+            continue
+        }
+        let n = subscribers.len().to_u32()
+        let per = total / n
+        let extra = total % n
+        for k in 0..subscribers.len() {
+            let ku = k.to_u32()
+            let start = per * ku + std.num.min(ku, extra)
+            let len = per + (if ku < extra { 1u32 } else { 0u32 })
+            if len == 0 {
+                continue
+            }
+            let ps: Vec<i32> = []
+            for p in start..(start + len) {
+                ps.push(p.to_i32())
+            }
+            out[subscribers[k]].partitions.push(kafka.protocol.TopicPartitions { topic: topic.clone(), partitions: ps })
+        }
+    }
+    out
+}
