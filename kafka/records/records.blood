@@ -60,6 +60,8 @@ pub struct BatchOptions {
     pub producer_epoch: i16 = -1
     pub base_sequence: i32 = -1
     pub transactional: bool = false
+    /// A transaction marker rather than user records (what a broker writes; clients never do).
+    pub control: bool = false
 }
 
 pub enum RecordsError {
@@ -106,7 +108,7 @@ pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fail
     e.i32(-1)
     e.i8(MAGIC_V2)
     e.u32(0)
-    let attrs: i16 = options.compression.code() | (if options.transactional { 16i16 } else { 0i16 })
+    let attrs: i16 = options.compression.code() | (if options.transactional { 16i16 } else { 0i16 }) | (if options.control { 32i16 } else { 0i16 })
     e.i16(attrs)
     let last_delta: i64 = if records.len() > 0 { records.len().to_i64() - 1 } else { 0 }
     e.i32(last_delta.to_i32())

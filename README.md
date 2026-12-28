@@ -153,10 +153,18 @@ test "a rebalance during a lease is seen, and the commit still lands" {
 - `drop_next(api)` drops the connection on the next request for that API.
 - `error_next(api, code)` answers the next one with an error code.
 - `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
+- `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it
+  and fences the producer.
 
-It can also tell you what happened: `committed`, `generation`, `requests`. The memory broker speaks exactly the
-API versions this client pins. It covers producing, fetching, offsets and consumer groups, but not transactions or
-admin requests yet. See `kafka/memory/broker_tests.blood`. (`std.sys.Net` and `std.sys.Poll` are provided only so
+It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`. The memory broker
+speaks exactly the API versions this client pins. It covers producing, fetching, offsets, consumer groups and
+transactions (fencing, commit and abort markers, offsets committed with the transaction, read_committed fetches),
+but not admin requests or sequence-number checks. See `kafka/memory/broker_tests.blood`.
+
+The transaction scenarios in `kafka/client/txn_it_tests.blood` are functions of a `Client`, run twice: against
+the memory broker in the unit run, and against a real broker under `--tag broker`. That keeps the memory broker
+honest. They use `check(ok, what)` rather than `assert`, because a failing `assert` outside a test block skips
+the `defer` that closes the producer. (`std.sys.Net` and `std.sys.Poll` are provided only so
 the layer can close a live link if one is ever handed to it; it opens no sockets.)
 
 ## Layout

@@ -91,15 +91,29 @@ test "txn broker: owned transactions hand the producer back after commit and abo
     provide { std.sys.Host, Network.Live } {
         let c = txn_client()?
         defer c.close()
-        let m = "owned-${std.sys.Clock.now()}"
-        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
-        let seen = owned_loop(mut c, p, m)
-        let want: Vec<str> = ["committed", "aborted", "committed"]
-        assert seen == want
-        let visible = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
-        let committed: Vec<str> = ["$m-0", "$m-2"]
-        assert visible == committed
+        scenario_owned_transactions_hand_the_producer_back(mut c)?
     }
+}
+
+test "memory: owned transactions hand the producer back after commit and abort" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_owned_transactions_hand_the_producer_back(mut c)?
+    }
+}
+
+/// The checks of "owned transactions hand the producer back after commit and abort", against whichever broker `c` talks to.
+fn scenario_owned_transactions_hand_the_producer_back(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let m = "owned-${std.sys.Clock.now()}"
+    let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
+    let seen = owned_loop(mut c, p, m)
+    let want: Vec<str> = ["committed", "aborted", "committed"]
+    check(seen == want, "scenario_owned_transactions_hand_the_producer_back #1")?
+    let visible = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+    let committed: Vec<str> = ["$m-0", "$m-2"]
+    check(visible == committed, "scenario_owned_transactions_hand_the_producer_back #2")?
 }
 
 @tag("it", "broker")
@@ -107,9 +121,23 @@ test "txn broker: a fenced owned transaction takes the producer away" {
     provide { std.sys.Host, Network.Live } {
         let c = txn_client()?
         defer c.close()
-        let m = "owned-fence-${std.sys.Clock.now()}"
-        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
-        assert fenced_outcome(mut c, p, m) == "fenced"
-        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty()
+        scenario_a_fenced_owned_transaction_takes_the(mut c)?
     }
+}
+
+test "memory: a fenced owned transaction takes the producer away" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_a_fenced_owned_transaction_takes_the(mut c)?
+    }
+}
+
+/// The checks of "a fenced owned transaction takes the producer away", against whichever broker `c` talks to.
+fn scenario_a_fenced_owned_transaction_takes_the(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let m = "owned-fence-${std.sys.Clock.now()}"
+    let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
+    check(fenced_outcome(mut c, p, m) == "fenced", "scenario_a_fenced_owned_transaction_takes_the #1")?
+    check(txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty(), "scenario_a_fenced_owned_transaction_takes_the #2")?
 }

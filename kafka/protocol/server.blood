@@ -351,12 +351,18 @@ fn distinct_topics(names: [str]) -> Vec<str> {
 
 /// Results for one topic are grouped together on the wire, in the order their topic first appears.
 pub fn encode_offset_commit_response(correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
+    encode_partition_errors(OFFSET_COMMIT, correlation_id, results)
+}
+
+/// throttle_time_ms, then the results grouped by topic: the body of OffsetCommit, TxnOffsetCommit and
+/// AddPartitionsToTxn responses.
+fn encode_partition_errors(api: Api, correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
     let names: Vec<str> = []
     for r in results {
         names.push(r.topic.clone())
     }
     let topics = distinct_topics(names)
-    let e = begin_response(OFFSET_COMMIT, correlation_id)
+    let e = begin_response(api, correlation_id)
     e.i32(0)
     e.compact_array_len(topics.len())
     for t in topics {
@@ -638,4 +644,107 @@ pub fn encode_init_producer_id_response(correlation_id: i32, r: InitProducerIdRe
     e.i16(r.producer_epoch)
     e.no_tagged_fields()
     finish_response(move e)
+}
+
+// ---------------------------------------------------------------- Transactions
+
+pub struct AddPartitionsToTxnRequest {
+    pub transactional_id: str
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub topics: Vec<TxnTopic>
+}
+
+pub fn decode_add_partitions_to_txn_request(mut d: kafka.wire.Decoder) -> AddPartitionsToTxnRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_string()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    let topics: Vec<TxnTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<i32> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            partitions.push(d.i32()?)
+        }
+        d.skip_tagged_fields()?
+        topics.push(TxnTopic { topic, partitions })
+    }
+    d.skip_tagged_fields()?
+    AddPartitionsToTxnRequest { transactional_id, producer_id, producer_epoch, topics }
+}
+
+pub fn encode_add_partitions_to_txn_response(correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
+    encode_partition_errors(ADD_PARTITIONS_TO_TXN, correlation_id, results)
+}
+
+pub struct AddOffsetsToTxnRequest {
+    pub transactional_id: str
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub group_id: str
+}
+
+pub fn decode_add_offsets_to_txn_request(mut d: kafka.wire.Decoder) -> AddOffsetsToTxnRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_string()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    let group_id = d.compact_string()?
+    d.skip_tagged_fields()?
+    AddOffsetsToTxnRequest { transactional_id, producer_id, producer_epoch, group_id }
+}
+
+pub struct EndTxnRequest {
+    pub transactional_id: str
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub committed: bool
+}
+
+pub fn decode_end_txn_request(mut d: kafka.wire.Decoder) -> EndTxnRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_string()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    let committed = d.bool()?
+    d.skip_tagged_fields()?
+    EndTxnRequest { transactional_id, producer_id, producer_epoch, committed }
+}
+
+/// An AddOffsetsToTxn or EndTxn response: throttle time and an error code.
+pub fn encode_txn_error_response(api: Api, correlation_id: i32, error_code: i16) -> Vec<u8> {
+    let e = begin_response(api, correlation_id)
+    e.i32(0)
+    e.i16(error_code)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub fn decode_txn_offset_commit_request(mut d: kafka.wire.Decoder) -> TxnOffsetCommitRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_string()?
+    let group_id = d.compact_string()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    let generation_id = d.i32()?
+    let member_id = d.compact_string()?
+    let group_instance_id = d.compact_nullable_string()?
+    let topics: Vec<OffsetCommitTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<OffsetCommitPartition> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let offset = d.i64()?
+            let leader_epoch = d.i32()?
+            let metadata = d.compact_nullable_string()?
+            d.skip_tagged_fields()?
+            partitions.push(OffsetCommitPartition { partition, offset, leader_epoch, metadata })
+        }
+        d.skip_tagged_fields()?
+        topics.push(OffsetCommitTopic { topic, partitions })
+    }
+    d.skip_tagged_fields()?
+    TxnOffsetCommitRequest { transactional_id, group_id, producer_id, producer_epoch, generation_id, member_id, group_instance_id, topics }
+}
+
+pub fn encode_txn_offset_commit_response(correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
+    encode_partition_errors(TXN_OFFSET_COMMIT, correlation_id, results)
 }

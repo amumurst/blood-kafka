@@ -204,3 +204,72 @@ test "memory: each delivery mode writes, and only fire-and-forget leaves offsets
         assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
     }
 }
+
+test "memory: a transaction the coordinator timed out is aborted, and its producer is fenced" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        let p = txn_producer(mut c, "timed-out")?
+        defer p.close(mut c)
+        let t = p.begin(mut c)?
+        let sent = try p.send(mut c, t, [txn_record(0, "late")])
+        let open = MemoryControl.transaction_open("timed-out")
+        MemoryControl.expire_transaction("timed-out")
+        let r = try p.commit(mut c, t)
+        assert sent.is_ok() && open
+        assert r is .Err(ClientError.Broker { .. })
+        assert p.state() == .Fenced
+        assert !MemoryControl.transaction_open("timed-out")
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "late")?.is_empty()
+        let all: Vec<str> = ["late"]
+        assert txn_values(mut c, kafka.protocol.READ_UNCOMMITTED, "late")? == all
+    }
+}
+
+test "memory: a commit the coordinator can't take yet is retried" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        let p = txn_producer(mut c, "retried")?
+        defer p.close(mut c)
+        MemoryControl.error_next(kafka.protocol.END_TXN.key, kafka.protocol.COORDINATOR_NOT_AVAILABLE)
+        p.transaction(mut c) { p, c, t =>
+            let _ = p.send(mut c, t, [txn_record(1, "retried")])?
+        }?
+        assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
+        let want: Vec<str> = ["retried"]
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "retried")? == want
+    }
+}
+
+test "memory: a member that expired mid-transaction can't commit its progress, so nothing commits" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [txn_record(0, "in")])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "ctp" }, ConsumerConfig { isolation_level: kafka.protocol.READ_COMMITTED }, [TXN_TOPIC])
+        defer g.close(mut c)
+        let p = txn_producer(mut c, "ctp-zombie")?
+        defer p.close(mut c)
+
+        let l = g.poll(mut c)?
+        let n = l.len()
+        let done = l.done()
+        // The session times out while the batch is being processed.
+        MemoryControl.expire_members("ctp")
+        let r = try p.transaction(mut c) { p, c, t =>
+            let _ = p.send(mut c, t, [txn_record(1, "out")])?
+            p.send_progress(mut c, t, g, done)?
+        }
+        // The rejoin delivers the input again, to whichever member owns the partition then.
+        let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }
+        assert n == 1
+        assert r is .Err(ClientError.Broker { .. })
+        assert MemoryControl.committed("ctp", TXN_TOPIC, 0) == -1
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "out")?.is_empty()
+        assert !MemoryControl.transaction_open("ctp-zombie")
+    }
+}

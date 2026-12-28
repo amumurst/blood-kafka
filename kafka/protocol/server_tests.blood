@@ -477,3 +477,64 @@ test "server: InitProducerId round trip" {
     assert r.producer_id == 1000
     assert r.producer_epoch == 3
 }
+
+test "server: AddPartitionsToTxn round trip" {
+    let topics: Vec<TxnTopic> = [TxnTopic { topic: "a", partitions: [0, 2] }, TxnTopic { topic: "b", partitions: [1] }]
+    let body = frame_body(encode_add_partitions_to_txn_request(11, "app", "tx", 42, 3, topics))?
+    let d = kafka.wire.Decoder.new(body)
+    assert check_header(decode_request_header(mut d)?, ADD_PARTITIONS_TO_TXN, 11)
+    let r = decode_add_partitions_to_txn_request(mut d)?
+    assert d.is_empty()
+    assert r.transactional_id == "tx" && r.producer_id == 42 && r.producer_epoch == 3
+    assert r.topics.len() == 2 && r.topics[0].partitions == [0, 2] && r.topics[1].topic == "b"
+
+    let results: Vec<PartitionError> = [
+        PartitionError { topic: "a", partition: 0, error_code: NONE },
+        PartitionError { topic: "b", partition: 1, error_code: PRODUCER_FENCED },
+        PartitionError { topic: "a", partition: 2, error_code: NONE },
+    ]
+    let rd = kafka.wire.Decoder.new(frame_body(encode_add_partitions_to_txn_response(11, results))?)
+    assert read_response_header(mut rd, ADD_PARTITIONS_TO_TXN)? == 11
+    let back = decode_add_partitions_to_txn_response(mut rd)?
+    assert rd.is_empty()
+    assert back.len() == 3 && back[1].topic == "a" && back[1].partition == 2 && back[2].error_code == PRODUCER_FENCED
+}
+
+test "server: AddOffsetsToTxn and EndTxn round trip" {
+    let d = kafka.wire.Decoder.new(frame_body(encode_add_offsets_to_txn_request(12, "app", "tx", 42, 3, "g"))?)
+    assert check_header(decode_request_header(mut d)?, ADD_OFFSETS_TO_TXN, 12)
+    let a = decode_add_offsets_to_txn_request(mut d)?
+    assert d.is_empty()
+    assert a.transactional_id == "tx" && a.producer_id == 42 && a.producer_epoch == 3 && a.group_id == "g"
+
+    let e = kafka.wire.Decoder.new(frame_body(encode_end_txn_request(13, "app", "tx", 42, 3, true))?)
+    assert check_header(decode_request_header(mut e)?, END_TXN, 13)
+    let end = decode_end_txn_request(mut e)?
+    assert e.is_empty()
+    assert end.committed && end.producer_epoch == 3
+
+    let rd = kafka.wire.Decoder.new(frame_body(encode_txn_error_response(END_TXN, 13, INVALID_PRODUCER_EPOCH))?)
+    assert read_response_header(mut rd, END_TXN)? == 13
+    assert decode_txn_error_response(mut rd)? == INVALID_PRODUCER_EPOCH
+    assert rd.is_empty()
+}
+
+test "server: TxnOffsetCommit round trip" {
+    let req = TxnOffsetCommitRequest {
+        transactional_id: "tx", group_id: "g", producer_id: 42, producer_epoch: 3, generation_id: 7, member_id: "m-1",
+        topics: [OffsetCommitTopic { topic: "a", partitions: [OffsetCommitPartition { partition: 1, offset: 99 }] }],
+    }
+    let d = kafka.wire.Decoder.new(frame_body(encode_txn_offset_commit_request(14, "app", req))?)
+    assert check_header(decode_request_header(mut d)?, TXN_OFFSET_COMMIT, 14)
+    let r = decode_txn_offset_commit_request(mut d)?
+    assert d.is_empty()
+    assert r.group_id == "g" && r.generation_id == 7 && r.member_id == "m-1" && r.group_instance_id.is_none()
+    assert r.topics[0].partitions[0].offset == 99
+
+    let results: Vec<PartitionError> = [PartitionError { topic: "a", partition: 1, error_code: NONE }]
+    let rd = kafka.wire.Decoder.new(frame_body(encode_txn_offset_commit_response(14, results))?)
+    assert read_response_header(mut rd, TXN_OFFSET_COMMIT)? == 14
+    let back = decode_offset_commit_response(mut rd)?
+    assert rd.is_empty()
+    assert back.len() == 1 && back[0].partition == 1
+}
