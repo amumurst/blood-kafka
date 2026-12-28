@@ -13,7 +13,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   acks 0/1/all, all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
   `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
-  abort, consume-transform-produce with `send_group_offsets`).
+  abort, consume-transform-produce with `send_group_offsets`), with the transaction as a linear token (see below).
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
@@ -60,12 +60,43 @@ loop {
 | Committing progress from an older lease or generation | Refused at runtime with `.Stale` or `.Rebalancing` |
 
 Other things to know:
-- **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`, or
-  pass it to a transaction with `TransactionalProducer.send_group_offsets`.
+- **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`.
+  `retry` hands progress back as undone, and its records are fetched again. For transactions, see below.
 - **Long-running batches:** call `lease.keep_alive(mut c)` to heartbeat while processing. It returns `.Rebalancing`
   once the group starts moving: finish up and commit before `rebalance_timeout_ms`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
   client.
+
+## Transactions
+
+A transaction is a linear `Txn` token. `send` and `send_offsets` require it, and only `commit` or `abort` take
+it back. The usual form is the scope, which commits when the body returns and aborts when it fails:
+
+```blood
+let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "orders-enricher" })?
+defer p.close(mut c)
+let lease = g.poll(mut c)?
+let enriched = enrich(lease.records.view_of())
+let done = lease.done()                         // linear: no `?` until it's handed back
+let r = try p.transaction(mut c) { p, c, t =>
+    let _ = p.send(mut c, t, enriched)?
+    p.send_progress(mut c, t, g, done)?         // the consumer's offsets, committed atomically with the records
+}
+let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }   // aborted: the input comes back
+```
+
+| Mistake | What happens |
+|---|---|
+| Sending before `init`, or outside a transaction | Compile error: `send` needs a `Txn`, and only an initialised producer hands one out |
+| Leaving a transaction open, including through `?` | Compile error (`linear_not_consumed`) |
+| Committing or aborting twice | Compile error (`use_after_move`) |
+| Ending the transaction inside the scope's body | Compile error: the body only gets a view of the `Txn` |
+| Forgetting `close` | Compile error; `close` aborts a failed transaction |
+| `?` between finishing a lease and the transaction's outcome | Compile error: `accept` the progress after a commit, `retry` it after an abort |
+| A token from another producer or transaction | Refused at runtime |
+
+After a failed transaction the next `begin` aborts what's left of it, by bumping the epoch. If another instance
+fences the producer, every later `begin` fails.
 
 ## Layout
 

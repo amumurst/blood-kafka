@@ -201,24 +201,8 @@ pub fn GroupConsumer.accept(mut g: GroupConsumer, move p: Processed) -> Progress
     g.settled = true
     g.live.merge(live)
     let done = std.num.min(count, g.leased.len())
-    for i in 0..done {
-        let r = g.leased[i]
-        g.record_processed(r.topic, r.partition, r.offset + 1)
-    }
-    // A partition whose fetched records are all processed commits its fetch position instead, which
-    // also covers the transaction markers and aborted batches after its last record: no phantom lag.
-    let last_topic = ""
-    let last_partition: i32 = -1
-    for i in 0..done {
-        let r = g.leased[i]
-        if r.topic == last_topic && r.partition == last_partition {
-            continue
-        }
-        last_topic = r.topic.clone()
-        last_partition = r.partition
-        if g.all_processed(r.topic, r.partition, done) && g.consumer.position(r.topic, r.partition) is .Some(pos) {
-            g.record_processed(r.topic, r.partition, pos)
-        }
+    for o in g.progress_offsets(done) {
+        g.record_processed(o.topic, o.partition, o.offset)
     }
     g.rewind(done)
     g.leased.clear()
@@ -228,6 +212,77 @@ pub fn GroupConsumer.accept(mut g: GroupConsumer, move p: Processed) -> Progress
     }
     .Recorded
 }
+
+/// Hands progress back as undone: none of its records count as processed, and all of them are fetched
+/// again. For when the work they fed was rolled back, such as an aborted transaction.
+pub fn GroupConsumer.retry(mut g: GroupConsumer, move p: Processed) -> Progress {
+    let Processed { seq, count, live } = p
+    let _ = count
+    if seq != g.seq || g.settled {
+        return .Stale
+    }
+    g.settled = true
+    g.live.merge(live)
+    g.rewind(0)
+    g.leased.clear()
+    g.adopt_liveness()
+    if g.live.generation_id < 0 {
+        return .Lost
+    }
+    .Recorded
+}
+
+/// The offsets `accept` would record for `p` on top of those already accepted, without recording them.
+/// `.None` if `p` is stale.
+fn GroupConsumer.offsets_with(g: GroupConsumer, p: Processed) -> Option<Vec<PartitionOffset>> {
+    if p.seq != g.seq || g.settled {
+        return .None
+    }
+    let out = g.processed.clone()
+    for o in g.progress_offsets(std.num.min(p.count, g.leased.len())) {
+        let merged = for e in mut out {
+            if e.topic == o.topic && e.partition == o.partition {
+                if o.offset > e.offset {
+                    e.offset = o.offset
+                }
+                break true
+            }
+        } else { false }
+        if !merged {
+            out.push(o.clone())
+        }
+    }
+    .Some(out)
+}
+
+/// Per partition, the offset to commit once `leased[..done]` is processed: after its last processed
+/// record, or its fetch position when nothing of it is left. The fetch position also covers the
+/// transaction markers and aborted batches after its last record, so the group shows no phantom lag.
+fn GroupConsumer.progress_offsets(g: GroupConsumer, done: u64) -> Vec<PartitionOffset> {
+    let out: Vec<PartitionOffset> = []
+    for i in 0..done {
+        let r = g.leased[i]
+        let next = r.offset + 1
+        let known = for o in mut out {
+            if o.topic == r.topic && o.partition == r.partition {
+                if next > o.offset {
+                    o.offset = next
+                }
+                break true
+            }
+        } else { false }
+        if !known {
+            out.push(PartitionOffset { topic: r.topic.clone(), partition: r.partition, offset: next })
+        }
+    }
+    for o in mut out {
+        if g.all_processed(o.topic, o.partition, done) && g.consumer.position(o.topic, o.partition) is .Some(pos) && pos > o.offset {
+            o.offset = pos
+        }
+    }
+    out
+}
+
 
 /// Commits the accepted offsets. During a rebalance this still commits with the current generation, which
 /// the coordinator accepts until the group moves on: the records you finished stay finished.
@@ -296,13 +351,13 @@ pub fn GroupConsumer.seek(mut g: GroupConsumer, topic: str, partition: i32, offs
 }
 
 /// Leaves the group so its partitions are reassigned right away instead of after the session timeout.
-/// Best effort: if the coordinator can't be reached the session times out instead. Commit first:
-/// accepted offsets aren't committed here.
-pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
-    // Unreachable coordinator: the session times out and the partitions move on anyway.
-    try { g.leave(mut c)? } catch { _ => {} }
+/// Best effort: returns the error if leaving failed, and the session then times out instead. Commit
+/// first: accepted offsets aren't committed here.
+pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) -> Option<ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let left = try g.leave(mut c)
     let GroupConsumer { group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted } = g
     let _ = (group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted)
+    left.err()
 }
 
 /// The number of records lent.
