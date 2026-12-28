@@ -1,0 +1,31 @@
+/// InitProducerId (key 22) v4: a producer id and epoch for idempotent (or transactional) producing.
+namespace kafka.protocol
+
+@derive(Copy)
+pub struct InitProducerIdResponse {
+    pub throttle_time_ms: i32
+    pub error_code: i16
+    pub producer_id: i64
+    pub producer_epoch: i16
+}
+
+/// `transactional_id: .None` asks for an idempotent producer. `producer_id`/`producer_epoch` are the
+/// current ones when bumping the epoch, else -1.
+pub fn encode_init_producer_id_request(correlation_id: i32, client_id: str, transactional_id: Option<str>, transaction_timeout_ms: i32, producer_id: i64, producer_epoch: i16) -> Vec<u8> {
+    let e = begin_request(INIT_PRODUCER_ID, correlation_id, client_id)
+    e.compact_nullable_string(transactional_id)
+    e.i32(transaction_timeout_ms)
+    e.i64(producer_id)
+    e.i16(producer_epoch)
+    e.no_tagged_fields()
+    finish_request(move e)
+}
+
+pub fn decode_init_producer_id_response(mut d: kafka.wire.Decoder) -> InitProducerIdResponse fails { kafka.wire.WireError } {
+    let throttle_time_ms = d.i32()?
+    let error_code = d.i16()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    d.skip_tagged_fields()?
+    InitProducerIdResponse { throttle_time_ms, error_code, producer_id, producer_epoch }
+}

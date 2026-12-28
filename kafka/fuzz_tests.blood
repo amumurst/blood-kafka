@@ -19,6 +19,7 @@ fn decode_everything(bytes: [u8]) -> bool {
     let _ = try kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(bytes))
     let _ = try kafka.protocol.decode_create_topics_response(mut kafka.wire.Decoder.new(bytes))
     let _ = try kafka.protocol.decode_delete_topics_response(mut kafka.wire.Decoder.new(bytes))
+    let _ = try kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(bytes))
     let _ = try kafka.protocol.decode_subscription(bytes)
     let _ = try kafka.protocol.decode_assignment(bytes)
     true

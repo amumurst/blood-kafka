@@ -208,3 +208,67 @@ test "broker: shares a group with a Java consumer" {
         assert shared
     }
 }
+
+/// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
+fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let node = c.leader(topic, partition)?
+    let id = c.correlation_id()
+    let req = kafka.protocol.FetchRequest {
+        max_wait_ms: 100,
+        topics: [kafka.protocol.FetchTopic { topic: topic.clone(), partitions: [kafka.protocol.FetchPartition { partition, fetch_offset: offset }] }],
+    }
+    let body = c.call(node, kafka.protocol.FETCH, id, kafka.protocol.encode_fetch_request(id, c.config.client_id, req))?
+    let r = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(body))? } catch { e => fail decode_error("fetch", move e) }
+    try { kafka.records.decode_batches(r.topics[0].partitions[0].records)? } catch { e => fail ClientError.Records { error: e } }
+}
+
+test "broker: an idempotent producer numbers its batches per partition" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        let first = p.send(mut c, [
+            ProducerRecord { topic: "it-produce", partition: .Some(2), value: bytes("i1") },
+            ProducerRecord { topic: "it-produce", partition: .Some(2), value: bytes("i2") },
+            ProducerRecord { topic: "it-produce", partition: .Some(2), value: bytes("i3") },
+        ])?
+        let second = p.send(mut c, [ProducerRecord { topic: "it-produce", partition: .Some(2), value: bytes("i4") }])?
+        assert p.producer_id() >= 0
+        let batches = raw_batches(mut c, "it-produce", 2, first[0].offset)?
+        let mine: Vec<kafka.records.RecordBatch> = []
+        for b in batches {
+            if b.producer_id == p.producer_id() {
+                mine.push(b.clone())
+            }
+        }
+        assert mine.len() == 2
+        assert mine[0].base_sequence == 0
+        assert mine[0].records.len() == 3
+        assert mine[1].base_sequence == 3
+        assert mine[1].base_offset == second[0].offset
+    }
+}
+
+test "broker: a resent idempotent batch is not written twice" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let identity = c.init_producer_id()?
+        let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-produce", partition: .Some(1), value: bytes("once") }]
+        // Both sends start from the same sequences, as a retry after a lost response does.
+        let sequences: Map<str, i32> = Map.new()
+        let again = sequences.clone()
+        let first = c.produce_as(ProducerConfig {}, records, identity, mut sequences)?
+        let second = c.produce_as(ProducerConfig {}, records, identity, mut again)?
+        let _ = dbg("first ${first[0].offset}, resent ${second[0].offset}")
+        assert second[0].offset == first[0].offset || second[0].offset == -1
+        let batches = raw_batches(mut c, "it-produce", 1, first[0].offset)?
+        let mine: Vec<kafka.records.RecordBatch> = []
+        for b in batches {
+            if b.producer_id == identity.producer_id {
+                mine.push(b.clone())
+            }
+        }
+        assert mine.len() == 1
+    }
+}

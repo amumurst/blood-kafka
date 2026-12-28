@@ -1,0 +1,31 @@
+namespace kafka
+
+test "sequences continue per partition and wrap after i32.MAX" {
+    let batches: Vec<PartitionBatch> = [
+        PartitionBatch { topic: "a", partition: 0, indices: [0, 1, 2] },
+        PartitionBatch { topic: "a", partition: 1, indices: [3] },
+    ]
+    let sequences: Map<str, i32> = Map.new()
+    assign_sequences(mut batches, mut sequences)
+    assert batches[0].base_sequence == 0
+    assert batches[1].base_sequence == 0
+    let next: Vec<PartitionBatch> = [PartitionBatch { topic: "a", partition: 0, indices: [0, 1] }]
+    assign_sequences(mut next, mut sequences)
+    assert next[0].base_sequence == 3
+    sequences.insert(sequence_key("b", 0), std.i32.MAX - 1)
+    let wrapping: Vec<PartitionBatch> = [PartitionBatch { topic: "b", partition: 0, indices: [0, 1, 2] }]
+    assign_sequences(mut wrapping, mut sequences)
+    assert wrapping[0].base_sequence == std.i32.MAX - 1
+    assert (sequences.get(sequence_key("b", 0)) ?? -1) == 1
+}
+
+test "an idempotent producer needs acks = all" {
+    // Fails before any network use, so no broker is needed.
+    provide { std.sys.Host } {
+        let c = Client { config: ClientConfig { bootstrap: [] }, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), next_id: 1, controller: -1 }
+        defer c.close()
+        let p = Producer.new(ProducerConfig { acks: 1 })
+        let r = try p.send(mut c, [ProducerRecord { topic: "t" }])
+        assert r is .Err(ClientError.Config { .. })
+    }
+}

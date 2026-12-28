@@ -159,3 +159,7 @@ def out(name: String, a: Array[Byte]) = println(s"$name ${hex(a)}")
   deleted.add(new DeleteTopicsResponseData.DeletableTopicResult().setName("gone")
     .setTopicId(org.apache.kafka.common.Uuid.ZERO_UUID).setErrorCode(3).setErrorMessage("unknown"))
   out("delete_topics_resp", ser(new DeleteTopicsResponseData().setThrottleTimeMs(0).setResponses(deleted), 6))
+
+@main def producerId(): Unit =
+  out("init_pid_req", req(22, 4, 13, new InitProducerIdRequestData().setTransactionalId(null).setTransactionTimeoutMs(2147483647).setProducerId(-1L).setProducerEpoch(-1)))
+  out("init_pid_resp", ser(new InitProducerIdResponseData().setThrottleTimeMs(0).setErrorCode(0).setProducerId(4242L).setProducerEpoch(3), 4))

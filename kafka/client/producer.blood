@@ -18,6 +18,9 @@ pub struct ProducerConfig {
     pub acks: i16 = -1
     pub compression: kafka.records.Compression = .None
     pub request_timeout_ms: i32 = 30_000
+    /// Give each batch a producer id and sequence number so the broker drops duplicates from retries.
+    /// Needs `acks = -1`. Only `Producer` keeps the state this takes; `Client.produce` ignores it.
+    pub idempotent: bool = true
 }
 
 @derive(Copy, Eq)
@@ -33,12 +36,26 @@ struct PartitionBatch {
     topic: str
     partition: i32
     indices: Vec<u64>
+    /// The idempotent sequence of the batch's first record, or -1. A retry resends the same one.
+    base_sequence: i32 = -1
+}
+
+/// The producer id and epoch batches are written with, or -1 for none.
+@derive(Copy)
+struct ProducerIdentity {
+    producer_id: i64
+    epoch: i16
 }
 
 /// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
 /// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
 /// metadata refresh, up to `client.config.retries` times.
 pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let sequences: Map<str, i32> = Map.new()
+    c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences)?
+}
+
+fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -57,12 +74,15 @@ pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerR
     }
 
     let batches = c.partition_records(records, std.sys.Clock.now())?
+    if identity.producer_id >= 0 {
+        assign_sequences(mut batches, mut sequences)
+    }
     let attempt: u32 = 0
     loop {
         let failed: Vec<PartitionBatch> = []
         let last_error: Option<ClientError> = .None
         for node in leaders_of(mut c, batches)? {
-            let sent = try c.produce_to(node, config, records, timestamps, batches, mut results)
+            let sent = try c.produce_to(node, config, identity, records, timestamps, batches, mut results)
             match move sent {
                 .Ok(retry) => {
                     for b in move retry {
@@ -75,7 +95,7 @@ pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerR
                     }
                     for b in batches {
                         if (c.leader(b.topic, b.partition) ?? -1) == node {
-                            failed.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone() })
+                            failed.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone(), base_sequence: b.base_sequence })
                         }
                     }
                     last_error = .Some(e)
@@ -164,6 +184,7 @@ fn Client.produce_to(
     mut c: Client,
     node: i32,
     config: ProducerConfig,
+    identity: ProducerIdentity,
     records: [ProducerRecord],
     timestamps: [i64],
     batches: [PartitionBatch],
@@ -182,7 +203,7 @@ fn Client.produce_to(
             let r = records[i]
             rs.push(kafka.records.NewRecord { timestamp: timestamps[i], key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
         }
-        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression })? } catch {
+        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence })? } catch {
             e => fail ClientError.Records { error: e }
         }
         let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
@@ -221,10 +242,17 @@ fn Client.produce_to(
         let .Some(p) = find_partition_response(resp, b.topic, b.partition) else {
             fail ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } }
         }
+        if p.error_code == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {
+            // Written by an earlier attempt whose response was lost; the broker no longer knows where.
+            for i in b.indices {
+                results.items.set(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
+            }
+            continue
+        }
         if p.error_code != kafka.protocol.NONE {
             let err = kafka.protocol.KafkaError { code: p.error_code }
             if err.is_retriable() {
-                retry.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone() })
+                retry.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone(), base_sequence: b.base_sequence })
                 continue
             }
             fail ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
@@ -249,4 +277,83 @@ fn find_partition_response(r: kafka.protocol.ProduceResponse, topic: str, partit
         }
     }
     .None
+}
+
+fn sequence_key(topic: str, partition: i32) -> str {
+    "$topic/$partition"
+}
+
+/// Gives each batch the next sequence of its partition. Sequences wrap from `i32.MAX` to 0.
+fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i32>) {
+    for b in mut batches {
+        let key = sequence_key(b.topic, b.partition)
+        let next = sequences.get(key) ?? 0
+        b.base_sequence = next
+        let after = next.to_i64() + b.indices.len().to_i64()
+        sequences.insert(key, (after % (std.i32.MAX.to_i64() + 1)).to_i32())
+    }
+}
+
+/// A producer that keeps its idempotence state (producer id, epoch and per-partition sequences)
+/// between sends, so that retries, including those after a lost response, never write a record twice.
+pub struct Producer {
+    pub config: ProducerConfig
+    priv identity: ProducerIdentity
+    priv sequences: Map<str, i32>
+}
+
+pub fn Producer.new(config: ProducerConfig) -> Producer {
+    Producer { config, identity: ProducerIdentity { producer_id: -1, epoch: -1 }, sequences: Map.new() }
+}
+
+/// The producer id from the broker, or -1 before the first idempotent send.
+pub fn Producer.producer_id(p: Producer) -> i64 {
+    p.identity.producer_id
+}
+
+/// Writes `records` like `Client.produce`. After a failed send the producer starts over with a new
+/// producer id, because the failure may have left a gap in a partition's sequence numbers.
+pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    if !p.config.idempotent {
+        let none: Map<str, i32> = Map.new()
+        return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none)?
+    }
+    if p.config.acks != -1 {
+        fail ClientError.Config { error: ConfigError { reason: "an idempotent producer needs acks = -1 (all)" } }
+    }
+    if p.identity.producer_id < 0 {
+        p.identity = c.init_producer_id()?
+        p.sequences = Map.new()
+    }
+    let sent = try c.produce_as(p.config, records, p.identity, mut p.sequences)
+    match move sent {
+        .Ok(metadata) => metadata
+        .Err(e) => {
+            p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
+            p.sequences = Map.new()
+            fail e
+        }
+    }
+}
+
+/// Asks any broker for a new idempotent producer id, retrying while the broker isn't ready.
+fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_init_producer_id_request(id, c.config.client_id, .None, std.i32.MAX, -1, -1)
+        let body = c.call_any(kafka.protocol.INIT_PRODUCER_ID, id, frame)?
+        let r = try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(body))? } catch {
+            e => fail decode_error("init producer id response", move e)
+        }
+        if r.error_code == kafka.protocol.NONE {
+            return ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch }
+        }
+        let err = kafka.protocol.KafkaError { code: r.error_code }
+        if !err.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "init producer id", error: err, message: .None }
+        }
+        attempt += 1
+        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+    }
 }

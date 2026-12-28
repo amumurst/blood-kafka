@@ -27,6 +27,7 @@ pub const SASL_HANDSHAKE: Api = Api { key: 17, version: 1, flexible: false }
 pub const API_VERSIONS: Api = Api { key: 18, version: 3 }
 pub const CREATE_TOPICS: Api = Api { key: 19, version: 7 }
 pub const DELETE_TOPICS: Api = Api { key: 20, version: 6 }
+pub const INIT_PRODUCER_ID: Api = Api { key: 22, version: 4 }
 pub const SASL_AUTHENTICATE: Api = Api { key: 36, version: 2 }
 
 /// Starts a size-prefixed request with header v2 (v1 for a non-flexible API). Write the body, then call `finish_request`.

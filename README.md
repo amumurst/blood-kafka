@@ -11,6 +11,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Kafka **2.8 or newer**. Each API is pinned to one flexible protocol version (see `kafka/protocol/header.blood`).
 - Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh,
   acks 0/1/all, all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
+  `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
@@ -20,7 +21,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, SCRAM, idempotent/transactional producing, background heartbeats (heartbeats are
+Not yet: TLS 1.2, mutual TLS, SCRAM, transactional producing, background heartbeats (heartbeats are
 sent from `poll`).
 
 ## Layout

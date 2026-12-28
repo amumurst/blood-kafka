@@ -43,3 +43,13 @@ test "DeleteTopics v6 matches Java" {
     assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
     assert r[1].error_message == .Some("unknown")
 }
+
+test "InitProducerId v4 matches Java" {
+    assert encode_init_producer_id_request(13, "app", .None, std.i32.MAX, -1, -1) == gx("0000001e001600040000000d000361707000007fffffffffffffffffffffffffff00")
+    let d = kafka.wire.Decoder.new(gx("0000000000000000000000001092000300"))
+    let r = decode_init_producer_id_response(mut d)?
+    assert decoder_done(d)
+    assert r.error_code == NONE
+    assert r.producer_id == 4242
+    assert r.producer_epoch == 3
+}
