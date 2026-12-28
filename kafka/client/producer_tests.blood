@@ -21,7 +21,7 @@ test "sequences continue per partition and wrap after i32.MAX" {
 
 test "an idempotent producer needs acks = all" {
     // Fails before any network use, so no broker is needed.
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let c = Client { config: ClientConfig { bootstrap: [] }, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), next_id: 1, controller: -1 }
         defer c.close()
         let p = Producer.new(ProducerConfig { acks: 1 })

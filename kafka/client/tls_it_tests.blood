@@ -19,12 +19,12 @@ fn tls_target(port: u16) -> Option<TlsTarget> needs { std.sys.Env, std.sys.Fs } 
     .Some(TlsTarget { bootstrap: [BrokerAddress { host: first[0].host.clone(), port }], ca })
 }
 
-fn tls_connect(move bootstrap: Vec<BrokerAddress>, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+fn tls_connect(move bootstrap: Vec<BrokerAddress>, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
     try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", connect_timeout_ms: 5000, tls: .Some(TlsConfig { roots }), sasl })
 }
 
 /// The error a refused connection failed with; `.None` (after closing it) if it connected.
-fn refusal(move r: Result<Client, ClientError>) -> Option<ClientError> needs { std.sys.Net, std.sys.Poll } {
+fn refusal(move r: Result<Client, ClientError>) -> Option<ClientError> needs { Network } {
     match move r {
         .Ok(c) => {
             c.close()
@@ -38,7 +38,7 @@ fn refusal(move r: Result<Client, ClientError>) -> Option<ClientError> needs { s
 }
 
 test "tls broker: connects over TLS and loads metadata" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let .Some(t) = tls_target(9094) else { return }
         let roots = trust_from_pem(t.ca)?
         let c = tls_connect(t.bootstrap, roots, .None)?
@@ -48,7 +48,7 @@ test "tls broker: connects over TLS and loads metadata" {
 }
 
 test "tls broker: produces and consumes over TLS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let .Some(t) = tls_target(9094) else { return }
         let c = tls_connect(t.bootstrap, trust_from_pem(t.ca)?, .None)?
         defer c.close()
@@ -67,7 +67,7 @@ test "tls broker: produces and consumes over TLS" {
 }
 
 test "tls broker: a certificate from an untrusted CA is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let .Some(t) = tls_target(9094) else { return }
         let e = refusal(tls_connect(t.bootstrap, tls.TrustStore.new(), .None))
         assert e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } })
@@ -75,7 +75,7 @@ test "tls broker: a certificate from an untrusted CA is refused" {
 }
 
 test "tls broker: a certificate for another host name is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let .Some(t) = tls_target(9094) else { return }
         // The certificate names `localhost`, not the address.
         let e = refusal(tls_connect([BrokerAddress { host: "127.0.0.1", port: 9094 }], trust_from_pem(t.ca)?, .None))
@@ -84,7 +84,7 @@ test "tls broker: a certificate for another host name is refused" {
 }
 
 test "tls broker: SASL/PLAIN over TLS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Network.Live } {
         let .Some(t) = tls_target(9095) else { return }
         let sasl: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: "alice-secret" })
         let c = tls_connect(t.bootstrap.clone(), trust_from_pem(t.ca)?, sasl)?

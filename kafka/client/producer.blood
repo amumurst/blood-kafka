@@ -50,12 +50,12 @@ struct ProducerIdentity {
 /// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
 /// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
 /// metadata refresh, up to `client.config.retries` times.
-pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
     c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)?
 }
 
-fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -190,7 +190,7 @@ fn Client.produce_to(
     timestamps: [i64],
     batches: [PartitionBatch],
     mut results: Vec<RecordMetadata>,
-) -> Vec<PartitionBatch> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+) -> Vec<PartitionBatch> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let mine: Vec<u64> = []
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
@@ -314,7 +314,7 @@ pub fn Producer.producer_id(p: Producer) -> i64 {
 
 /// Writes `records` like `Client.produce`. After a failed send the producer starts over with a new
 /// producer id, because the failure may have left a gap in a partition's sequence numbers.
-pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if !p.config.idempotent {
         let none: Map<str, i32> = Map.new()
         return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
@@ -338,7 +338,7 @@ pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) 
 }
 
 /// Asks any broker for a new idempotent producer id, retrying while the broker isn't ready.
-fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let id = c.correlation_id()

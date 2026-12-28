@@ -58,7 +58,7 @@ pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {
 }
 
 /// Assigns `partitions` of `topic` (all of them for `.None`), starting at `start`.
-pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let names: Vec<str> = [topic.clone()]
     c.ensure_topics(names)?
     let wanted: Vec<i32> = match partitions {
@@ -124,7 +124,7 @@ fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: b
 
 /// Fetches once from every leader of an assigned, unpaused partition and returns the records, in offset
 /// order per partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
-pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let out: Vec<ConsumerRecord> = []
     let wait = cons.config.max_wait_ms
     cons.poll_into(mut c, wait, mut out)?
@@ -132,7 +132,7 @@ pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> n
 }
 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
-fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     cons.resolve_positions(mut c)?
     let stale: Vec<str> = []
     let nodes: Vec<i32> = []
@@ -175,7 +175,7 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
 }
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let topics: Vec<kafka.protocol.FetchTopic> = []
     for p in cons.positions {
         if p.paused || (c.leader(p.topic, p.partition) ?? -1) != node {
@@ -305,7 +305,7 @@ fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
 }
 
 /// Resolves `.None` positions with ListOffsets, one request per leader.
-fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let nodes: Vec<i32> = []
     for p in cons.positions {
         if p.offset.is_none() {

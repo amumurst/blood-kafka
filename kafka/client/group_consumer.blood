@@ -149,7 +149,7 @@ pub fn GroupConsumer.processed(g: GroupConsumer) -> Vec<PartitionOffset> {
 /// Joins the group if needed, heartbeats when due, and lends out the next records. Returns an empty lease
 /// when nothing arrives within `max_wait_ms` (shortened to keep heartbeats on time). Call it more often
 /// than the session timeout, or keep the member alive with `tick` or `Lease.keep_alive`.
-pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Lease from { g } needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Lease from { g } needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     g.settle()
     let rebalance = g.ensure_member(mut c)?
     if g.pending.is_empty() {
@@ -172,7 +172,7 @@ pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Lease from { g
 }
 
 /// Heartbeats if one is due, without fetching. Returns `.Rebalancing` if the next `poll` must rejoin.
-pub fn GroupConsumer.tick(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn GroupConsumer.tick(mut g: GroupConsumer, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if !g.joined {
         return .Rebalancing
     }
@@ -182,7 +182,7 @@ pub fn GroupConsumer.tick(mut g: GroupConsumer, mut c: Client) -> Membership nee
 }
 
 /// Records the progress, then commits every accepted offset.
-pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client, move p: Processed) -> Commit needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client, move p: Processed) -> Commit needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     match g.accept(p) {
         .Recorded => g.commit_accepted(mut c)?
         .Stale => .Stale
@@ -286,7 +286,7 @@ fn GroupConsumer.progress_offsets(g: GroupConsumer, done: u64) -> Vec<PartitionO
 
 /// Commits the accepted offsets. During a rebalance this still commits with the current generation, which
 /// the coordinator accepts until the group moves on: the records you finished stay finished.
-pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Commit needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Commit needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if g.live.generation_id < 0 {
         return .Rebalancing
     }
@@ -353,7 +353,7 @@ pub fn GroupConsumer.seek(mut g: GroupConsumer, topic: str, partition: i32, offs
 /// Leaves the group so its partitions are reassigned right away instead of after the session timeout.
 /// Best effort: returns the error if leaving failed, and the session then times out instead. Commit
 /// first: accepted offsets aren't committed here.
-pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) -> Option<ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
     let left = try g.leave(mut c)
     let GroupConsumer { group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted } = g
     let _ = (group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted)
@@ -395,12 +395,12 @@ fn Lease.finish(move l: Lease, count: u64) -> Processed {
 /// Heartbeats if one is due while the lease is out, so long processing doesn't cost the membership.
 /// Returns `.Rebalancing` once a rebalance has started: finish up and commit soon, within
 /// `rebalance_timeout_ms`. On failure the lease is still yours to finish.
-pub fn Lease.keep_alive(mut l: Lease, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Lease.keep_alive(mut l: Lease, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     l.live.beat(mut c)?
 }
 
 /// Heartbeats if due. Connection errors forget the coordinator and fail; the next call finds it again.
-fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if lv.rebalancing || lv.lost {
         return .Rebalancing
     }
@@ -455,7 +455,7 @@ fn GroupConsumer.adopt_liveness(mut g: GroupConsumer) {
 }
 
 /// Heartbeats when due and rejoins if needed, reporting a rejoin as a `Rebalance`.
-fn GroupConsumer.ensure_member(mut g: GroupConsumer, mut c: Client) -> Option<Rebalance> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.ensure_member(mut g: GroupConsumer, mut c: Client) -> Option<Rebalance> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if g.joined {
         let _ = g.live.beat(mut c)?
         g.adopt_liveness()
@@ -566,7 +566,7 @@ fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool
 }
 
 /// LeaveGroup, unless this is a static member: those keep their partitions through restarts.
-fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if g.live.generation_id < 0 || g.group.group_instance_id.is_some() {
         return
     }
@@ -615,7 +615,7 @@ fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
 }
 
 /// Sends to the coordinator, finding it first if needed. A connection failure forgets the coordinator.
-fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafka.protocol.Api, id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafka.protocol.Api, id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if g.live.coordinator < 0 {
         g.live.coordinator = c.find_coordinator(g.group.group_id)?
     }
@@ -633,7 +633,7 @@ fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafk
 
 /// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
 /// each assigned partition at the group's committed offset (or per the reset policy).
-fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     c.ensure_topics(g.topics)?
     let attempts: u32 = 0
     loop {
@@ -681,7 +681,7 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, 
     }
 }
 
-fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.topics.clone() })
     let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
     let req = kafka.protocol.JoinGroupRequest {
@@ -700,7 +700,7 @@ fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protoco
     }
 }
 
-fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let req = kafka.protocol.SyncGroupRequest {
         group_id: g.group.group_id.clone(),
         generation_id: g.live.generation_id,
@@ -717,7 +717,7 @@ fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments
 }
 
 /// As leader: decode every member's subscription and compute the range assignment.
-fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
     for m in join.members {
@@ -747,7 +747,7 @@ fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protoco
 }
 
 /// Replaces the consumer's partitions with `assignment`, starting each at its committed offset.
-fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment: kafka.protocol.Assignment) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment: kafka.protocol.Assignment) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     g.consumer.positions.clear()
     g.pending.clear()
     g.leased.clear()
@@ -795,12 +795,12 @@ fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i3
 }
 
 /// The coordinator of `group_id`, retrying while the coordinator is loading or unavailable.
-pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     c.find_coordinator_of(group_id, kafka.protocol.COORDINATOR_GROUP)?
 }
 
 /// The group (`COORDINATOR_GROUP`) or transaction (`COORDINATOR_TRANSACTION`) coordinator of `key`.
-fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     for attempt in 0..20u64 {
         let id = c.correlation_id()
         let frame = kafka.protocol.encode_find_coordinator_request(id, c.config.client_id, key, key_type)
@@ -823,7 +823,7 @@ fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 need
 
 /// The offset `group_id` has committed for a partition, or -1 if none. Offsets committed by an
 /// open transaction don't count until it commits.
-pub fn Client.committed_offset(mut c: Client, group_id: str, topic: str, partition: i32) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn Client.committed_offset(mut c: Client, group_id: str, topic: str, partition: i32) -> i64 needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let coordinator = c.find_coordinator(group_id)?
     let fetch: Vec<kafka.protocol.OffsetFetchTopic> = [kafka.protocol.OffsetFetchTopic { topic: topic.clone(), partitions: [partition] }]
     let id = c.correlation_id()

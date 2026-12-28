@@ -1,0 +1,82 @@
+/// The broker connections under a `Client`, as a service. Library code says `needs { Network }` and
+/// never touches a socket, so the whole cluster can be swapped: `Network.Live` speaks TCP or TLS to real
+/// brokers, and `Network.Memory` is an in-process broker for tests, with `Network.MemoryControl` to
+/// script faults (dropped connections, error codes, rebalances).
+namespace kafka
+
+/// One connection to one broker, as handed out by a `Network` layer. Must go back to `Network.close`.
+pub linear struct Link {
+    pub host: str
+    pub port: u16
+    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known.
+    pub node_id: i32
+    priv live: Option<Connection> = .None
+    /// For memory links: the id the memory broker knows this link by.
+    priv memory_id: u64 = 0
+}
+
+pub service Network {
+    fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError };
+    /// Sends one size-prefixed request frame.
+    fn send(mut link: Link, frame: [u8]) fails { ConnectionError };
+    /// The body of the next response, after its header, which must carry `correlation_id`.
+    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError };
+    fn close(move link: Link);
+}
+
+/// Real brokers over TCP or TLS (`Connection`).
+pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError } {
+        let conn = Connection.open(host, port, node_id, options)?
+        Link { host: host.clone(), port, node_id, live: .Some(conn) }
+    }
+
+    fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
+        let taken = std.mem.take(mut link.live)
+        match move taken {
+            .Some(conn) => {
+                let r = try conn.send(frame)
+                link.put_back(conn)
+                r?
+            }
+            .None => fail ConnectionError.Closed
+        }
+    }
+
+    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
+        let taken = std.mem.take(mut link.live)
+        match move taken {
+            .Some(conn) => {
+                let r = try conn.receive_within(api, correlation_id, timeout_ms)
+                link.put_back(conn)
+                r?
+            }
+            .None => fail ConnectionError.Closed
+        }
+    }
+
+    fn close(move link: Link) {
+        let Link { host, port, node_id, live, memory_id } = link
+        let _ = (host, port, node_id, memory_id)
+        match move live {
+            .Some(conn) => conn.close()
+            .None => {}
+        }
+    }
+}
+
+/// Sends `frame` and returns the response body, waiting up to `timeout_ms`.
+pub fn Link.round_trip(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network } fails { ConnectionError } {
+    Network.send(mut link, frame)?
+    Network.receive(mut link, api, correlation_id, timeout_ms)?
+}
+
+/// Returns a live connection to its link after an operation took it out.
+fn Link.put_back(mut link: Link, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let empty = std.mem.replace(mut link.live, .Some(conn))
+    match move empty {
+        // The slot was emptied to run the operation, so this never happens.
+        .Some(extra) => extra.close()
+        .None => {}
+    }
+}
