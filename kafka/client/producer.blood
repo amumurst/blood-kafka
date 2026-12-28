@@ -12,21 +12,44 @@ pub struct ProducerRecord {
     pub timestamp: Option<i64> = .None
 }
 
+/// What a successful send promises. One choice instead of `acks` plus an idempotence flag, so the
+/// combinations Kafka rejects (idempotence without acks=all) can't be written down.
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    /// acks=0: nothing is confirmed, offsets come back as -1, and a lost request loses its records.
+    FireAndForget
+    /// acks=1: the leader wrote it. Lost if the leader dies before a follower copies it; a retry after a
+    /// lost response can write it twice.
+    Leader
+    /// acks=all: every in-sync replica wrote it. A retry after a lost response can write it twice.
+    AllReplicas
+    /// acks=all, plus a producer id and per-partition sequence numbers, so the broker drops a retry it
+    /// already wrote. Needs the state a `Producer` keeps: the stateless `Client.produce` sends it as
+    /// `AllReplicas`.
+    Idempotent
+}
+
+/// The Produce request's `acks`.
+pub fn Delivery.acks(d: Delivery) -> i16 {
+    match d {
+        .FireAndForget => 0
+        .Leader => 1
+        .AllReplicas => -1
+        .Idempotent => -1
+    }
+}
+
 @derive(Copy)
 pub struct ProducerConfig {
-    /// 0 = fire and forget, 1 = leader only, -1 = all in-sync replicas.
-    pub acks: i16 = -1
+    pub delivery: Delivery = .Idempotent
     pub compression: kafka.records.Compression = .None
     pub request_timeout_ms: i32 = 30_000
-    /// Give each batch a producer id and sequence number so the broker drops duplicates from retries.
-    /// Needs `acks = -1`. Only `Producer` keeps the state this takes; `Client.produce` ignores it.
-    pub idempotent: bool = true
 }
 
 @derive(Copy, Eq)
 pub struct RecordMetadata {
     pub partition: i32
-    /// -1 when acks = 0.
+    /// -1 with `Delivery.FireAndForget`.
     pub offset: i64
     pub timestamp: i64
 }
@@ -221,10 +244,10 @@ fn Client.produce_to(
         }
     }
     let id = c.correlation_id()
-    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks, timeout_ms: config.request_timeout_ms, topics }
+    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.delivery.acks(), timeout_ms: config.request_timeout_ms, topics }
     let frame = kafka.protocol.encode_produce_request(id, c.config.client_id, req)
     let retry: Vec<PartitionBatch> = []
-    if config.acks == 0 {
+    if config.delivery == .FireAndForget {
         c.send_only(node, frame)?
         for bi in mine {
             let b = batches[bi]
@@ -315,12 +338,9 @@ pub fn Producer.producer_id(p: Producer) -> i64 {
 /// Writes `records` like `Client.produce`. After a failed send the producer starts over with a new
 /// producer id, because the failure may have left a gap in a partition's sequence numbers.
 pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if !p.config.idempotent {
+    if p.config.delivery != .Idempotent {
         let none: Map<str, i32> = Map.new()
         return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
-    }
-    if p.config.acks != -1 {
-        fail ClientError.Config { error: ConfigError { reason: "an idempotent producer needs acks = -1 (all)" } }
     }
     if p.identity.producer_id < 0 {
         p.identity = c.init_producer_id()?

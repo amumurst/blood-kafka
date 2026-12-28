@@ -35,8 +35,9 @@ pub struct TxnConfig {
     pub transactional_id: str
     /// The coordinator aborts a transaction left open longer than this.
     pub transaction_timeout_ms: i32 = 60_000
-    /// Must keep `acks = -1`.
-    pub producer: ProducerConfig = ProducerConfig {}
+    /// Transactions are always `Delivery.Idempotent`, so there is no delivery to choose here.
+    pub compression: kafka.records.Compression = .None
+    pub request_timeout_ms: i32 = 30_000
 }
 
 /// The open transaction of a `TransactionalProducer`, proof for `send` and `send_offsets`. Must end in
@@ -70,10 +71,8 @@ pub linear struct TransactionalProducer {
 /// Registers `transactional_id` with its coordinator and gets the producer id and epoch. This fences
 /// any older producer with the same id and aborts a transaction it left open.
 pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if config.producer.acks != -1 {
-        fail txn_config_error("a transactional producer needs acks = -1 (all)")
-    }
-    let TxnConfig { transactional_id, transaction_timeout_ms, producer } = config
+    let TxnConfig { transactional_id, transaction_timeout_ms, compression, request_timeout_ms } = config
+    let producer = ProducerConfig { delivery: .Idempotent, compression, request_timeout_ms }
     let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout_ms }
     let r = try p.init_producer_id(mut c)
     if r is .Err(e) {

@@ -10,7 +10,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 
 - Kafka **2.8 or newer**. Each API is pinned to one flexible protocol version (see `kafka/protocol/header.blood`).
 - Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh,
-  acks 0/1/all, all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
+  a `Delivery` choice (fire and forget, leader, all replicas, idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
   `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
   abort, consume-transform-produce with `send_group_offsets`), with the transaction as a linear token (see below).
