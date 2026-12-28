@@ -17,11 +17,11 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
   committed offsets. Works in the same group as Java consumers.
 - TLS 1.3 (`SSL` and `SASL_SSL`), checking the broker certificate against system roots or a PEM CA bundle.
-- SASL/PLAIN.
+- SASL/PLAIN and SASL/SCRAM-SHA-256 or -512 (the broker's signature is checked too).
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, SCRAM, transactional producing, background heartbeats (heartbeats are
+Not yet: TLS 1.2, mutual TLS, transactional producing, background heartbeats (heartbeats are
 sent from `poll`).
 
 ## Layout
@@ -59,7 +59,7 @@ scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-p
 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_MIXED_GROUP=mixed-group blood test -k "Java consumer"
 ```
 
-SASL/PLAIN needs a broker with a SASL_PLAINTEXT listener and a JAAS file defining `user_alice="alice-secret"`;
+SASL needs a broker with a SASL_PLAINTEXT listener that accepts PLAIN and SCRAM for alice/alice-secret;
 see `tools/sasl-broker.sh`. Then `KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test -k "sasl broker:"`.
 
 TLS: `tools/tls-broker.sh DIR` makes a test CA and a certificate for `localhost` in `DIR` and starts a broker with

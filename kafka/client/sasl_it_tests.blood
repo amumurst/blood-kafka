@@ -57,3 +57,50 @@ test "sasl broker: connecting without SASL is refused" {
         }
     }
 }
+
+fn scram_client(mechanism: ScramMechanism, password: str) -> Option<Result<Client, ClientError>> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let .Some(servers) = std.sys.Env.var("KAFKA_IT_SASL_BOOTSTRAP") else { return .None }
+    let bootstrap = parse_bootstrap(servers) ?? []
+    let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: password.clone() })
+    .Some(try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 }))
+}
+
+/// Whether the connection came up; closes it if so.
+fn connected(move r: Result<Client, ClientError>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match move r {
+        .Ok(c) => {
+            let ok = c.broker_ids().len() == 1
+            c.close()
+            ok
+        }
+        .Err(e) => {
+            let _ = dbg(e.show())
+            false
+        }
+    }
+}
+
+test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
+    provide { std.sys.Host } {
+        let .Some(r256) = scram_client(.Sha256, "alice-secret") else { return }
+        assert connected(r256)
+        let .Some(r512) = scram_client(.Sha512, "alice-secret") else { return }
+        assert connected(r512)
+    }
+}
+
+test "sasl broker: SCRAM with a wrong password fails with an authentication error" {
+    provide { std.sys.Host } {
+        let .Some(r) = scram_client(.Sha512, "wrong") else { return }
+        match move r {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => {
+                let _ = dbg(e.show())
+                assert e is ClientError.Auth { .. }
+            }
+        }
+    }
+}

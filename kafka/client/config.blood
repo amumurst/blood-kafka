@@ -41,6 +41,8 @@ pub struct ConfigError {
 
 pub enum Sasl {
     Plain { username: str, password: str }
+    /// SCRAM-SHA-256 or SCRAM-SHA-512; the broker's signature is checked too.
+    Scram { mechanism: ScramMechanism, username: str, password: str }
 }
 
 pub struct ClientConfig {

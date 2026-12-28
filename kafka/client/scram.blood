@@ -1,0 +1,141 @@
+/// SASL/SCRAM-SHA-256 and SCRAM-SHA-512 (RFC 5802, RFC 7677), the client side of the exchange
+/// Kafka runs inside SaslAuthenticate. Channel binding is not used (`n,,`), as in Kafka.
+namespace kafka
+
+@derive(Copy)
+pub enum ScramMechanism { Sha256, Sha512 }
+
+/// The SASL mechanism name sent in SaslHandshake.
+pub fn ScramMechanism.name(m: ScramMechanism) -> str {
+    match m {
+        .Sha256 => "SCRAM-SHA-256"
+        .Sha512 => "SCRAM-SHA-512"
+    }
+}
+
+pub struct ScramError {
+    pub reason: str
+}
+
+/// Kafka's bounds for the iteration count (`ScramMechanism.minIterations` / `maxIterations`).
+/// The upper bound also keeps a hostile broker from making the client spin.
+const SCRAM_MIN_ITERATIONS: u64 = 4096
+const SCRAM_MAX_ITERATIONS: u64 = 16384
+
+fn scram_hmac(m: ScramMechanism, key: [u8], data: [u8]) -> Vec<u8> {
+    match m {
+        .Sha256 => std.crypto.hmac_sha256(key, data).to_vec()
+        .Sha512 => std.crypto.hmac_sha512(key, data).to_vec()
+    }
+}
+
+fn scram_hash(m: ScramMechanism, data: [u8]) -> Vec<u8> {
+    match m {
+        .Sha256 => std.crypto.sha256(data).to_vec()
+        .Sha512 => std.crypto.sha512(data).to_vec()
+    }
+}
+
+fn xor_into(mut acc: Vec<u8>, other: [u8]) {
+    for i in 0..acc.len() {
+        acc[i] = acc[i] ^ other[i]
+    }
+}
+
+/// Hi(password, salt, i) from RFC 5802 §2.2: PBKDF2 with the mechanism's HMAC and one block.
+fn scram_salted_password(m: ScramMechanism, password: [u8], salt: [u8], iterations: u64) -> Vec<u8> {
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(salt)
+    first.push_u32_be(1)
+    let u = scram_hmac(m, password, first.view_of())
+    let acc = u.clone()
+    for _ in 1..iterations {
+        u = scram_hmac(m, password, u)
+        xor_into(mut acc, u)
+    }
+    acc
+}
+
+/// RFC 5802 §5.1: `=` and `,` in a user name are written as `=3D` and `=2C`.
+fn scram_escape(name: str) -> str {
+    name.replace("=", "=3D").replace(",", "=2C")
+}
+
+/// The value of `key=` in a comma-separated SCRAM message.
+fn scram_attribute(message: str, key: str) -> Option<str> {
+    let prefix = "$key="
+    for part in message.split(",") {
+        if part.starts_with(prefix) {
+            return .Some(part[prefix.len()..part.len()].clone())
+        }
+    }
+    .None
+}
+
+/// One client-side SCRAM exchange: `first_message`, then `final_message` with the server's
+/// first message, then `verify_server_final` with the server's last message.
+struct ScramClient {
+    mechanism: ScramMechanism
+    username: str
+    password: str
+    nonce: str
+    server_signature: Vec<u8> = []
+}
+
+fn ScramClient.client_first_bare(c: ScramClient) -> str {
+    "n=${scram_escape(c.username)},r=${c.nonce}"
+}
+
+fn ScramClient.first_message(c: ScramClient) -> str {
+    "n,,${c.client_first_bare()}"
+}
+
+fn ScramClient.final_message(mut c: ScramClient, server_first: str) -> str fails { ScramError } {
+    if scram_attribute(server_first, "m") is .Some(_) {
+        fail ScramError { reason: "the broker asked for an unsupported SCRAM extension" }
+    }
+    let .Some(nonce) = scram_attribute(server_first, "r") else { fail ScramError { reason: "the broker's SCRAM message has no nonce" } }
+    let .Some(salt64) = scram_attribute(server_first, "s") else { fail ScramError { reason: "the broker's SCRAM message has no salt" } }
+    let .Some(count) = scram_attribute(server_first, "i") else { fail ScramError { reason: "the broker's SCRAM message has no iteration count" } }
+    // The server extends our nonce; anything else could be a replay.
+    if !nonce.starts_with(c.nonce) || nonce.len() == c.nonce.len() {
+        fail ScramError { reason: "the broker's SCRAM nonce does not extend the client nonce" }
+    }
+    let salt = try { std.enc.base64_decode_vec_with(std.bytes.of_str(salt64), .Standard, .Strict)? } catch {
+        std.Malformed { .. } => fail ScramError { reason: "the broker's SCRAM salt is not base64" }
+    }
+    let iterations = try { std.num.parse_u64(count)? } catch {
+        std.Malformed { .. } => fail ScramError { reason: "the broker's SCRAM iteration count is not a number" }
+        std.Overflow { .. } => fail ScramError { reason: "the broker's SCRAM iteration count is too large" }
+    }
+    if iterations < SCRAM_MIN_ITERATIONS || iterations > SCRAM_MAX_ITERATIONS {
+        fail ScramError { reason: "the broker's SCRAM iteration count $iterations is outside $SCRAM_MIN_ITERATIONS..$SCRAM_MAX_ITERATIONS" }
+    }
+    let m = c.mechanism
+    let salted = scram_salted_password(m, std.bytes.of_str(c.password), salt, iterations)
+    let client_key = scram_hmac(m, salted, std.bytes.of_str("Client Key"))
+    let stored_key = scram_hash(m, client_key)
+    // c=biws is base64("n,,"): no channel binding.
+    let without_proof = "c=biws,r=$nonce"
+    let auth_message = "${c.client_first_bare()},$server_first,$without_proof"
+    let client_signature = scram_hmac(m, stored_key, std.bytes.of_str(auth_message))
+    let proof = client_key.clone()
+    xor_into(mut proof, client_signature)
+    let server_key = scram_hmac(m, salted, std.bytes.of_str("Server Key"))
+    c.server_signature = scram_hmac(m, server_key, std.bytes.of_str(auth_message))
+    "$without_proof,p=${std.enc.base64_str(proof, .Standard)}"
+}
+
+/// Checks the broker's proof that it knows the password, so a fake broker can't accept us.
+fn ScramClient.verify_server_final(c: ScramClient, server_final: str) fails { ScramError } {
+    if scram_attribute(server_final, "e") is .Some(e) {
+        fail ScramError { reason: "the broker rejected the SCRAM exchange: $e" }
+    }
+    let .Some(v64) = scram_attribute(server_final, "v") else { fail ScramError { reason: "the broker's final SCRAM message has no signature" } }
+    let v = try { std.enc.base64_decode_vec_with(std.bytes.of_str(v64), .Standard, .Strict)? } catch {
+        std.Malformed { .. } => fail ScramError { reason: "the broker's SCRAM signature is not base64" }
+    }
+    if c.server_signature.is_empty() || !std.crypto.ct_eq(v, c.server_signature) {
+        fail ScramError { reason: "the broker's SCRAM signature is wrong; it does not know the password" }
+    }
+}
