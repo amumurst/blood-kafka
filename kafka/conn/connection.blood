@@ -14,7 +14,7 @@ pub fn ConnectionError.show(e: ConnectionError) -> str {
     match e {
         .Resolve { host, reason } => "resolving $host: $reason"
         .Io { op, reason } => "$op: $reason"
-        .Closed => "connection closed by broker"
+        .Closed => "connection closed by broker (if the listener requires SASL or TLS, check the client configuration)"
         .Protocol { reason } => "protocol error: $reason"
     }
 }

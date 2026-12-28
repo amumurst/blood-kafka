@@ -1,0 +1,27 @@
+#!/bin/sh
+# A throwaway single-node broker that only accepts SASL_PLAINTEXT/PLAIN on localhost:9093,
+# with test users admin/admin-secret and alice/alice-secret. Usage: tools/sasl-broker.sh [podman|docker]
+set -eu
+engine=${1:-podman}
+dir=$(mktemp -d)
+cat > "$dir/jaas.conf" <<'JAAS'
+KafkaServer {
+  org.apache.kafka.common.security.plain.PlainLoginModule required
+  username="admin" password="admin-secret"
+  user_admin="admin-secret"
+  user_alice="alice-secret";
+};
+JAAS
+"$engine" run -d --name kafka-sasl -p 9093:9093 -v "$dir":/sasl:ro \
+  -e CLUSTER_ID=4L6g3nShT-eMCtK--X86sw \
+  -e KAFKA_OPTS="-Djava.security.auth.login.config=/sasl/jaas.conf" \
+  -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=SASL_PLAINTEXT://:9093,CONTROLLER://:9094 \
+  -e KAFKA_ADVERTISED_LISTENERS=SASL_PLAINTEXT://localhost:9093 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9094 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=SASL_PLAINTEXT \
+  -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN -e KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL=PLAIN \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  docker.io/apache/kafka:3.9.0

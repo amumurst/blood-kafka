@@ -1,0 +1,59 @@
+namespace kafka
+
+// SASL/PLAIN against a broker that only accepts SASL_PLAINTEXT, with user alice/alice-secret:
+// KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test -k "sasl broker:". See README for the container.
+
+fn sasl_client(password: str, use_sasl: bool) -> Option<Result<Client, ClientError>> needs { std.sys.Env, std.sys.Net, std.sys.Dns } {
+    let .Some(servers) = std.sys.Env.var("KAFKA_IT_SASL_BOOTSTRAP") else { return .None }
+    let bootstrap = parse_bootstrap(servers) ?? []
+    let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: password.clone() }) } else { .None }
+    .Some(try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 }))
+}
+
+test "sasl broker: PLAIN with the right password connects and loads metadata" {
+    provide { std.sys.Host } {
+        let .Some(r) = sasl_client("alice-secret", true) else { return }
+        let c = match move r {
+            .Ok(c) => c
+            .Err(e) => {
+                let _ = dbg(e.show())
+                assert false
+                return
+            }
+        }
+        defer c.close()
+        assert c.broker_ids().len() == 1
+    }
+}
+
+test "sasl broker: a wrong password fails with an authentication error" {
+    provide { std.sys.Host } {
+        let .Some(r) = sasl_client("wrong", true) else { return }
+        match move r {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => {
+                let _ = dbg(e.show())
+                assert e is ClientError.Auth { .. }
+            }
+        }
+    }
+}
+
+test "sasl broker: connecting without SASL is refused" {
+    provide { std.sys.Host } {
+        let .Some(r) = sasl_client("", false) else { return }
+        match move r {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => {
+                let _ = dbg(e.show())
+                assert !(e is ClientError.Auth { .. })
+            }
+        }
+    }
+}

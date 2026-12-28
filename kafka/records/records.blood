@@ -245,7 +245,8 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireErr
 
 fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { RecordsError, kafka.wire.WireError } {
     let d = kafka.wire.Decoder.new(body)
-    let out: Vec<Record> = Vec.with_capacity(count)
+    // A record takes at least 7 bytes, so a count larger than that is a corrupt batch: don't trust it for allocation.
+    let out: Vec<Record> = Vec.with_capacity(std.num.min(count, body.len() / 7))
     for _ in 0..count {
         let length = d.varint()?
         if length < 0 {

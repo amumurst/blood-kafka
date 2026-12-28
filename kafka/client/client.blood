@@ -287,7 +287,12 @@ fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Connection nee
 fn Client.handshake(mut c: Client, mut conn: Connection) needs { std.sys.Net } fails { ClientError } {
     let id = c.correlation_id()
     let frame = kafka.protocol.encode_api_versions_request(id, c.config.client_id, "blood-kafka", "0.1.0")
-    let body = try { conn.round_trip(kafka.protocol.API_VERSIONS, id, frame)? } catch { e => fail conn_error(move e) }
+    let body = try { conn.round_trip(kafka.protocol.API_VERSIONS, id, frame)? } catch {
+        ConnectionError.Closed => fail ClientError.Connection {
+            error: .Protocol { reason: "${conn.host}:${conn.port} closed the connection during the first request; does the listener require SASL or TLS?" },
+        }
+        e => fail conn_error(move e)
+    }
     let versions = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body))? } catch {
         e => fail decode_error("api versions response", move e)
     }
