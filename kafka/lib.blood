@@ -1,0 +1,2 @@
+/// A Kafka client for Blood: producer, consumer groups and the wire protocol.
+namespace kafka

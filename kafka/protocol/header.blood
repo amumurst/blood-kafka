@@ -1,0 +1,55 @@
+/// Request/response framing: https://kafka.apache.org/protocol#protocol_messages
+namespace kafka.protocol
+
+/// An API key and the one version of it this client speaks. Pinned versions are all flexible
+/// (compact encodings + tagged fields) and supported by every broker from Kafka 2.8 on.
+@derive(Copy, Eq, Show)
+pub struct Api {
+    pub key: i16
+    pub version: i16
+}
+
+pub const PRODUCE: Api = Api { key: 0, version: 9 }
+pub const FETCH: Api = Api { key: 1, version: 12 }
+pub const LIST_OFFSETS: Api = Api { key: 2, version: 6 }
+pub const METADATA: Api = Api { key: 3, version: 9 }
+pub const OFFSET_COMMIT: Api = Api { key: 8, version: 8 }
+pub const OFFSET_FETCH: Api = Api { key: 9, version: 6 }
+pub const FIND_COORDINATOR: Api = Api { key: 10, version: 3 }
+pub const JOIN_GROUP: Api = Api { key: 11, version: 6 }
+pub const HEARTBEAT: Api = Api { key: 12, version: 4 }
+pub const LEAVE_GROUP: Api = Api { key: 13, version: 4 }
+pub const SYNC_GROUP: Api = Api { key: 14, version: 4 }
+pub const SASL_HANDSHAKE: Api = Api { key: 17, version: 1 }
+pub const API_VERSIONS: Api = Api { key: 18, version: 3 }
+pub const SASL_AUTHENTICATE: Api = Api { key: 36, version: 2 }
+
+/// Starts a size-prefixed request with header v2. Write the body, then call `finish_request`.
+pub fn begin_request(api: Api, correlation_id: i32, client_id: str) -> kafka.wire.Encoder {
+    let e = kafka.wire.Encoder.new()
+    e.i32(0)
+    e.i16(api.key)
+    e.i16(api.version)
+    e.i32(correlation_id)
+    // client_id stays a classic nullable string in header v2, unlike the rest of a flexible message.
+    e.nullable_string(.Some(client_id.clone()))
+    e.no_tagged_fields()
+    e
+}
+
+/// Fills in the size prefix and returns the frame to send.
+pub fn finish_request(move e: kafka.wire.Encoder) -> Vec<u8> {
+    let size = e.len() - 4
+    e.put_i32(0, size.to_i32())
+    e.into_vec()
+}
+
+/// Reads a response header from a frame (without its size prefix) and returns its correlation id.
+/// ApiVersions responses always use header v0, so a client can parse one it can't fully understand.
+pub fn read_response_header(mut d: kafka.wire.Decoder, api: Api) -> i32 fails { kafka.wire.WireError } {
+    let correlation_id = d.i32()?
+    if api.key != API_VERSIONS.key {
+        d.skip_tagged_fields()?
+    }
+    correlation_id
+}

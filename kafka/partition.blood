@@ -1,0 +1,41 @@
+/// Key-to-partition mapping, byte-compatible with the Java client's default partitioner.
+namespace kafka
+
+/// MurmurHash2 exactly as `org.apache.kafka.common.utils.Utils.murmur2`, as a Java `int`.
+@overflow(wrap)
+pub fn murmur2(data: [u8]) -> i32 {
+    let m: u32 = 0x5bd1e995
+    let n = data.len()
+    let h: u32 = 0x9747b28c ^ n.to_u32()
+    let blocks = n / 4
+    for i in 0..blocks {
+        let at = i * 4
+        let k: u32 = data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+        k = k * m
+        k = k ^ (k >> 24)
+        k = k * m
+        h = h * m
+        h = h ^ k
+    }
+    let tail = blocks * 4
+    let rest = n % 4
+    if rest == 3 {
+        h = h ^ (data[tail + 2].to_u32() << 16)
+    }
+    if rest >= 2 {
+        h = h ^ (data[tail + 1].to_u32() << 8)
+    }
+    if rest >= 1 {
+        h = h ^ data[tail].to_u32()
+        h = h * m
+    }
+    h = h ^ (h >> 13)
+    h = h * m
+    h = h ^ (h >> 15)
+    h.to_i32()
+}
+
+/// The partition the Java client picks for a non-null key: `toPositive(murmur2(key)) % partitions`.
+pub fn partition_for_key(key: [u8], partitions: u32) -> u32 requires partitions > 0 {
+    (murmur2(key).to_u32() & 0x7fffffff) % partitions
+}

@@ -1,0 +1,11 @@
+namespace kafka.protocol
+
+test "error codes map to names and retry classes" {
+    assert KafkaError { code: 6 }.name() == "NOT_LEADER_OR_FOLLOWER"
+    assert KafkaError { code: 1 }.name() == "OFFSET_OUT_OF_RANGE"
+    assert KafkaError { code: 999 }.name() == "ERROR_999"
+    assert KafkaError { code: 6 }.is_retriable()
+    assert KafkaError { code: 6 }.needs_metadata_refresh()
+    assert !KafkaError { code: 29 }.is_retriable()
+    assert !KafkaError { code: 16 }.needs_metadata_refresh()
+}

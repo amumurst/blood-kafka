@@ -1,0 +1,376 @@
+/// Kafka protocol primitive types: https://kafka.apache.org/protocol#protocol_types
+/// Classic (non-flexible) and compact (flexible-version) encodings, varints and tagged fields.
+namespace kafka.wire
+
+/// A frame could not be decoded. `at` is the byte offset in the frame where decoding stopped.
+@derive(Eq)
+pub enum WireError {
+    Truncated { at: u64 }
+    Invalid { at: u64, what: str }
+}
+
+pub fn WireError.show(e: WireError) -> str {
+    match e {
+        .Truncated { at } => "truncated at byte $at"
+        .Invalid { at, what } => "invalid $what at byte $at"
+    }
+}
+
+// ---------------------------------------------------------------- encoding
+
+/// Appends Kafka primitives to a growable buffer.
+pub struct Encoder {
+    pub out: std.bytes.Bytes
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { out: std.bytes.Bytes.new() }
+}
+
+pub fn Encoder.len(e: Encoder) -> u64 {
+    e.out.len()
+}
+
+pub fn Encoder.view_of(e: Encoder) -> [u8] {
+    e.out.view_of()
+}
+
+pub fn Encoder.into_vec(move e: Encoder) -> Vec<u8> {
+    let Encoder { out } = move e
+    out.into_vec()
+}
+
+pub fn Encoder.i8(mut e: Encoder, v: i8) {
+    e.out.push_byte(v.to_u8())
+}
+
+pub fn Encoder.bool(mut e: Encoder, v: bool) {
+    e.out.push_byte(if v { 1 } else { 0 })
+}
+
+pub fn Encoder.i16(mut e: Encoder, v: i16) {
+    e.out.push_u16_be(v.to_u16())
+}
+
+pub fn Encoder.i32(mut e: Encoder, v: i32) {
+    e.out.push_u32_be(v.to_u32())
+}
+
+pub fn Encoder.u32(mut e: Encoder, v: u32) {
+    e.out.push_u32_be(v)
+}
+
+pub fn Encoder.i64(mut e: Encoder, v: i64) {
+    e.out.push_u64_be(v.to_u64())
+}
+
+pub fn Encoder.uuid(mut e: Encoder, v: [u8; 16]) {
+    e.out.push_bytes(v)
+}
+
+pub fn Encoder.raw(mut e: Encoder, bytes: [u8]) {
+    e.out.push_bytes(bytes)
+}
+
+/// Unsigned LEB128, as Kafka's UNSIGNED_VARINT.
+pub fn Encoder.uvarint(mut e: Encoder, v: u64) {
+    loop (x: u64 = v) {
+        if x < 0x80 {
+            e.out.push_byte(x.to_u8())
+            break
+        }
+        e.out.push_byte(((x & 0x7f) | 0x80).to_u8())
+        continue(x >> 7)
+    }
+}
+
+/// Zig-zag VARINT (32-bit range) and VARLONG share one encoding.
+pub fn Encoder.varint(mut e: Encoder, v: i64) {
+    e.uvarint(bind.zigzag(v))
+}
+
+pub fn Encoder.string(mut e: Encoder, s: str) {
+    e.i16(s.len().to_i16())
+    e.out.push_str(s)
+}
+
+pub fn Encoder.nullable_string(mut e: Encoder, s: Option<str>) {
+    match s {
+        .Some(v) => e.string(v)
+        .None => e.i16(-1)
+    }
+}
+
+pub fn Encoder.compact_string(mut e: Encoder, s: str) {
+    e.uvarint(s.len() + 1)
+    e.out.push_str(s)
+}
+
+pub fn Encoder.compact_nullable_string(mut e: Encoder, s: Option<str>) {
+    match s {
+        .Some(v) => e.compact_string(v)
+        .None => e.uvarint(0)
+    }
+}
+
+pub fn Encoder.bytes(mut e: Encoder, b: [u8]) {
+    e.i32(b.len().to_i32())
+    e.out.push_bytes(b)
+}
+
+pub fn Encoder.nullable_bytes(mut e: Encoder, b: Option<Vec<u8>>) {
+    match b {
+        .Some(v) => e.bytes(v)
+        .None => e.i32(-1)
+    }
+}
+
+pub fn Encoder.compact_bytes(mut e: Encoder, b: [u8]) {
+    e.uvarint(b.len() + 1)
+    e.out.push_bytes(b)
+}
+
+pub fn Encoder.compact_nullable_bytes(mut e: Encoder, b: Option<Vec<u8>>) {
+    match b {
+        .Some(v) => e.compact_bytes(v)
+        .None => e.uvarint(0)
+    }
+}
+
+/// Classic ARRAY length prefix; write the elements after it.
+pub fn Encoder.array_len(mut e: Encoder, n: u64) {
+    e.i32(n.to_i32())
+}
+
+pub fn Encoder.null_array(mut e: Encoder) {
+    e.i32(-1)
+}
+
+/// COMPACT_ARRAY length prefix (N + 1); write the elements after it.
+pub fn Encoder.compact_array_len(mut e: Encoder, n: u64) {
+    e.uvarint(n + 1)
+}
+
+pub fn Encoder.compact_null_array(mut e: Encoder) {
+    e.uvarint(0)
+}
+
+/// An empty TAGGED_FIELDS section, which ends every flexible struct we write.
+pub fn Encoder.no_tagged_fields(mut e: Encoder) {
+    e.uvarint(0)
+}
+
+/// Writes `len` as a big-endian i32 over the 4 placeholder bytes at `at`.
+pub fn Encoder.put_i32(mut e: Encoder, at: u64, v: i32) {
+    e.out.put_u32_be(at, v.to_u32())
+}
+
+// ---------------------------------------------------------------- decoding
+
+/// Reads Kafka primitives from a borrowed frame.
+@derive(Copy)
+pub struct Decoder {
+    pub r: std.bytes.Reader
+}
+
+pub fn Decoder.new(bytes: [u8]) -> Decoder {
+    Decoder { r: std.bytes.Reader.new(bytes) }
+}
+
+pub fn Decoder.pos(d: Decoder) -> u64 {
+    d.r.pos()
+}
+
+pub fn Decoder.remaining(d: Decoder) -> u64 {
+    d.r.remaining()
+}
+
+pub fn Decoder.is_empty(d: Decoder) -> bool {
+    d.r.is_empty()
+}
+
+pub fn Decoder.i8(mut d: Decoder) -> i8 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.i8() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.u8(mut d: Decoder) -> u8 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.u8() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.bool(mut d: Decoder) -> bool fails { WireError } {
+    d.u8()? != 0
+}
+
+pub fn Decoder.i16(mut d: Decoder) -> i16 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.i16_be() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.i32(mut d: Decoder) -> i32 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.i32_be() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.u32(mut d: Decoder) -> u32 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.u32_be() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.i64(mut d: Decoder) -> i64 fails { WireError } {
+    let at = d.r.pos()
+    let .Some(v) = d.r.i64_be() else { fail .Truncated { at } }
+    v
+}
+
+pub fn Decoder.uuid(mut d: Decoder) -> [u8; 16] fails { WireError } {
+    let at = d.r.pos()
+    let .Some(b) = d.r.take(16) else { fail .Truncated { at } }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+/// `n` raw bytes, borrowed from the frame.
+pub fn Decoder.take(mut d: Decoder, n: u64) -> [u8] from { d } fails { WireError } {
+    let at = d.r.pos()
+    let .Some(b) = d.r.take(n) else { fail .Truncated { at } }
+    b
+}
+
+pub fn Decoder.skip(mut d: Decoder, n: u64) fails { WireError } {
+    let at = d.r.pos()
+    let .Some(_) = d.r.skip(n) else { fail .Truncated { at } }
+}
+
+pub fn Decoder.uvarint(mut d: Decoder) -> u64 fails { WireError } {
+    let at = d.r.pos()
+    loop (shift: u64 = 0, acc: u64 = 0) {
+        if shift > 63 {
+            fail .Invalid { at, what: "varint" }
+        }
+        let b = d.u8()?.to_u64()
+        let acc2 = acc | ((b & 0x7f) << shift)
+        if b < 0x80 {
+            break acc2
+        }
+        continue(shift + 7, acc2)
+    }
+}
+
+pub fn Decoder.varint(mut d: Decoder) -> i64 fails { WireError } {
+    bind.unzigzag(d.uvarint()?)
+}
+
+fn Decoder.text(mut d: Decoder, n: u64) -> str fails { WireError } {
+    let at = d.r.pos()
+    let b = d.take(n)?
+    try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail WireError.Invalid { at, what: "utf-8 string" } }
+}
+
+fn Decoder.length(mut d: Decoder, raw: i64, what: str) -> u64 fails { WireError } {
+    if raw < 0 {
+        fail .Invalid { at: d.r.pos(), what: what.clone() }
+    }
+    raw.to_u64()
+}
+
+pub fn Decoder.string(mut d: Decoder) -> str fails { WireError } {
+    let n = d.i16()?.to_i64()
+    let len = d.length(n, "string length")?
+    d.text(len)?
+}
+
+pub fn Decoder.nullable_string(mut d: Decoder) -> Option<str> fails { WireError } {
+    let n = d.i16()?.to_i64()
+    if n == -1 {
+        return .None
+    }
+    let len = d.length(n, "string length")?
+    .Some(d.text(len)?)
+}
+
+pub fn Decoder.compact_string(mut d: Decoder) -> str fails { WireError } {
+    let at = d.r.pos()
+    let n = d.uvarint()?
+    if n == 0 {
+        fail .Invalid { at, what: "null compact string" }
+    }
+    d.text(n - 1)?
+}
+
+pub fn Decoder.compact_nullable_string(mut d: Decoder) -> Option<str> fails { WireError } {
+    let n = d.uvarint()?
+    if n == 0 {
+        return .None
+    }
+    .Some(d.text(n - 1)?)
+}
+
+pub fn Decoder.bytes(mut d: Decoder) -> Vec<u8> fails { WireError } {
+    let n = d.i32()?.to_i64()
+    let len = d.length(n, "bytes length")?
+    d.take(len)?.to_vec()
+}
+
+pub fn Decoder.nullable_bytes(mut d: Decoder) -> Option<Vec<u8>> fails { WireError } {
+    let n = d.i32()?.to_i64()
+    if n == -1 {
+        return .None
+    }
+    let len = d.length(n, "bytes length")?
+    .Some(d.take(len)?.to_vec())
+}
+
+pub fn Decoder.compact_bytes(mut d: Decoder) -> Vec<u8> fails { WireError } {
+    let at = d.r.pos()
+    let n = d.uvarint()?
+    if n == 0 {
+        fail .Invalid { at, what: "null compact bytes" }
+    }
+    d.take(n - 1)?.to_vec()
+}
+
+pub fn Decoder.compact_nullable_bytes(mut d: Decoder) -> Option<Vec<u8>> fails { WireError } {
+    let n = d.uvarint()?
+    if n == 0 {
+        return .None
+    }
+    .Some(d.take(n - 1)?.to_vec())
+}
+
+/// Classic ARRAY length; `.None` for a null array.
+pub fn Decoder.array_len(mut d: Decoder) -> Option<u64> fails { WireError } {
+    let n = d.i32()?.to_i64()
+    if n == -1 {
+        return .None
+    }
+    .Some(d.length(n, "array length")?)
+}
+
+/// COMPACT_ARRAY length; `.None` for a null array.
+pub fn Decoder.compact_array_len(mut d: Decoder) -> Option<u64> fails { WireError } {
+    let n = d.uvarint()?
+    if n == 0 {
+        return .None
+    }
+    .Some(n - 1)
+}
+
+/// Skips a TAGGED_FIELDS section. Fields we don't model are ignored, as the protocol allows.
+pub fn Decoder.skip_tagged_fields(mut d: Decoder) fails { WireError } {
+    let n = d.uvarint()?
+    for _ in 0..n {
+        let _tag = d.uvarint()?
+        let size = d.uvarint()?
+        d.skip(size)?
+    }
+}

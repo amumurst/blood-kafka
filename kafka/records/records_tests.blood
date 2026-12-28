@@ -1,0 +1,110 @@
+namespace kafka.records
+
+// Produced by org.apache.kafka:kafka-clients 3.9.0 MemoryRecords.builder (see README, "Reference vectors"):
+// base offset 100, records (ts 1700000000000, "k1", "v1"), (ts +5, null key, "v2", header traceparent=00-abc),
+// (ts +3, "k3", null value).
+const JAVA_NONE: str = "000000000000006400000061ffffffff021181ab7b0000000000020000018bcfe568000000018bcfe56805ffffffffffffffffffffffffffff0000000314000000046b310476310036000a020104763202167472616365706172656e740c30302d61626310000604046b330100"
+const JAVA_GZIP: str = "000000000000006400000075ffffffff02720d4b9d0001000000020000018bcfe568000000018bcfe56805ffffffffffffffffffffffffffff000000031f8b08000000000000ff1361606060c936642933643063e0626264293362122b294a4c4e2d482c4acd2be13130d04d4c4a1660606361c936666400006c03e21430000000"
+const JAVA_SNAPPY: str = "000000000000006400000077ffffffff02c7cf562f0002000000020000018bcfe568000000018bcfe56805ffffffffffffffffffffffffffff0000000382534e415050590000000001000000010000003230bc14000000046b310476310036000a020104763202167472616365706172656e740c30302d61626310000604046b330100"
+const JAVA_LZ4: str = "000000000000006400000070ffffffff026a34960e0003000000020000018bcfe568000000018bcfe56805ffffffffffffffffffffffffffff0000000304224d186040823000008014000000046b310476310036000a020104763202167472616365706172656e740c30302d61626310000604046b33010000000000"
+const JAVA_ZSTD: str = "00000000000000640000006dffffffff028bcdf30a0004000000020000018bcfe568000000018bcfe56805ffffffffffffffffffffffffffff0000000328b52ffd005880010014000000046b310476310036000a020104763202167472616365706172656e740c30302d61626310000604046b330100010000"
+
+fn hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+fn some(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}
+
+fn sample() -> Vec<NewRecord> {
+    let tp: Vec<Header> = [Header { key: "traceparent", value: some("00-abc") }]
+    [
+        NewRecord { timestamp: 1700000000000, key: some("k1"), value: some("v1") },
+        NewRecord { timestamp: 1700000000005, key: .None, value: some("v2"), headers: tp },
+        NewRecord { timestamp: 1700000000003, key: some("k3"), value: .None },
+    ]
+}
+
+fn assert_sample(b: RecordBatch) needs { std.test.Asserts } {
+    assert b.base_offset == 100
+    assert b.next_offset() == 103
+    assert b.records.len() == 3
+    let r0 = b.records[0]
+    assert r0.offset == 100
+    assert r0.timestamp == 1700000000000
+    assert r0.key == some("k1")
+    assert r0.value == some("v1")
+    let r1 = b.records[1]
+    assert r1.offset == 101
+    assert r1.timestamp == 1700000000005
+    assert r1.key.is_none()
+    assert r1.headers.len() == 1
+    assert r1.headers[0].key == "traceparent"
+    assert r1.headers[0].value == some("00-abc")
+    let r2 = b.records[2]
+    assert r2.timestamp == 1700000000003
+    assert r2.value.is_none()
+}
+
+test "encoding an uncompressed batch is byte-identical to the Java client" {
+    let got = encode_batch(sample(), BatchOptions { base_offset: 100 })?
+    assert got == hex(JAVA_NONE)
+}
+
+test "decodes an uncompressed batch written by the Java client" {
+    let batches = decode_batches(hex(JAVA_NONE))?
+    assert batches.len() == 1
+    assert batches[0].compression == .None
+    assert_sample(batches[0])
+}
+
+test "decodes a gzip batch written by the Java client" {
+    let batches = decode_batches(hex(JAVA_GZIP))?
+    assert batches.len() == 1
+    assert batches[0].compression == .Gzip
+    assert_sample(batches[0])
+}
+
+test "every codec round-trips" {
+    let codecs: Vec<Compression> = [.None, .Gzip, .Snappy, .Lz4, .Zstd]
+    for c in codecs {
+        let bytes = encode_batch(sample(), BatchOptions { base_offset: 100, compression: c })?
+        let batches = decode_batches(bytes)?
+        assert batches[0].compression == c
+        assert_sample(batches[0])
+    }
+}
+
+test "a trailing partial batch is dropped, not an error" {
+    let one = hex(JAVA_NONE)
+    let two = std.bytes.Bytes.new()
+    two.push_bytes(one)
+    two.push_bytes(one.view_of()[0..40])
+    let batches = decode_batches(two.view_of())?
+    assert batches.len() == 1
+}
+
+test "a flipped byte fails the CRC check" {
+    let bytes = hex(JAVA_NONE)
+    let last = bytes.len() - 1
+    bytes.items.set(last, 0x01)
+    let got = try { decode_batches(bytes)?; "ok" } catch { RecordsError.Corrupt { reason, .. } => reason, _ => ? }
+    assert got == "CRC mismatch"
+}
+
+test "snappy and lz4 batches are byte-identical to the Java client" {
+    assert encode_batch(sample(), BatchOptions { base_offset: 100, compression: .Snappy })? == hex(JAVA_SNAPPY)
+    assert encode_batch(sample(), BatchOptions { base_offset: 100, compression: .Lz4 })? == hex(JAVA_LZ4)
+}
+
+test "decodes snappy, lz4 and zstd batches written by the Java client" {
+    let vectors: Vec<str> = [JAVA_SNAPPY, JAVA_LZ4, JAVA_ZSTD]
+    for v in vectors {
+        let batches = decode_batches(hex(v))?
+        assert batches.len() == 1
+        assert_sample(batches[0])
+    }
+}

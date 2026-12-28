@@ -1,0 +1,124 @@
+/// Record batch compression codecs, in the framings the Java client reads and writes.
+namespace kafka.records
+
+/// The codec in bits 0-2 of a record batch's attributes.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None
+    Gzip
+    Snappy
+    Lz4
+    Zstd
+}
+
+pub fn Compression.code(c: Compression) -> i16 {
+    match c {
+        .None => 0
+        .Gzip => 1
+        .Snappy => 2
+        .Lz4 => 3
+        .Zstd => 4
+    }
+}
+
+pub fn Compression.from_code(code: i16) -> Option<Compression> {
+    match code {
+        0 => .Some(.None)
+        1 => .Some(.Gzip)
+        2 => .Some(.Snappy)
+        3 => .Some(.Lz4)
+        4 => .Some(.Zstd)
+        _ => .None
+    }
+}
+
+/// A codec refused its input.
+@derive(Eq)
+pub struct CompressionError {
+    pub codec: Compression
+    pub reason: str
+}
+
+/// Largest decompressed records section we accept, guarding against decompression bombs.
+pub const MAX_DECOMPRESSED: u64 = 268_435_456
+
+/// snappy-java's stream header: Kafka frames snappy the xerial way, not with the standard frame format.
+const XERIAL_MAGIC: [u8; 8] = [0x82, 'S', 'N', 'A', 'P', 'P', 'Y', 0]
+const XERIAL_BLOCK: u64 = 32_768
+
+fn lz4_options() -> lz4.FrameOptions {
+    // Matches KafkaLZ4BlockOutputStream: 64 KiB independent blocks, no content size or checksum.
+    lz4.FrameOptions { block_size: .K64, content_size: false, content_checksum: false, ..lz4.FrameOptions.default() }
+}
+
+pub fn compress(c: Compression, input: [u8]) -> Vec<u8> fails { CompressionError } {
+    match c {
+        .None => input.to_vec()
+        .Gzip => std.compress.gzip.compress(input)
+        .Snappy => xerial_compress(input)?
+        .Lz4 => lz4.compress_frame_with_options(input, lz4_options())
+        .Zstd => std.compress.zstd.compress(input)
+    }
+}
+
+pub fn decompress(c: Compression, input: [u8]) -> Vec<u8> fails { CompressionError } {
+    match c {
+        .None => input.to_vec()
+        .Gzip => try { std.compress.gzip.decompress(input, MAX_DECOMPRESSED)? } catch {
+            e => fail CompressionError { codec: c, reason: std.text.show(e) }
+        }
+        .Snappy => xerial_decompress(input)?
+        .Lz4 => try { lz4.decompress_frame(input, MAX_DECOMPRESSED)? } catch {
+            e => fail CompressionError { codec: c, reason: std.text.show(e) }
+        }
+        .Zstd => try { std.compress.zstd.decompress(input, MAX_DECOMPRESSED)? } catch {
+            e => fail CompressionError { codec: c, reason: std.text.show(e) }
+        }
+    }
+}
+
+fn xerial_compress(input: [u8]) -> Vec<u8> fails { CompressionError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(XERIAL_MAGIC)
+    out.push_u32_be(1)
+    out.push_u32_be(1)
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + XERIAL_BLOCK, input.len())
+        let block = try { snappy.compress(input[at..end])? } catch {
+            e => fail CompressionError { codec: .Snappy, reason: std.text.show(e) }
+        }
+        out.push_u32_be(block.len().to_u32())
+        out.push_bytes(block)
+        at = end
+    }
+    out.into_vec()
+}
+
+fn xerial_decompress(input: [u8]) -> Vec<u8> fails { CompressionError } {
+    let raw = input.len() < 16 || std.bytes.cmp(input[0..8], XERIAL_MAGIC) != .Equal
+    let out: Vec<u8> = []
+    if raw {
+        // Some producers write one bare snappy block.
+        snappy_block_into(input, mut out)?
+        return out
+    }
+    let r = std.bytes.Reader.new(input)
+    let _ = r.skip(16)
+    while !r.is_empty() {
+        let .Some(n) = r.u32_be() else { fail CompressionError { codec: .Snappy, reason: "truncated chunk length" } }
+        let .Some(chunk) = r.take(n.to_u64()) else { fail CompressionError { codec: .Snappy, reason: "truncated chunk" } }
+        snappy_block_into(chunk, mut out)?
+    }
+    out
+}
+
+fn snappy_block_into(block: [u8], mut out: Vec<u8>) fails { CompressionError } {
+    if out.len() > MAX_DECOMPRESSED {
+        fail CompressionError { codec: .Snappy, reason: "output too large" }
+    }
+    let budget = MAX_DECOMPRESSED - out.len()
+    let _ = try { snappy.decompress_into(block, budget, mut out)? } catch {
+        e => fail CompressionError { codec: .Snappy, reason: std.text.show(e) }
+    }
+}

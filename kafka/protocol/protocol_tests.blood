@@ -1,0 +1,58 @@
+namespace kafka.protocol
+
+// Expected bytes come from org.apache.kafka:kafka-clients 3.9.0's generated message classes.
+
+fn hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+test "ApiVersions v3 request matches the Java client" {
+    let got = encode_api_versions_request(7, "app", "blood-kafka", "0.1.0")
+    assert got == hex("0000002100120003000000070003617070000c626c6f6f642d6b61666b6106302e312e3000")
+}
+
+test "ApiVersions v3 response decodes" {
+    let bytes = hex("0000030000000000090000030000000c000000000000")
+    let r = decode_api_versions_response(mut kafka.wire.Decoder.new(bytes))?
+    assert r.error_code == 0
+    assert r.apis.len() == 2
+    assert r.range(3) == .Some(ApiVersionRange { key: 3, min: 0, max: 12 })
+    assert r.supports(METADATA)
+    assert r.supports(Api { key: 0, version: 9 })
+    assert !r.supports(Api { key: 0, version: 10 })
+    assert !r.supports(FETCH)
+}
+
+test "Metadata v9 request matches the Java client" {
+    let topics: Vec<str> = ["orders"]
+    let got = encode_metadata_request(8, "app", .Some(topics), false)
+    assert got == hex("0000001b000300090000000800036170700002076f72646572730000000000")
+}
+
+test "Metadata v9 response decodes" {
+    let bytes = hex("0000000003000000010362310000238400000000000203623200002385077261636b2d610003633100000001020000076f72646572730003000000000000000000010000000503000000010000000203000000010000000201000000000000010000000200000007030000000200000001020000000202000000010080000000008000000000")
+    let d = kafka.wire.Decoder.new(bytes)
+    let r = decode_metadata_response(mut d)?
+    assert d.is_empty()
+    assert r.brokers.len() == 2
+    assert r.brokers[0].host == "b1"
+    assert r.brokers[0].port == 9092
+    assert r.brokers[0].rack.is_none()
+    assert r.brokers[1].rack == .Some("rack-a")
+    assert r.cluster_id == .Some("c1")
+    assert r.controller_id == 1
+    assert r.topics.len() == 1
+    let t = r.topics[0]
+    assert t.name == "orders"
+    assert t.partitions.len() == 2
+    let p1 = t.partitions[1]
+    assert p1.partition == 1
+    assert p1.leader_id == 2
+    assert p1.leader_epoch == 7
+    let isr: Vec<i32> = [2]
+    let offline: Vec<i32> = [1]
+    assert p1.isr == isr
+    assert p1.offline_replicas == offline
+}

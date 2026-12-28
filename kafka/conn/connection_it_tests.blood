@@ -1,0 +1,51 @@
+namespace kafka
+
+// Integration tests: run with a broker, e.g. KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:".
+fn it_bootstrap() -> Option<(str, u16)> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("KAFKA_IT_BOOTSTRAP") else { return .None }
+    let parts = v.split(":")
+    if parts.len() != 2 {
+        return .None
+    }
+    let port = std.num.parse_u64(parts[1]) ?? 0
+    .Some((parts[0].clone(), port.to_u16()))
+}
+
+test "broker: ApiVersions supports every pinned API version" {
+    provide { std.sys.Host } {
+        let .Some(bootstrap) = it_bootstrap() else { return }
+        let c = Connection.open(bootstrap.0, bootstrap.1, "blood-kafka-it", 5000)?
+        defer c.close()
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_api_versions_request(id, c.client_id, "blood-kafka", "0.1.0")
+        let body = c.round_trip(kafka.protocol.API_VERSIONS, id, frame)?
+        let r = kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body))?
+        assert r.error_code == 0
+        let pinned: Vec<kafka.protocol.Api> = [
+            kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS, kafka.protocol.METADATA,
+            kafka.protocol.OFFSET_COMMIT, kafka.protocol.OFFSET_FETCH, kafka.protocol.FIND_COORDINATOR,
+            kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
+            kafka.protocol.SASL_HANDSHAKE, kafka.protocol.API_VERSIONS, kafka.protocol.SASL_AUTHENTICATE,
+        ]
+        for api in pinned {
+            if !r.supports(api) {
+                let _ = dbg("unsupported: ${std.text.show(api)}")
+            }
+            assert r.supports(api)
+        }
+    }
+}
+
+test "broker: Metadata lists the broker" {
+    provide { std.sys.Host } {
+        let .Some(bootstrap) = it_bootstrap() else { return }
+        let c = Connection.open(bootstrap.0, bootstrap.1, "blood-kafka-it", 5000)?
+        defer c.close()
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_metadata_request(id, c.client_id, .None, false)
+        let body = c.round_trip(kafka.protocol.METADATA, id, frame)?
+        let r = kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(body))?
+        assert r.brokers.len() >= 1
+        let _ = dbg("cluster ${r.cluster_id ?? "?"}: ${r.brokers.len()} broker(s), first ${r.brokers[0].host}:${r.brokers[0].port}, ${r.topics.len()} topic(s)")
+    }
+}

@@ -1,0 +1,107 @@
+namespace kafka.wire
+
+test "uvarint matches protobuf/LEB128 vectors" {
+    let e = Encoder.new()
+    e.uvarint(0)
+    e.uvarint(1)
+    e.uvarint(127)
+    e.uvarint(128)
+    e.uvarint(300)
+    let want: Vec<u8> = [0x00, 0x01, 0x7f, 0x80, 0x01, 0xac, 0x02]
+    assert e.view_of() == want.view_of()
+    let d = Decoder.new(e.view_of())
+    assert d.uvarint()? == 0
+    assert d.uvarint()? == 1
+    assert d.uvarint()? == 127
+    assert d.uvarint()? == 128
+    assert d.uvarint()? == 300
+    assert d.is_empty()
+}
+
+test "varint zig-zags signed values" {
+    let e = Encoder.new()
+    e.varint(0)
+    e.varint(-1)
+    e.varint(1)
+    e.varint(-2)
+    e.varint(-9223372036854775807 - 1)
+    let want: Vec<u8> = [0x00, 0x01, 0x02, 0x03]
+    assert e.view_of()[0..4] == want.view_of()
+    let d = Decoder.new(e.view_of())
+    assert d.varint()? == 0
+    assert d.varint()? == -1
+    assert d.varint()? == 1
+    assert d.varint()? == -2
+    assert d.varint()? == -9223372036854775807 - 1
+}
+
+test "fixed-width ints are big-endian and round-trip" {
+    let e = Encoder.new()
+    e.i8(-1)
+    e.i16(-2)
+    e.i32(0x01020304)
+    e.i64(-3)
+    e.bool(true)
+    let want: Vec<u8> = [0xff, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04]
+    assert e.view_of()[0..7] == want.view_of()
+    let d = Decoder.new(e.view_of())
+    assert d.i8()? == -1
+    assert d.i16()? == -2
+    assert d.i32()? == 0x01020304
+    assert d.i64()? == -3
+    assert d.bool()?
+}
+
+test "strings: classic, nullable and compact" {
+    let e = Encoder.new()
+    e.string("hi")
+    e.nullable_string(.None)
+    e.compact_string("abc")
+    e.compact_nullable_string(.None)
+    let want: Vec<u8> = [0x00, 0x02, 'h', 'i', 0xff, 0xff, 0x04, 'a', 'b', 'c', 0x00]
+    assert e.view_of() == want.view_of()
+    let d = Decoder.new(e.view_of())
+    assert d.string()? == "hi"
+    assert d.nullable_string()?.is_none()
+    assert d.compact_string()? == "abc"
+    assert d.compact_nullable_string()?.is_none()
+}
+
+test "bytes and arrays" {
+    let e = Encoder.new()
+    let payload: Vec<u8> = [9, 8]
+    e.bytes(payload)
+    e.nullable_bytes(.None)
+    e.compact_bytes(payload)
+    e.array_len(3)
+    e.compact_array_len(2)
+    e.compact_null_array()
+    let d = Decoder.new(e.view_of())
+    assert d.bytes()? == payload
+    assert d.nullable_bytes()?.is_none()
+    assert d.compact_bytes()? == payload
+    assert d.array_len()? == .Some(3)
+    assert d.compact_array_len()? == .Some(2)
+    assert d.compact_array_len()?.is_none()
+}
+
+test "truncated input fails with the offset" {
+    let short: Vec<u8> = [0x00, 0x05, 'a']
+    let d = Decoder.new(short)
+    let got = try { d.string()?; "ok" } catch { WireError.Truncated { at } => "truncated $at", WireError.Invalid { .. } => "invalid" }
+    assert got == "truncated 2"
+}
+
+test "unknown tagged fields are skipped" {
+    let e = Encoder.new()
+    e.uvarint(2)
+    e.uvarint(0)
+    e.uvarint(3)
+    e.raw(b"xyz")
+    e.uvarint(7)
+    e.uvarint(0)
+    e.i32(42)
+    let d = Decoder.new(e.view_of())
+    d.skip_tagged_fields()?
+    assert d.i32()? == 42
+}

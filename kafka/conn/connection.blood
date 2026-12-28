@@ -1,0 +1,122 @@
+/// One TCP connection to one broker, carrying size-prefixed request/response frames.
+namespace kafka
+
+pub enum ConnectionError {
+    Resolve { host: str, reason: str }
+    Io { op: str, reason: str }
+    /// The broker closed the connection.
+    Closed
+    /// The broker sent something this client can't parse.
+    Protocol { reason: str }
+}
+
+pub fn ConnectionError.show(e: ConnectionError) -> str {
+    match e {
+        .Resolve { host, reason } => "resolving $host: $reason"
+        .Io { op, reason } => "$op: $reason"
+        .Closed => "connection closed by broker"
+        .Protocol { reason } => "protocol error: $reason"
+    }
+}
+
+/// Largest response frame we accept. Fetch responses are bounded by `fetch.max.bytes` (50 MiB by default).
+pub const MAX_FRAME: u64 = 104_857_600
+
+pub linear struct Connection {
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes
+    priv next_correlation_id: i32
+    pub client_id: str
+    pub host: str
+    pub port: u16
+}
+
+fn io_error(op: str, e: std.sys.IoError) -> ConnectionError {
+    ConnectionError.Io { op: op.clone(), reason: std.text.show(e.kind) }
+}
+
+/// Resolves `host` and connects to the first address that accepts.
+pub fn Connection.open(host: str, port: u16, client_id: str, timeout_ms: u64) -> Connection needs { std.sys.Net, std.sys.Dns } fails { ConnectionError } {
+    let addrs = try { std.sys.Dns.resolve(host)? } catch {
+        e => fail ConnectionError.Resolve { host: host.clone(), reason: std.text.show(e) }
+    }
+    let timeout = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    let last: str = "no addresses"
+    for a in addrs {
+        let ip = try { std.sys.IpAddr.parse(a)? } catch { std.Malformed { .. } => continue }
+        let addr = std.sys.SocketAddr.from_ip(ip, port)
+        let opened: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
+            e => {
+                last = std.text.show(e.kind)
+                .None
+            }
+        }
+        if move opened is .Some(fd) {
+            return Connection {
+                fd,
+                rx: std.bytes.Bytes.with_capacity(65_536),
+                next_correlation_id: 1,
+                client_id: client_id.clone(),
+                host: host.clone(),
+                port,
+            }
+        }
+    }
+    fail ConnectionError.Io { op: "connecting to $host:$port", reason: last }
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
+    let Connection { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The correlation id to put in the next request's header.
+pub fn Connection.correlation_id(mut c: Connection) -> i32 {
+    let id = c.next_correlation_id
+    c.next_correlation_id = if id == std.i32.MAX { 1 } else { id + 1 }
+    id
+}
+
+pub fn Connection.send(c: Connection, frame: [u8]) needs { std.sys.Net } fails { ConnectionError } {
+    try { std.sys.Net.send(c.fd, frame)? } catch { e => fail io_error("sending to ${c.host}:${c.port}", e) }
+}
+
+/// Reads the next response frame and returns its body, after the response header. The header's
+/// correlation id must be `correlation_id`: this connection keeps one request in flight at a time.
+pub fn Connection.receive(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32) -> Vec<u8> needs { std.sys.Net } fails { ConnectionError } {
+    c.fill(4)?
+    let head = std.bytes.Reader.new(c.rx.view_of())
+    let size = head.u32_be() ?? 0
+    if size.to_u64() > MAX_FRAME {
+        fail ConnectionError.Protocol { reason: "response frame of $size bytes exceeds the limit" }
+    }
+    let total = 4 + size.to_u64()
+    c.fill(total)?
+    let d = kafka.wire.Decoder.new(c.rx.view_range(4, total))
+    let got = try { kafka.protocol.read_response_header(mut d, api)? } catch {
+        e => fail ConnectionError.Protocol { reason: "response header: ${e.show()}" }
+    }
+    if got != correlation_id {
+        fail ConnectionError.Protocol { reason: "expected correlation id $correlation_id, got $got" }
+    }
+    let body = c.rx.view_range(4 + d.pos(), total).to_vec()
+    c.rx.consume(total)
+    body
+}
+
+/// Sends a request frame built with the id from `correlation_id()` and returns the response body.
+pub fn Connection.round_trip(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net } fails { ConnectionError } {
+    c.send(frame)?
+    c.receive(api, correlation_id)?
+}
+
+fn Connection.fill(mut c: Connection, want: u64) needs { std.sys.Net } fails { ConnectionError } {
+    while c.rx.len() < want {
+        let n = try { std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.max(want - c.rx.len(), 65_536))? } catch {
+            e => fail io_error("reading from ${c.host}:${c.port}", e)
+        }
+        if n == 0 {
+            fail ConnectionError.Closed
+        }
+    }
+}

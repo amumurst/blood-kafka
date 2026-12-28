@@ -1,0 +1,22 @@
+namespace kafka
+
+// Expected values come from org.apache.kafka:kafka-clients 3.9.0 Utils.murmur2.
+test "murmur2 matches the Java client" {
+    assert murmur2(std.bytes.of_str("21")) == -973932308
+    assert murmur2(std.bytes.of_str("foobar")) == -790332482
+    assert murmur2(std.bytes.of_str("a-little-bit-long-string")) == -985981536
+    assert murmur2(std.bytes.of_str("abc")) == 479470107
+    assert murmur2(std.bytes.of_str("")) == 275646681
+    assert murmur2(std.bytes.of_str("k")) == -1567496736
+    assert murmur2(std.bytes.of_str("key-123")) == 1736530164
+}
+
+test "partition_for_key matches the Java client with 12 partitions" {
+    assert partition_for_key(std.bytes.of_str("21"), 12) == 0
+    assert partition_for_key(std.bytes.of_str("foobar"), 12) == 6
+    assert partition_for_key(std.bytes.of_str("a-little-bit-long-string"), 12) == 8
+    assert partition_for_key(std.bytes.of_str("abc"), 12) == 3
+    assert partition_for_key(std.bytes.of_str(""), 12) == 9
+    assert partition_for_key(std.bytes.of_str("k"), 12) == 8
+    assert partition_for_key(std.bytes.of_str("key-123"), 12) == 0
+}

@@ -1,0 +1,290 @@
+/// Record batches (message format v2): https://kafka.apache.org/documentation/#recordbatch
+namespace kafka.records
+
+pub struct Header {
+    pub key: str
+    pub value: Option<Vec<u8>>
+}
+
+/// A record as read from a batch, with its absolute offset and timestamp.
+pub struct Record {
+    pub offset: i64
+    pub timestamp: i64
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header>
+}
+
+/// A record to append to a new batch.
+pub struct NewRecord {
+    pub timestamp: i64
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimestampType {
+    CreateTime
+    LogAppendTime
+}
+
+pub struct RecordBatch {
+    pub base_offset: i64
+    pub partition_leader_epoch: i32
+    pub compression: Compression
+    pub timestamp_type: TimestampType
+    pub transactional: bool
+    /// Control batches carry transaction markers, not user records.
+    pub control: bool
+    pub last_offset_delta: i32
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub base_sequence: i32
+    pub records: Vec<Record>
+}
+
+/// The offset after this batch's last record, where the next fetch starts.
+pub fn RecordBatch.next_offset(b: RecordBatch) -> i64 {
+    b.base_offset + b.last_offset_delta.to_i64() + 1
+}
+
+/// Batch-level settings when producing. The defaults suit a non-idempotent producer.
+@derive(Copy)
+pub struct BatchOptions {
+    pub base_offset: i64 = 0
+    pub compression: Compression = .None
+    pub producer_id: i64 = -1
+    pub producer_epoch: i16 = -1
+    pub base_sequence: i32 = -1
+    pub transactional: bool = false
+}
+
+pub enum RecordsError {
+    Wire { error: kafka.wire.WireError }
+    Corrupt { base_offset: i64, reason: str }
+    Codec { error: CompressionError }
+}
+
+pub fn RecordsError.show(e: RecordsError) -> str {
+    match e {
+        .Wire { error } => "records: ${error.show()}"
+        .Corrupt { base_offset, reason } => "record batch at offset $base_offset: $reason"
+        .Codec { error } => "record batch ${std.text.show(error.codec)}: ${error.reason}"
+    }
+}
+
+const MAGIC_V2: i8 = 2
+/// baseOffset(8) + batchLength(4): what precedes the length-counted part of a batch.
+const LOG_OVERHEAD: u64 = 12
+/// Offset of the attributes field, where the CRC-covered region starts.
+const CRC_START: u64 = 21
+/// Size of the fixed batch header, up to and including the record count.
+const BATCH_HEADER: u64 = 61
+
+// ---------------------------------------------------------------- encoding
+
+/// Encodes `records` as one v2 batch. Offsets are `base_offset + index`; the broker reassigns them.
+pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fails { RecordsError } {
+    let base_ts: i64 = if records.len() > 0 { records[0].timestamp } else { -1 }
+    let max_ts: i64 = base_ts
+    let body = kafka.wire.Encoder.new()
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.timestamp > max_ts {
+            max_ts = r.timestamp
+        }
+        encode_record(mut body, r, i.to_i64(), r.timestamp - base_ts)
+    }
+    let compressed = try { compress(options.compression, body.view_of())? } catch { e => fail RecordsError.Codec { error: e } }
+
+    let e = kafka.wire.Encoder.new()
+    e.i64(options.base_offset)
+    e.i32(0)
+    e.i32(-1)
+    e.i8(MAGIC_V2)
+    e.u32(0)
+    let attrs: i16 = options.compression.code() | (if options.transactional { 16i16 } else { 0i16 })
+    e.i16(attrs)
+    let last_delta: i64 = if records.len() > 0 { records.len().to_i64() - 1 } else { 0 }
+    e.i32(last_delta.to_i32())
+    e.i64(base_ts)
+    e.i64(max_ts)
+    e.i64(options.producer_id)
+    e.i16(options.producer_epoch)
+    e.i32(options.base_sequence)
+    e.i32(records.len().to_i32())
+    e.raw(compressed)
+
+    let total = e.len()
+    e.put_i32(8, (total - LOG_OVERHEAD).to_i32())
+    let crc = std.hash.crc32c(e.view_of()[CRC_START..total])
+    e.out.put_u32_be(17, crc)
+    e.into_vec()
+}
+
+fn encode_record(mut out: kafka.wire.Encoder, r: NewRecord, offset_delta: i64, timestamp_delta: i64) {
+    let e = kafka.wire.Encoder.new()
+    e.i8(0)
+    e.varint(timestamp_delta)
+    e.varint(offset_delta)
+    varint_bytes(mut e, r.key)
+    varint_bytes(mut e, r.value)
+    e.varint(r.headers.len().to_i64())
+    for h in r.headers {
+        e.varint(h.key.len().to_i64())
+        e.raw(std.bytes.of_str(h.key))
+        varint_bytes(mut e, h.value)
+    }
+    out.varint(e.len().to_i64())
+    out.raw(e.view_of())
+}
+
+fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
+    match b {
+        .Some(v) => {
+            e.varint(v.len().to_i64())
+            e.raw(v)
+        }
+        .None => e.varint(-1)
+    }
+}
+
+// ---------------------------------------------------------------- decoding
+
+/// Decodes the batches in a fetch response's records field. A trailing partial batch, which brokers
+/// send when a batch crosses the fetch size limit, is dropped rather than reported as an error.
+pub fn decode_batches(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError } {
+    try { batches_in(bytes)? } catch {
+        kafka.wire.WireError.Truncated { at } => fail RecordsError.Wire { error: .Truncated { at } }
+        kafka.wire.WireError.Invalid { at, what } => fail RecordsError.Wire { error: .Invalid { at, what } }
+        _ => ?
+    }
+}
+
+/// Decodes one complete batch, checking its CRC.
+pub fn decode_batch(batch: [u8]) -> RecordBatch fails { RecordsError } {
+    try { batch_in(batch)? } catch {
+        kafka.wire.WireError.Truncated { at } => fail RecordsError.Wire { error: .Truncated { at } }
+        kafka.wire.WireError.Invalid { at, what } => fail RecordsError.Wire { error: .Invalid { at, what } }
+        _ => ?
+    }
+}
+
+fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError, kafka.wire.WireError } {
+    let out: Vec<RecordBatch> = []
+    let at: u64 = 0
+    while bytes.len() - at >= LOG_OVERHEAD {
+        let head = kafka.wire.Decoder.new(bytes[at..bytes.len()])
+        let base_offset = head.i64()?
+        let length = head.i32()?.to_i64()
+        if length < 0 {
+            fail .Corrupt { base_offset, reason: "negative batch length" }
+        }
+        let end = at + LOG_OVERHEAD + length.to_u64()
+        if end > bytes.len() {
+            break
+        }
+        out.push(batch_in(bytes[at..end])?)
+        at = end
+    }
+    out
+}
+
+fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireError } {
+    let d = kafka.wire.Decoder.new(batch)
+    let base_offset = d.i64()?
+    let _length = d.i32()?
+    let partition_leader_epoch = d.i32()?
+    let magic = d.i8()?
+    if magic != MAGIC_V2 {
+        fail .Corrupt { base_offset, reason: "message format v$magic is not supported; only v2 (Kafka 0.11+)" }
+    }
+    if batch.len() < BATCH_HEADER {
+        fail .Corrupt { base_offset, reason: "batch shorter than its header" }
+    }
+    let crc = d.u32()?
+    if std.hash.crc32c(batch[CRC_START..batch.len()]) != crc {
+        fail .Corrupt { base_offset, reason: "CRC mismatch" }
+    }
+    let attributes = d.i16()?
+    let .Some(compression) = Compression.from_code(attributes & 7) else {
+        fail .Corrupt { base_offset, reason: "unknown compression codec ${attributes & 7}" }
+    }
+    let timestamp_type: TimestampType = if attributes & 8 != 0 { .LogAppendTime } else { .CreateTime }
+    let last_offset_delta = d.i32()?
+    let base_timestamp = d.i64()?
+    let max_timestamp = d.i64()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    let base_sequence = d.i32()?
+    let count = d.i32()?
+    if count < 0 {
+        fail .Corrupt { base_offset, reason: "negative record count" }
+    }
+    let body = try { decompress(compression, batch[BATCH_HEADER..batch.len()])? } catch { e => fail RecordsError.Codec { error: e } }
+    let records = decode_records(body, count.to_u64(), base_offset, base_timestamp, timestamp_type, max_timestamp)?
+    RecordBatch {
+        base_offset,
+        partition_leader_epoch,
+        compression,
+        timestamp_type,
+        transactional: attributes & 16 != 0,
+        control: attributes & 32 != 0,
+        last_offset_delta,
+        base_timestamp,
+        max_timestamp,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        records,
+    }
+}
+
+fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { RecordsError, kafka.wire.WireError } {
+    let d = kafka.wire.Decoder.new(body)
+    let out: Vec<Record> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let length = d.varint()?
+        if length < 0 {
+            fail .Corrupt { base_offset, reason: "negative record length" }
+        }
+        let rec = kafka.wire.Decoder.new(d.take(length.to_u64())?)
+        let _attributes = rec.i8()?
+        let ts_delta = rec.varint()?
+        let offset_delta = rec.varint()?
+        let key = read_varint_bytes(mut rec, base_offset)?
+        let value = read_varint_bytes(mut rec, base_offset)?
+        let header_count = rec.varint()?
+        if header_count < 0 {
+            fail .Corrupt { base_offset, reason: "negative header count" }
+        }
+        let headers: Vec<Header> = []
+        for _ in 0..header_count.to_u64() {
+            let key_bytes = read_varint_bytes(mut rec, base_offset)?
+            let .Some(kb) = key_bytes else { fail .Corrupt { base_offset, reason: "null header key" } }
+            let hkey = try { std.text.from_utf8(kb)? } catch { std.Malformed { .. } => fail RecordsError.Corrupt { base_offset, reason: "header key is not UTF-8" } }
+            let hvalue = read_varint_bytes(mut rec, base_offset)?
+            headers.push(Header { key: hkey, value: hvalue })
+        }
+        let timestamp = match ts_type {
+            .LogAppendTime => max_timestamp
+            .CreateTime => base_timestamp + ts_delta
+        }
+        out.push(Record { offset: base_offset + offset_delta, timestamp, key, value, headers })
+    }
+    out
+}
+
+fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { RecordsError, kafka.wire.WireError } {
+    let n = d.varint()?
+    if n < -1 {
+        fail .Corrupt { base_offset, reason: "negative length" }
+    }
+    if n == -1 {
+        return .None
+    }
+    .Some(d.take(n.to_u64())?.to_vec())
+}
