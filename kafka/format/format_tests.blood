@@ -1,0 +1,58 @@
+namespace kafka.format
+
+@derive(std.Json, Eq)
+struct Reading {
+    sensor: str
+    celsius: f64
+    tags: Vec<str>
+}
+
+fn bytes_of(xs: [u8]) -> Vec<u8> {
+    xs.to_vec()
+}
+
+// The byte vectors here (and for "blå" below) are what kafka-clients 3.9.0 Integer/Long/Double/StringSerializer write.
+test "numbers are laid out like the Java serializers" {
+    assert encode<i32>(5) == bytes_of([0, 0, 0, 5])
+    assert encode<i32>(-2) == bytes_of([0xff, 0xff, 0xff, 0xfe])
+    assert encode<i64>(258) == bytes_of([0, 0, 0, 0, 0, 0, 1, 2])
+    assert encode<i64>(-1) == bytes_of([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    assert encode<f64>(1.5) == bytes_of([0x3f, 0xf8, 0, 0, 0, 0, 0, 0])
+    assert decode<i32>(encode<i32>(std.i32.MIN))? == std.i32.MIN
+    assert decode<i64>(encode<i64>(std.i64.MAX))? == std.i64.MAX
+    assert decode<f64>(encode<f64>(-0.25))? == -0.25
+}
+
+test "a number of the wrong width is refused" {
+    let r = try decode<i32>(encode<i64>(1))
+    assert r is .Err(FormatError { .. })
+    let s = try decode<i64>([1, 2, 3])
+    assert s is .Err(FormatError { .. })
+}
+
+test "strings are UTF-8, and other bytes are refused" {
+    assert encode<str>("blå") == bytes_of([0x62, 0x6c, 0xc3, 0xa5])
+    assert decode<str>(encode<str>("blå"))? == "blå"
+    let bad: Vec<u8> = [0xff, 0xfe]
+    let r = try decode<str>(bad)
+    assert r is .Err(FormatError { .. })
+}
+
+test "bytes pass through" {
+    let raw: Vec<u8> = [0, 1, 255]
+    assert encode<Vec<u8>>(raw) == raw
+    assert decode<Vec<u8>>(raw)? == raw
+}
+
+test "JSON round-trips a derived type and says where bad input breaks" {
+    let r = Reading { sensor: "s-1", celsius: 21.5, tags: ["roof"] }
+    let bytes = encode<Json<Reading>>(Json { value: r.clone() })
+    assert decode<Json<Reading>>(bytes)?.value == r
+    let bad = std.bytes.of_str("{\"sensor\": 7}")
+    let e = try decode<Json<Reading>>(bad)
+    let reason = match e {
+        .Ok(_) => ""
+        .Err(f) => f.reason.clone()
+    }
+    assert reason.starts_with("JSON: expected")
+}

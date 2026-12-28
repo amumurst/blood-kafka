@@ -1,0 +1,136 @@
+/// How keys and values are turned into bytes and back. A type implements `Format` once, so a
+/// `Topic<K, V>` can only be written to and read from as `K` and `V`.
+///
+/// The built-in formats match the Java client's serializers byte for byte, so either side can be a
+/// Java service:
+///
+/// | Type | Bytes | Java |
+/// |---|---|---|
+/// | `str` | UTF-8 | `StringSerializer` |
+/// | `i32` | 4 bytes, big-endian | `IntegerSerializer` |
+/// | `i64` | 8 bytes, big-endian | `LongSerializer` |
+/// | `f64` | IEEE 754, 8 bytes, big-endian | `DoubleSerializer` |
+/// | `Vec<u8>` | as is | `ByteArraySerializer` |
+/// | `Json<T>` | UTF-8 JSON of a `@derive(std.Json)` type | e.g. Jackson |
+///
+/// To read or write the same Blood type in another way, wrap it (as `Json<T>` does) and implement
+/// `Format` for the wrapper.
+namespace kafka.format
+
+/// Bytes that aren't a valid encoding of the expected type.
+pub struct FormatError {
+    pub reason: str
+}
+
+pub fn FormatError.show(e: FormatError) -> str {
+    e.reason.clone()
+}
+
+pub trait Format {
+    fn encode(x: Self) -> Vec<u8>;
+    fn decode(bytes: [u8]) -> Self from {} fails { FormatError };
+}
+
+/// `x` in its format: `kafka.format.encode(Json { value: order })`.
+pub fn encode<T: Format>(x: T) -> Vec<u8> {
+    T.encode(x)
+}
+
+/// `bytes` read as a `T`: `kafka.format.decode<i64>(bytes)?`.
+pub fn decode<T: Format>(bytes: [u8]) -> T fails { FormatError } {
+    T.decode(bytes)?
+}
+
+impl Format for str {
+    fn encode(x: str) -> Vec<u8> {
+        std.bytes.of_str(x)
+    }
+
+    fn decode(bytes: [u8]) -> str fails { FormatError } {
+        try { std.bytes.to_str(bytes)? } catch {
+            std.Malformed { .. } => fail FormatError { reason: "not UTF-8" }
+        }
+    }
+}
+
+impl Format for i32 {
+    fn encode(x: i32) -> Vec<u8> {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(x.to_u32())
+        b.into_vec()
+    }
+
+    fn decode(bytes: [u8]) -> i32 fails { FormatError } {
+        if bytes.len() != 4 {
+            fail FormatError { reason: "an i32 is 4 bytes, not ${bytes.len()}" }
+        }
+        std.bytes.load_i32_be(bytes, 0)
+    }
+}
+
+impl Format for i64 {
+    fn encode(x: i64) -> Vec<u8> {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(x.to_u64())
+        b.into_vec()
+    }
+
+    fn decode(bytes: [u8]) -> i64 fails { FormatError } {
+        if bytes.len() != 8 {
+            fail FormatError { reason: "an i64 is 8 bytes, not ${bytes.len()}" }
+        }
+        std.bytes.load_u64_be(bytes, 0).to_i64()
+    }
+}
+
+impl Format for f64 {
+    fn encode(x: f64) -> Vec<u8> {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(std.f64.to_bits(x))
+        b.into_vec()
+    }
+
+    fn decode(bytes: [u8]) -> f64 fails { FormatError } {
+        if bytes.len() != 8 {
+            fail FormatError { reason: "an f64 is 8 bytes, not ${bytes.len()}" }
+        }
+        std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+    }
+}
+
+impl Format for Vec<u8> {
+    fn encode(x: Vec<u8>) -> Vec<u8> {
+        x.clone()
+    }
+
+    fn decode(bytes: [u8]) -> Vec<u8> fails { FormatError } {
+        bytes.to_vec()
+    }
+}
+
+/// A value written as JSON: `Topic<str, Json<Order>>` for an `Order` with `@derive(std.Json)`.
+@derive(Copy)
+pub struct Json<T> {
+    pub value: T
+}
+
+impl<T: std.Json> Format for Json<T> {
+    fn encode(x: Json<T>) -> Vec<u8> {
+        std.bytes.of_str(std.json.encode(x.value))
+    }
+
+    fn decode(bytes: [u8]) -> Json<T> fails { FormatError } {
+        let value = try { std.json.decode_bytes<T>(bytes)? } catch {
+            e => fail FormatError { reason: "JSON: ${json_problem(e)}" }
+        }
+        Json { value }
+    }
+}
+
+fn json_problem(e: std.json.Bad) -> str {
+    let at = match e.path() {
+        .Some(p) => "$p (byte ${e.offset()})"
+        .None => "byte ${e.offset()}"
+    }
+    "expected ${e.expected} at $at"
+}

@@ -20,10 +20,12 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   commits of processed offsets only (see below), pause/resume/seek. Works in the same group as Java consumers.
 - TLS 1.3 (`SSL` and `SASL_SSL`), checking the broker certificate against system roots or a PEM CA bundle.
 - SASL/PLAIN and SASL/SCRAM-SHA-256 or -512 (the broker's signature is checked too).
+- Typed keys and values: `Topic<K, V>` with string, integer, float, byte and JSON formats laid out like the Java
+  serializers; records that don't decode come back as values, ready for a dead-letter topic (see below).
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing, Avro and Schema Registry.
 
 ## Consuming in a group
 
@@ -66,6 +68,36 @@ Other things to know:
   once the group starts moving: finish up and commit before `rebalance_timeout_ms`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
   client.
+
+## Typed keys and values
+
+A `Topic<K, V>` is a topic name with types. `record` only takes a `K` and a `V`, so writing an order to the payments
+topic is a compile error, and the result is an ordinary `ProducerRecord` for any producer or transaction:
+
+```blood
+@derive(std.Json)
+struct Order { id: i64, item: str }
+
+let orders: Topic<str, kafka.format.Json<Order>> = Topic { name: "orders" }
+p.send(mut c, [orders.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })])?
+```
+
+A type gets a format by implementing `kafka.format.Format` (`encode` and `decode`). Built in, byte-compatible with
+the Java serializers: `str` (UTF-8), `i32`, `i64`, `f64` (big-endian), `Vec<u8>` (as is), and `Json<T>` for any
+`@derive(std.Json)` type. For another encoding of the same type, wrap it the way `Json<T>` does.
+
+Decoding is per record and never fails the poll. A record that isn't a `K` and a `V` comes back as `Undecodable`,
+with the raw record and the part that failed. `dead_letter` addresses it to another topic with headers saying where
+it came from, so it can be parked and the lease marked done:
+
+```blood
+for i in 0..lease.len() {
+    match orders.decode(lease.records[i]) {
+        .Ok(r) => handle(r.key, r.value)
+        .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // error.topic/partition/offset/part/reason
+    }
+}
+```
 
 ## Transactions
 
@@ -175,7 +207,8 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages, API versions, error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
-| `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin |
+| `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>` |
+| `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |
 

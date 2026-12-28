@@ -1,0 +1,114 @@
+/// Topics with typed keys and values. A `Topic<K, V>` is only a name, but the types travel with it:
+/// `record` only takes a `K` and a `V`, and `decode` only gives them back, so writing an `Order` to
+/// the payments topic doesn't compile. The records it builds are ordinary `ProducerRecord`s, so they
+/// go through any producer: `Client.produce`, `Producer`, or a transaction.
+///
+/// Decoding is per record and never fails the poll: a record whose bytes aren't a `K` or a `V` comes
+/// back as `Undecodable`, with the raw record, so it can go to a dead-letter topic and be marked
+/// processed like any other. One bad record can't hold a partition up.
+namespace kafka
+
+pub struct Topic<K, V> {
+    pub name: str
+}
+
+/// A record of a `Topic<K, V>`, decoded. `key` and `value` are `.None` when the record had none
+/// (a value of `.None` is a tombstone on a compacted topic).
+pub struct TypedRecord<K, V> {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub timestamp: i64
+    pub key: Option<K>
+    pub value: Option<V>
+    pub headers: Vec<kafka.records.Header>
+}
+
+/// Which part of a record couldn't be decoded.
+@derive(Copy, Eq, Show)
+pub enum RecordPart {
+    Key
+    Value
+    /// The record is from another topic than the one decoding it.
+    Topic
+}
+
+/// `key`, `value` or `topic`, as written in the `error.part` header.
+pub fn RecordPart.name(p: RecordPart) -> str {
+    match p {
+        .Key => "key"
+        .Value => "value"
+        .Topic => "topic"
+    }
+}
+
+/// A record that isn't a `K` and a `V`, as it arrived.
+pub struct Undecodable {
+    pub record: ConsumerRecord
+    pub part: RecordPart
+    pub error: kafka.format.FormatError
+}
+
+pub fn Undecodable.show(u: Undecodable) -> str {
+    "${u.record.topic}-${u.record.partition}@${u.record.offset}: ${u.part.name()}: ${u.error.reason}"
+}
+
+/// A record with `key` and `value`, partitioned by the key.
+pub fn Topic.record<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>, key: K, value: V) -> ProducerRecord {
+    ProducerRecord { topic: t.name.clone(), key: .Some(K.encode(key)), value: .Some(V.encode(value)) }
+}
+
+/// A record without a key, spread round-robin over the partitions.
+pub fn Topic.unkeyed<K, V: kafka.format.Format>(t: Topic<K, V>, value: V) -> ProducerRecord {
+    ProducerRecord { topic: t.name.clone(), value: .Some(V.encode(value)) }
+}
+
+/// A record with `key` and no value: on a compacted topic, it deletes the key.
+pub fn Topic.tombstone<K: kafka.format.Format, V>(t: Topic<K, V>, key: K) -> ProducerRecord {
+    ProducerRecord { topic: t.name.clone(), key: .Some(K.encode(key)) }
+}
+
+/// `r` with its key and value decoded, or why they couldn't be.
+pub fn Topic.decode<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>, r: ConsumerRecord) -> Result<TypedRecord<K, V>, Undecodable> {
+    if r.topic != t.name {
+        return .Err(Undecodable { record: r.clone(), part: .Topic, error: kafka.format.FormatError { reason: "decoding it as ${t.name}" } })
+    }
+    let key: Option<K> = match r.key {
+        .Some(bytes) => {
+            let decoded = try K.decode(bytes)
+            match move decoded {
+                .Ok(k) => .Some(k)
+                .Err(error) => return .Err(Undecodable { record: r.clone(), part: .Key, error })
+            }
+        }
+        .None => .None
+    }
+    let value: Option<V> = match r.value {
+        .Some(bytes) => {
+            let decoded = try V.decode(bytes)
+            match move decoded {
+                .Ok(v) => .Some(v)
+                .Err(error) => return .Err(Undecodable { record: r.clone(), part: .Value, error })
+            }
+        }
+        .None => .None
+    }
+    .Ok(TypedRecord { topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, key, value, headers: r.headers.clone() })
+}
+
+/// The record as it arrived, addressed to `topic`: same key, value and headers, plus headers that say
+/// where it came from and why it couldn't be read (`error.topic`, `error.partition`, `error.offset`,
+/// `error.part`, `error.reason`).
+pub fn Undecodable.dead_letter(u: Undecodable, topic: str) -> ProducerRecord {
+    let headers = u.record.headers.clone()
+    headers.push(text_header("error.topic", u.record.topic))
+    headers.push(text_header("error.partition", "${u.record.partition}"))
+    headers.push(text_header("error.offset", "${u.record.offset}"))
+    headers.push(text_header("error.part", u.part.name()))
+    headers.push(text_header("error.reason", u.error.reason))
+    ProducerRecord { topic: topic.clone(), key: u.record.key.clone(), value: u.record.value.clone(), headers }
+}
+
+fn text_header(key: str, value: str) -> kafka.records.Header {
+    kafka.records.Header { key: key.clone(), value: .Some(std.bytes.of_str(value)) }
+}

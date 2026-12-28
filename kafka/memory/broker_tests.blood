@@ -273,3 +273,50 @@ test "memory: a member that expired mid-transaction can't commit its progress, s
         assert !MemoryControl.transaction_open("ctp-zombie")
     }
 }
+
+test "memory: typed records round-trip, and one that isn't JSON goes to a dead-letter topic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("orders", 1)
+        MemoryControl.create_topic("orders.dlt", 1)
+        let orders: Topic<str, kafka.format.Json<Order>> = Topic { name: "orders" }
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        let _ = p.send(mut c, [
+            orders.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } }),
+            ProducerRecord { topic: "orders", key: bytes("o-2"), value: bytes("not json") },
+            orders.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } }),
+        ])?
+
+        let g = GroupConsumer.new(GroupConfig { group_id: "shop" }, ConsumerConfig {}, [orders.name.clone()])
+        defer g.close(mut c)
+        let l = g.poll(mut c)?
+        let items: Vec<str> = []
+        let dead: Vec<ProducerRecord> = []
+        for i in 0..l.len() {
+            match orders.decode(l.records[i]) {
+                .Ok(r) => {
+                    if r.value is .Some(o) {
+                        items.push(o.value.item.clone())
+                    }
+                }
+                .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+            }
+        }
+        let parked = try c.produce(ProduceConfig {}, dead)
+        // Only once the bad record is parked does the whole batch count as processed.
+        let committed = if parked.is_ok() { g.commit(mut c, l.done())? } else { g.retry(l.done()); Commit.Stale }
+        let parked = parked?
+        let want: Vec<str> = ["lamp", "desk"]
+        assert items == want
+        assert parked.len() == 1 && committed == .Committed
+        assert MemoryControl.committed("shop", "orders", 0) == 3
+
+        let dlt = Consumer.new(ConsumerConfig {})
+        dlt.assign(mut c, "orders.dlt", .Some([0]), .Earliest)?
+        let got = dlt.poll(mut c)?
+        assert got.len() == 1 && got[0].key == bytes("o-2")
+        assert header_text(got[0].headers, "error.offset") == "1"
+        assert header_text(got[0].headers, "error.reason").starts_with("JSON")
+    }
+}
