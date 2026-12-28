@@ -132,7 +132,7 @@ test "broker: read_committed hides aborted transactions, read_uncommitted shows 
     }
 }
 
-test "broker: a group member owns every partition, commits, and a successor resumes from the commit" {
+test "broker: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
     provide { std.sys.Host } {
         let .Some(c) = it_client()? else { return }
         defer c.close()
@@ -140,38 +140,90 @@ test "broker: a group member owns every partition, commits, and a successor resu
         let marker = "group-${std.sys.Clock.now()}"
         let topics: Vec<str> = ["it-produce"]
         let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics.clone())
-        let _ = g.poll(mut c)?
+        defer g.close(mut c)
+        let first = g.poll(mut c)?
+        let joined = first.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty() && !r.lost
+        assert g.commit(mut c, first.release())? == .Committed
+        assert joined
         assert g.assignment().len() == 3
-        assert g.generation_id >= 1
-        let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("hello group") }]
+        assert g.generation_id() >= 1
+        let records: Vec<ProducerRecord> = [
+            ProducerRecord { topic: "it-produce", partition: .Some(0), key: bytes(marker), value: bytes("first") },
+            ProducerRecord { topic: "it-produce", partition: .Some(0), key: bytes(marker), value: bytes("second") },
+        ]
         let meta = c.produce(ProducerConfig {}, records)?
-        let seen = false
+        // Process only the first of the two: the commit covers it, and the second comes back.
+        let seen: Vec<str> = []
         for _ in 0..20u64 {
-            for r in g.poll(mut c)? {
-                if text(r.key) == marker {
-                    seen = true
+            let l = g.poll(mut c)?
+            let mine = for i in 0..l.records.len() {
+                if text(l.records[i].key) == marker {
+                    break Option<u64>.Some(i)
+                }
+            } else { .None }
+            match mine {
+                .Some(i) => {
+                    seen.push(text(l.records[i].value))
+                    let _ = g.accept(l.done_through(i))
+                }
+                .None => {
+                    let _ = g.accept(l.done())
                 }
             }
-            if seen {
+            if seen.len() == 2 {
                 break
             }
         }
-        assert seen
-        assert g.commit(mut c)? == .Stable
-        g.close(mut c)?
+        let want: Vec<str> = ["first", "second"]
+        assert seen == want
+        assert g.commit_accepted(mut c)? == .Committed
+        assert c.committed_offset(group, "it-produce", 0)? == meta[1].offset + 1
+    }
+}
 
-        let next = GroupConsumer.new(GroupConfig { group_id: group }, ConsumerConfig { max_wait_ms: 200, reset: .Earliest }, topics)
-        let again = false
-        for _ in 0..3u64 {
-            for r in next.poll(mut c)? {
-                if text(r.key) == marker {
-                    again = true
-                }
+test "broker: an unfinished lease is fetched again, and stale progress is refused" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let group = "it-lease-${std.sys.Clock.now()}"
+        let marker = "lease-${std.sys.Clock.now()}"
+        let topics: Vec<str> = ["it-produce"]
+        let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
+        defer g.close(mut c)
+        let joined = g.poll(mut c)?
+        let _ = g.commit(mut c, joined.release())?
+        let records: Vec<ProducerRecord> = [
+            ProducerRecord { topic: "it-produce", partition: .Some(1), key: bytes(marker), value: bytes("a") },
+            ProducerRecord { topic: "it-produce", partition: .Some(1), key: bytes(marker), value: bytes("b") },
+        ]
+        let meta = c.produce(ProducerConfig {}, records)?
+        // max_poll_records 1, so "a" comes alone. Released, it comes back before "b".
+        let deliveries: Vec<str> = []
+        for _ in 0..30u64 {
+            let l = g.poll(mut c)?
+            let got = if l.len() == 1 && text(l.records[0].key) == marker { text(l.records[0].value) } else { "" }
+            let sizes_ok = l.len() <= 1
+            if got != "" {
+                deliveries.push(got.clone())
+            }
+            let p = if got == "a" && deliveries.len() == 1 { l.release() } else { l.done() }
+            let _ = g.accept(p)
+            assert sizes_ok
+            if got == "b" {
+                break
             }
         }
-        assert !again
-        assert (next.consumer.position("it-produce", meta[0].partition) ?? -1) >= meta[0].offset + 1
-        next.close(mut c)?
+        let want: Vec<str> = ["a", "a", "b"]
+        assert deliveries == want
+
+        // Progress held past a seek belongs to a superseded lease and is refused.
+        g.seek("it-produce", 1, meta[0].offset)
+        let again = g.poll(mut c)?
+        let held = again.done()
+        g.seek("it-produce", 1, meta[0].offset)
+        assert g.accept(held) == .Stale
+        assert g.commit_accepted(mut c)? == .Committed
+        assert c.committed_offset(group, "it-produce", 1)? == meta[1].offset + 1
     }
 }
 
@@ -185,11 +237,13 @@ test "broker: shares a group with a Java consumer" {
         defer c.close()
         let topics: Vec<str> = ["it-produce"]
         let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval_ms: 1000 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
+        defer g.close(mut c)
         let start = std.sys.Clock.now()
         let last: str = ""
         let shared = false
         while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
-            let _ = g.poll(mut c)?
+            let l = g.poll(mut c)?
+            let _ = g.commit(mut c, l.done())?
             let now: Vec<str> = []
             for p in g.assignment() {
                 now.push("${p.partition}")
@@ -197,14 +251,13 @@ test "broker: shares a group with a Java consumer" {
             now.sort()
             let shown = std.text.join(now, ",")
             if shown != last {
-                let _ = dbg("blood generation ${g.generation_id} assigned $shown")
+                let _ = dbg("blood generation ${g.generation_id()} assigned $shown")
                 last = shown
             }
             if now.len() > 0 && now.len() < 3 {
                 shared = true
             }
         }
-        g.close(mut c)?
         assert shared
     }
 }

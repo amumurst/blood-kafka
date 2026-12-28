@@ -17,14 +17,55 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
-  committed offsets. Works in the same group as Java consumers.
+  commits of processed offsets only (see below), pause/resume/seek. Works in the same group as Java consumers.
 - TLS 1.3 (`SSL` and `SASL_SSL`), checking the broker certificate against system roots or a PEM CA bundle.
 - SASL/PLAIN and SASL/SCRAM-SHA-256 or -512 (the broker's signature is checked too).
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, background heartbeats (heartbeats are
-sent from `poll`).
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
+
+## Consuming in a group
+
+`GroupConsumer.poll` doesn't return a list. It lends the records out as a linear `Lease`, borrowed from the
+consumer's buffer without copying, and the compiler checks how you use it:
+
+```blood
+let g = GroupConsumer.new(GroupConfig { group_id: "orders" }, ConsumerConfig {}, ["orders"])
+defer g.close(mut c)                        // GroupConsumer is linear too: leave the group or it won't compile
+loop {
+    let lease = g.poll(mut c)?
+    if lease.rebalance is .Some(r) { log_assignment(r.assigned) }   // rebalances are values, not callbacks
+    let failed_at = for i in 0..lease.len() {
+        if (try handle(lease.records[i])).is_err() { break Option<u64>.Some(i) }
+    } else { .None }
+    let done = match failed_at {
+        .None => lease.done()
+        .Some(0) => lease.release()                // nothing processed: all of it comes back
+        .Some(i) => lease.done_through(i - 1)      // commit what worked; the rest comes back
+    }
+    match g.commit(mut c, done)? {
+        .Committed => {}
+        .Stale | .Rebalancing => {}                // refused: someone else owns these records now
+    }
+}
+```
+
+| Mistake | What happens |
+|---|---|
+| Forgetting to commit or release a lease | Compile error (`linear_not_consumed`) |
+| Bailing out with `?` while holding a lease | Compile error: decide what happens to the records first |
+| Calling `poll` or `seek` while holding a lease | Compile error (`live_view`). `poll` is where rebalances happen, so none can land mid-batch |
+| Committing records you fetched but didn't process | Not expressible: only `done`/`done_through` produce something to commit |
+| Committing progress from an older lease or generation | Refused at runtime with `.Stale` or `.Rebalancing` |
+
+Other things to know:
+- **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`, or
+  pass it to a transaction with `TransactionalProducer.send_group_offsets`.
+- **Long-running batches:** call `lease.keep_alive(mut c)` to heartbeat while processing. It returns `.Rebalancing`
+  once the group starts moving: finish up and commit before `rebalance_timeout_ms`.
+- **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
+  client.
 
 ## Layout
 

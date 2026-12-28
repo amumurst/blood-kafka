@@ -111,13 +111,13 @@ test "txn broker: offsets sent with a transaction are committed only if it commi
 
         p.begin()?
         let _ = p.send(mut c, [txn_record(0, "$m-aborted")])?
-        p.send_offsets(mut c, group, -1, "", [TxnOffset { topic: TXN_TOPIC, partition: 1, offset: 5 }])?
+        p.send_offsets(mut c, group, -1, "", [PartitionOffset { topic: TXN_TOPIC, partition: 1, offset: 5 }])?
         p.abort(mut c)?
         assert c.committed_offset(group, TXN_TOPIC, 1)? == -1
 
         p.begin()?
         let _ = p.send(mut c, [txn_record(0, "$m-committed")])?
-        p.send_offsets(mut c, group, -1, "", [TxnOffset { topic: TXN_TOPIC, partition: 1, offset: 7 }])?
+        p.send_offsets(mut c, group, -1, "", [PartitionOffset { topic: TXN_TOPIC, partition: 1, offset: 7 }])?
         p.commit(mut c)?
         // The coordinator applies the offsets when the commit marker lands, which can lag a little.
         let committed = loop (tries: u64 = 0) {
@@ -146,16 +146,19 @@ test "txn broker: sending outside a transaction is refused" {
     }
 }
 
-test "txn broker: a group consumer's positions commit with the transaction (consume, transform, produce)" {
+test "txn broker: a group consumer's processed offsets commit with the transaction (consume, transform, produce)" {
     provide { std.sys.Host } {
         let .Some(c) = txn_client()? else { return }
         defer c.close()
         let m = "ctp-${std.sys.Clock.now()}"
         let group = "it-txn-ctp-$m"
         let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 100, isolation_level: kafka.protocol.READ_COMMITTED }, [TXN_TOPIC])
+        defer g.close(mut c)
         let consumed: u64 = 0
         for _ in 0..10u64 {
-            consumed += g.poll(mut c)?.len()
+            let l = g.poll(mut c)?
+            consumed += l.len()
+            let _ = g.accept(l.done())
         }
         assert consumed > 0
         let pos0 = g.consumer.position(TXN_TOPIC, 0) ?? -1
@@ -176,6 +179,5 @@ test "txn broker: a group consumer's positions commit with the transaction (cons
             continue(tries + 1)
         }
         assert committed == pos0
-        g.close(mut c)?
     }
 }

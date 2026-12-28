@@ -17,8 +17,8 @@ pub enum TxnState {
     Fenced
 }
 
-/// A consumed position to commit with the transaction: the offset of the next record to read.
-pub struct TxnOffset {
+/// A partition and, when committed, the offset of the next record to read there.
+pub struct PartitionOffset {
     pub topic: str
     pub partition: i32
     pub offset: i64
@@ -237,7 +237,7 @@ fn first_error(results: [kafka.protocol.PartitionError]) -> i16 {
 /// Commits a consumer group's positions as part of the transaction, so that consuming, producing
 /// and committing happen exactly once together. `generation_id` and `member_id` come from the
 /// group member that consumed the records (-1 and "" for none).
-pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [TxnOffset]) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     p.require(.InTransaction, "send offsets")?
     let r = try p.commit_offsets(mut c, group_id, generation_id, member_id, offsets)
     if r is .Err(e) {
@@ -246,18 +246,12 @@ pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: C
     }
 }
 
-/// `send_offsets` with the positions, generation and member id of a group consumer.
+/// `send_offsets` with a group consumer's accepted (processed) offsets, generation and member id.
 pub fn TransactionalProducer.send_group_offsets(mut p: TransactionalProducer, mut c: Client, g: GroupConsumer) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
-    let offsets: Vec<TxnOffset> = []
-    for pos in g.consumer.positions {
-        if pos.offset is .Some(o) {
-            offsets.push(TxnOffset { topic: pos.topic.clone(), partition: pos.partition, offset: o })
-        }
-    }
-    p.send_offsets(mut c, g.group.group_id, g.generation_id, g.member_id, offsets)?
+    p.send_offsets(mut c, g.group.group_id, g.generation_id(), g.member_id(), g.processed())?
 }
 
-fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [TxnOffset]) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if offsets.is_empty() {
         return
     }

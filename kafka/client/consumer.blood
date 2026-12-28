@@ -44,6 +44,8 @@ pub struct Position {
     /// `.None` until resolved with ListOffsets from `start`.
     pub offset: Option<i64>
     pub start: StartFrom
+    /// Paused partitions stay assigned but aren't fetched.
+    pub paused: bool = false
 }
 
 pub struct Consumer {
@@ -103,11 +105,35 @@ pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64
     }
 }
 
-/// Fetches once from every leader of an assigned partition and returns the records, in offset order per
-/// partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
+/// Stops fetching a partition until `resume`; it stays assigned and keeps its position.
+pub fn Consumer.pause(mut cons: Consumer, topic: str, partition: i32) {
+    cons.set_paused(topic, partition, true)
+}
+
+pub fn Consumer.resume(mut cons: Consumer, topic: str, partition: i32) {
+    cons.set_paused(topic, partition, false)
+}
+
+fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: bool) {
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.paused = paused
+        }
+    }
+}
+
+/// Fetches once from every leader of an assigned, unpaused partition and returns the records, in offset
+/// order per partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
 pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
-    cons.resolve_positions(mut c)?
     let out: Vec<ConsumerRecord> = []
+    let wait = cons.config.max_wait_ms
+    cons.poll_into(mut c, wait, mut out)?
+    out
+}
+
+/// `poll`, waiting at most `max_wait_ms` and appending to `out`.
+fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    cons.resolve_positions(mut c)?
     let stale: Vec<str> = []
     let nodes: Vec<i32> = []
     for p in cons.positions {
@@ -121,7 +147,7 @@ pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> n
         }
     }
     for node in nodes {
-        let r = try cons.fetch_from(mut c, node, mut out)
+        let r = try cons.fetch_from(mut c, node, max_wait_ms, mut out)
         match move r {
             .Ok(topics) => {
                 for t in topics {
@@ -146,14 +172,13 @@ pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> n
     if !stale.is_empty() {
         c.refresh_metadata(stale)?
     }
-    out
 }
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let topics: Vec<kafka.protocol.FetchTopic> = []
     for p in cons.positions {
-        if (c.leader(p.topic, p.partition) ?? -1) != node {
+        if p.paused || (c.leader(p.topic, p.partition) ?? -1) != node {
             continue
         }
         let .Some(offset) = p.offset else { continue }
@@ -176,7 +201,7 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Ve
     }
     let id = c.correlation_id()
     let req = kafka.protocol.FetchRequest {
-        max_wait_ms: cons.config.max_wait_ms,
+        max_wait_ms,
         min_bytes: cons.config.min_bytes,
         max_bytes: cons.config.max_bytes,
         isolation_level: cons.config.isolation_level,
