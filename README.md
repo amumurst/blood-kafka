@@ -98,6 +98,36 @@ let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }   // aborted: the
 After a failed transaction the next `begin` aborts what's left of it, by bumping the epoch. If another instance
 fences the producer, every later `begin` fails.
 
+### Owning the producer
+
+The token API above leaves the producer in scope after it's fenced; using it again fails only at runtime.
+The second API moves the producer into the transaction and hands it back through the outcome. A fenced
+producer just isn't there any more:
+
+```blood
+loop (p: TransactionalProducer = producer) {
+    let t = match move p.open(mut c) {
+        .Open { txn } => txn
+        .NotOpened { producer, error } => { report(error); continue(producer) }
+        .Fenced { error } => break                     // no producer to misuse
+    }
+    let sent = try t.send(mut c, records)
+    match move (if sent.is_ok() { t.commit(mut c) } else { t.abort(mut c) }) {
+        .Committed { producer } | .Aborted { producer, .. } | .Unfinished { producer, .. } => continue(producer)
+        .Fenced { .. } => break
+    }
+}
+```
+
+Why both exist:
+- **Token API.** The producer stays a local guarded by `defer p.close(mut c)`, so `?` works around transactions.
+  Fencing is a runtime refusal. Use it when transactions are one part of a larger program.
+- **Owned API.** Fencing is a type-level fact, and every way a transaction ends must be matched. The cost: while a
+  transaction is open the producer lives inside it, so `defer` can't guard it, and every fallible step in between
+  must be handled rather than `?`-ed. Use it for a dedicated loop where being fenced must end this instance's work.
+
+Both share one implementation, and a producer can switch between them between transactions.
+
 ## Layout
 
 | Path | What |

@@ -1,0 +1,113 @@
+namespace kafka
+
+// The owned-producer transaction API against a broker (see txn_it_tests.blood for setup).
+
+/// Runs owned transactions 0..3, aborting number 1, and returns what each outcome was.
+fn owned_loop(mut c: Client, move producer: TransactionalProducer, marker: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let seen: Vec<str> = []
+    loop (p: TransactionalProducer = producer, i: u64 = 0) {
+        if i == 3 {
+            let _ = p.close(mut c)
+            break
+        }
+        let t = match move p.open(mut c) {
+            .Open { txn } => txn
+            .NotOpened { producer, error } => {
+                seen.push("not opened: ${error.show()}")
+                let _ = producer.close(mut c)
+                break
+            }
+            .Fenced { error } => {
+                seen.push("fenced: ${error.show()}")
+                break
+            }
+        }
+        let sent = try t.send(mut c, [txn_record(0, "$marker-$i")])
+        let outcome = if i == 1 || sent.is_err() { t.abort(mut c) } else { t.commit(mut c) }
+        match move outcome {
+            .Committed { producer } => {
+                seen.push("committed")
+                continue(producer, i + 1)
+            }
+            .Aborted { producer, error } => {
+                seen.push(if error is .Some(e) { "aborted: ${e.show()}" } else { "aborted" })
+                continue(producer, i + 1)
+            }
+            .Unfinished { producer, error } => {
+                seen.push("unfinished: ${error.show()}")
+                continue(producer, i + 1)
+            }
+            .Fenced { error } => {
+                seen.push("fenced: ${error.show()}")
+                break
+            }
+        }
+    }
+    seen
+}
+
+/// Opens an owned transaction, sends, lets a newer producer with the same id take over, then commits.
+/// Returns the outcome's name.
+fn fenced_outcome(mut c: Client, move p: TransactionalProducer, marker: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let t = match move p.open(mut c) {
+        .Open { txn } => txn
+        .NotOpened { producer, error } => {
+            let _ = producer.close(mut c)
+            return "not opened: ${error.show()}"
+        }
+        .Fenced { error } => return "fenced before: ${error.show()}"
+    }
+    let _ = try t.send(mut c, [txn_record(0, "$marker-zombie")])
+    let newer = try TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$marker" })
+    let name = match move t.commit(mut c) {
+        .Committed { producer } => {
+            let _ = producer.close(mut c)
+            "committed"
+        }
+        .Aborted { producer, error } => {
+            let _ = (producer.close(mut c), error)
+            "aborted"
+        }
+        .Unfinished { producer, error } => {
+            let _ = (producer.close(mut c), error)
+            "unfinished"
+        }
+        .Fenced { error } => {
+            let _ = error
+            "fenced"
+        }
+    }
+    match move newer {
+        .Ok(n) => {
+            let _ = n.close(mut c)
+            name
+        }
+        .Err(e) => "the newer producer failed: ${e.show()}"
+    }
+}
+
+test "txn broker: owned transactions hand the producer back after commit and abort" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "owned-${std.sys.Clock.now()}"
+        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
+        let seen = owned_loop(mut c, p, m)
+        let want: Vec<str> = ["committed", "aborted", "committed"]
+        assert seen == want
+        let visible = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+        let committed: Vec<str> = ["$m-0", "$m-2"]
+        assert visible == committed
+    }
+}
+
+test "txn broker: a fenced owned transaction takes the producer away" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "owned-fence-${std.sys.Clock.now()}"
+        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
+        assert fenced_outcome(mut c, p, m) == "fenced"
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty()
+    }
+}

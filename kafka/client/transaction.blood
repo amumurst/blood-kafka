@@ -5,6 +5,10 @@
 /// back, so leaving a transaction open (on any path, errors included) doesn't compile. `send` and
 /// `send_offsets` need the token, so writing outside a transaction doesn't compile either. The usual
 /// entry point is `transaction`, which commits when its body returns and aborts when it fails.
+///
+/// A second API, in `transaction_owned.blood`, moves the producer into the transaction and hands it back
+/// through the outcome, so a fenced producer is gone rather than merely refusing to work. Why both exist
+/// is explained there.
 namespace kafka
 
 /// Where a `TransactionalProducer` is between and during transactions.
@@ -219,8 +223,12 @@ fn txn_config_error(reason: str) -> ClientError {
 
 fn TransactionalProducer.check_not_fenced(p: TransactionalProducer) fails { ClientError } {
     if p.state == .Fenced {
-        fail ClientError.Broker { context: "transactional id ${p.transactional_id}", error: kafka.protocol.KafkaError { code: p.fatal }, message: .Some("the producer was fenced") }
+        fail p.fenced_error()
     }
+}
+
+fn TransactionalProducer.fenced_error(p: TransactionalProducer) -> ClientError {
+    ClientError.Broker { context: "transactional id ${p.transactional_id}", error: kafka.protocol.KafkaError { code: p.fatal }, message: .Some("the producer was fenced") }
 }
 
 /// `t` must be this producer's open transaction, which must not have failed.
