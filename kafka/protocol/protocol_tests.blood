@@ -56,3 +56,65 @@ test "Metadata v9 response decodes" {
     assert p1.isr == isr
     assert p1.offline_replicas == offline
 }
+
+test "Produce v9 request matches the Java client" {
+    let batch: Vec<u8> = [1, 2, 3]
+    let parts: Vec<PartitionProduceData> = [PartitionProduceData { partition: 2, records: batch }]
+    let topics: Vec<TopicProduceData> = [TopicProduceData { topic: "orders", partitions: parts }]
+    let got = encode_produce_request(9, "app", ProduceRequest { topics })
+    assert got == hex("00000029000000090000000900036170700000ffff0000753002076f7264657273020000000204010203000000")
+}
+
+test "Produce v9 response decodes, with per-partition errors" {
+    let bytes = hex("02076f726465727303000000020000000000000000002affffffffffffffff0000000000000000010000000000030006ffffffffffffffffffffffffffffffffffffffffffffffff020000000104626164000b6e6f74206c656164657200000000000000")
+    let d = kafka.wire.Decoder.new(bytes)
+    let r = decode_produce_response(mut d)?
+    assert d.is_empty()
+    let ps = r.topics[0].partitions
+    assert r.topics[0].topic == "orders"
+    assert ps[0].partition == 2
+    assert ps[0].error_code == 0
+    assert ps[0].base_offset == 42
+    assert ps[1].error_code == NOT_LEADER_OR_FOLLOWER
+    assert ps[1].error_message == .Some("not leader")
+    assert ps[1].record_errors[0].batch_index == 1
+    assert ps[1].record_errors[0].message == .Some("bad")
+}
+
+test "ListOffsets v6 request matches the Java client" {
+    let parts: Vec<ListOffsetsPartition> = [
+        ListOffsetsPartition { partition: 0, timestamp: EARLIEST_TIMESTAMP },
+        ListOffsetsPartition { partition: 1, timestamp: LATEST_TIMESTAMP },
+    ]
+    let topics: Vec<ListOffsetsTopic> = [ListOffsetsTopic { topic: "orders", partitions: parts }]
+    let got = encode_list_offsets_request(10, "app", READ_UNCOMMITTED, topics)
+    assert got == hex("00000040000200060000000a000361707000ffffffff0002076f72646572730300000000fffffffffffffffffffffffe0000000001ffffffffffffffffffffffff000000")
+}
+
+test "ListOffsets v6 response decodes" {
+    let d = kafka.wire.Decoder.new(hex("0000000002076f726465727302000000000000ffffffffffffffff000000000000000500000003000000"))
+    let r = decode_list_offsets_response(mut d)?
+    assert d.is_empty()
+    let p = r.topics[0].partitions[0]
+    assert p.offset == 5
+    assert p.leader_epoch == 3
+}
+
+test "Fetch v12 request matches the Java client" {
+    let parts: Vec<FetchPartition> = [FetchPartition { partition: 0, fetch_offset: 7 }]
+    let topics: Vec<FetchTopic> = [FetchTopic { topic: "orders", partitions: parts }]
+    let got = encode_fetch_request(11, "app", FetchRequest { topics })
+    assert got == hex("000000550001000c0000000b000361707000ffffffff000001f400000001032000000000000000ffffffff02076f72646572730200000000ffffffff0000000000000007ffffffffffffffffffffffff001000000000010100")
+}
+
+test "Fetch v12 response decodes" {
+    let d = kafka.wire.Decoder.new(hex("0000000000000000000002076f726465727302000000000000000000000000000a000000000000000a000000000000000000ffffffff04010203000000"))
+    let r = decode_fetch_response(mut d)?
+    assert d.is_empty()
+    let p = r.topics[0].partitions[0]
+    assert p.high_watermark == 10
+    assert p.aborted_transactions.is_empty()
+    assert p.preferred_read_replica == -1
+    let want: Vec<u8> = [1, 2, 3]
+    assert p.records == want
+}

@@ -1,0 +1,107 @@
+namespace kafka.protocol
+
+// Expected bytes come from org.apache.kafka:kafka-clients 3.9.0 (tools/java-reference/messages.scala, messages3).
+
+fn gx(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+fn decoder_done(d: kafka.wire.Decoder) -> bool {
+    d.is_empty()
+}
+
+test "FindCoordinator v3 round trip" {
+    assert encode_find_coordinator_request(12, "app", "my-group", COORDINATOR_GROUP) == gx("00000019000a00030000000c000361707000096d792d67726f75700000")
+    let d = kafka.wire.Decoder.new(gx("00000000000000000000010362310000238400"))
+    let r = decode_find_coordinator_response(mut d)?
+    assert decoder_done(d)
+    assert r.node_id == 1
+    assert r.host == "b1"
+    assert r.port == 9092
+}
+
+test "JoinGroup v6 round trip" {
+    let sub = encode_subscription(Subscription { topics: ["orders"] })
+    assert sub == gx("00000000000100066f7264657273ffffffff")
+    let protocols: Vec<GroupProtocol> = [GroupProtocol { name: "range", metadata: sub }]
+    let req = JoinGroupRequest { group_id: "my-group", session_timeout_ms: 45000, rebalance_timeout_ms: 300000, member_id: "", protocols }
+    assert encode_join_group_request(13, "app", req) == gx("00000046000b00060000000d000361707000096d792d67726f75700000afc8000493e0010009636f6e73756d6572020672616e67651300000000000100066f7264657273ffffffff0000")
+    let d = kafka.wire.Decoder.new(gx("000000000000000000030672616e6765046d2d31046d2d3103046d2d31001300000000000100066f7264657273ffffffff00046d2d3204692d321300000000000100066f7264657273ffffffff0000"))
+    let r = decode_join_group_response(mut d)?
+    assert decoder_done(d)
+    assert r.generation_id == 3
+    assert r.protocol_name == "range"
+    assert r.is_leader()
+    assert r.members.len() == 2
+    assert r.members[1].group_instance_id == .Some("i-2")
+    let s = decode_subscription(r.members[1].metadata)?
+    assert s.topics.len() == 1
+    assert s.topics[0] == "orders"
+}
+
+test "SyncGroup v4 round trip" {
+    let one: Vec<u8> = [9]
+    let assignments: Vec<SyncGroupAssignment> = [SyncGroupAssignment { member_id: "m-1", assignment: one }]
+    let req = SyncGroupRequest { group_id: "my-group", generation_id: 3, member_id: "m-1", assignments }
+    assert encode_sync_group_request(14, "app", req) == gx("00000029000e00040000000e000361707000096d792d67726f757000000003046d2d310002046d2d3102090000")
+    let d = kafka.wire.Decoder.new(gx("00000000000003090800"))
+    let r = decode_sync_group_response(mut d)?
+    let want: Vec<u8> = [9, 8]
+    assert r.assignment == want
+}
+
+test "Heartbeat and LeaveGroup v4 round trip" {
+    assert encode_heartbeat_request(15, "app", "my-group", 3, "m-1", .None) == gx("00000021000c00040000000f000361707000096d792d67726f757000000003046d2d310000")
+    assert decode_heartbeat_response(mut kafka.wire.Decoder.new(gx("00000000001b00")))? == REBALANCE_IN_PROGRESS
+    assert encode_leave_group_request(16, "app", "my-group", "m-1", .None) == gx("0000001f000d000400000010000361707000096d792d67726f757002046d2d31000000")
+    assert decode_leave_group_response(mut kafka.wire.Decoder.new(gx("00000000000002046d2d310100190000")))? == UNKNOWN_MEMBER_ID
+}
+
+test "OffsetCommit v8 and OffsetFetch v6 round trip" {
+    let parts: Vec<OffsetCommitPartition> = [OffsetCommitPartition { partition: 0, offset: 100 }]
+    let topics: Vec<OffsetCommitTopic> = [OffsetCommitTopic { topic: "orders", partitions: parts }]
+    let req = OffsetCommitRequest { group_id: "my-group", generation_id: 3, member_id: "m-1", topics }
+    assert encode_offset_commit_request(17, "app", req) == gx("0000003d0008000800000011000361707000096d792d67726f757000000003046d2d310002076f726465727302000000000000000000000064ffffffff00000000")
+    let errs = decode_offset_commit_response(mut kafka.wire.Decoder.new(gx("0000000002076f726465727302000000000000000000")))?
+    assert errs.len() == 1
+    assert errs[0].error_code == 0
+
+    let ps: Vec<i32> = [0, 1]
+    let ft: Vec<OffsetFetchTopic> = [OffsetFetchTopic { topic: "orders", partitions: ps }]
+    assert encode_offset_fetch_request(18, "app", "my-group", .Some(ft)) == gx("0000002a0009000600000012000361707000096d792d67726f757002076f72646572730300000000000000010000")
+    let d = kafka.wire.Decoder.new(gx("0000000002076f726465727303000000000000000000000064ffffffff0100000000000001ffffffffffffffffffffffff0100000000000000"))
+    let r = decode_offset_fetch_response(mut d)?
+    assert decoder_done(d)
+    assert r.offsets.len() == 2
+    assert r.offsets[0].offset == 100
+    assert r.offsets[1].offset == -1
+}
+
+test "SASL handshake v1 uses request header v1, authenticate v2 is flexible" {
+    // Java's vector, with the header-v2 tagged-fields byte removed: SaslHandshake isn't flexible.
+    assert encode_sasl_handshake_request(19, "app", "PLAIN") == gx("00000014001100010000001300036170700005504c41494e")
+    let h = decode_sasl_handshake_response(mut kafka.wire.Decoder.new(gx("0000000000020005504c41494e000d534352414d2d5348412d323536")))?
+    assert h.mechanisms.len() == 2
+    assert h.mechanisms[1] == "SCRAM-SHA-256"
+    let auth: Vec<u8> = [0, 'u', 0, 'p']
+    assert encode_sasl_authenticate_request(20, "app", auth) == gx("000000140024000200000014000361707000050075007000")
+    let a = decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(gx("00000001000000000036ee8000")))?
+    assert a.error_code == 0
+    assert a.session_lifetime_ms == 3600000
+}
+
+test "reads subscriptions and assignments the Java client writes, v0 and v3" {
+    let s3 = decode_subscription(gx("00030000000200066f726465727300057573657273ffffffff0000000100066f726465727300000001000000010000000400067261636b2d61"))?
+    assert s3.topics.len() == 2
+    assert s3.topics[1] == "users"
+    assert s3.user_data.is_none()
+    let a3 = decode_assignment(gx("00030000000100066f7264657273000000020000000000000002ffffffff"))?
+    assert a3.partitions[0].topic == "orders"
+    let want: Vec<i32> = [0, 2]
+    assert a3.partitions[0].partitions == want
+    let ours = encode_assignment(Assignment { partitions: [TopicPartitions { topic: "orders", partitions: want }] })
+    assert ours == gx("00000000000100066f7264657273000000020000000000000002ffffffff")
+    assert decode_assignment([])?.partitions.is_empty()
+}

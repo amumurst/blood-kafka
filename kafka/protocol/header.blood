@@ -2,11 +2,14 @@
 namespace kafka.protocol
 
 /// An API key and the one version of it this client speaks. Pinned versions are all flexible
-/// (compact encodings + tagged fields) and supported by every broker from Kafka 2.8 on.
+/// (compact encodings + tagged fields), except SaslHandshake, which has no flexible version.
+/// All are supported by every broker from Kafka 2.8 on.
 @derive(Copy, Eq, Show)
 pub struct Api {
     pub key: i16
     pub version: i16
+    /// Flexible versions use request header v2 and response header v1; the rest use v1 and v0.
+    pub flexible: bool = true
 }
 
 pub const PRODUCE: Api = Api { key: 0, version: 9 }
@@ -20,11 +23,11 @@ pub const JOIN_GROUP: Api = Api { key: 11, version: 6 }
 pub const HEARTBEAT: Api = Api { key: 12, version: 4 }
 pub const LEAVE_GROUP: Api = Api { key: 13, version: 4 }
 pub const SYNC_GROUP: Api = Api { key: 14, version: 4 }
-pub const SASL_HANDSHAKE: Api = Api { key: 17, version: 1 }
+pub const SASL_HANDSHAKE: Api = Api { key: 17, version: 1, flexible: false }
 pub const API_VERSIONS: Api = Api { key: 18, version: 3 }
 pub const SASL_AUTHENTICATE: Api = Api { key: 36, version: 2 }
 
-/// Starts a size-prefixed request with header v2. Write the body, then call `finish_request`.
+/// Starts a size-prefixed request with header v2 (v1 for a non-flexible API). Write the body, then call `finish_request`.
 pub fn begin_request(api: Api, correlation_id: i32, client_id: str) -> kafka.wire.Encoder {
     let e = kafka.wire.Encoder.new()
     e.i32(0)
@@ -33,7 +36,9 @@ pub fn begin_request(api: Api, correlation_id: i32, client_id: str) -> kafka.wir
     e.i32(correlation_id)
     // client_id stays a classic nullable string in header v2, unlike the rest of a flexible message.
     e.nullable_string(.Some(client_id.clone()))
-    e.no_tagged_fields()
+    if api.flexible {
+        e.no_tagged_fields()
+    }
     e
 }
 
@@ -48,7 +53,7 @@ pub fn finish_request(move e: kafka.wire.Encoder) -> Vec<u8> {
 /// ApiVersions responses always use header v0, so a client can parse one it can't fully understand.
 pub fn read_response_header(mut d: kafka.wire.Decoder, api: Api) -> i32 fails { kafka.wire.WireError } {
     let correlation_id = d.i32()?
-    if api.key != API_VERSIONS.key {
+    if api.flexible && api.key != API_VERSIONS.key {
         d.skip_tagged_fields()?
     }
     correlation_id

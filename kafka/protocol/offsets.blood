@@ -1,0 +1,135 @@
+/// Committed group offsets: OffsetCommit v8 and OffsetFetch v6.
+namespace kafka.protocol
+
+pub struct OffsetCommitPartition {
+    pub partition: i32
+    pub offset: i64
+    pub leader_epoch: i32 = -1
+    pub metadata: Option<str> = .None
+}
+
+pub struct OffsetCommitTopic {
+    pub topic: str
+    pub partitions: Vec<OffsetCommitPartition>
+}
+
+pub struct OffsetCommitRequest {
+    pub group_id: str
+    /// -1 with an empty member id commits outside any group generation (manual assignment).
+    pub generation_id: i32 = -1
+    pub member_id: str = ""
+    pub group_instance_id: Option<str> = .None
+    pub topics: Vec<OffsetCommitTopic>
+}
+
+/// A (topic, partition, error) triple from an offsets response.
+pub struct PartitionError {
+    pub topic: str
+    pub partition: i32
+    pub error_code: i16
+}
+
+pub fn encode_offset_commit_request(correlation_id: i32, client_id: str, r: OffsetCommitRequest) -> Vec<u8> {
+    let e = begin_request(OFFSET_COMMIT, correlation_id, client_id)
+    e.compact_string(r.group_id)
+    e.i32(r.generation_id)
+    e.compact_string(r.member_id)
+    e.compact_nullable_string(r.group_instance_id.clone())
+    e.compact_array_len(r.topics.len())
+    for t in r.topics {
+        e.compact_string(t.topic)
+        e.compact_array_len(t.partitions.len())
+        for p in t.partitions {
+            e.i32(p.partition)
+            e.i64(p.offset)
+            e.i32(p.leader_epoch)
+            e.compact_nullable_string(p.metadata.clone())
+            e.no_tagged_fields()
+        }
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_request(move e)
+}
+
+/// Every partition's result; check each `error_code`.
+pub fn decode_offset_commit_response(mut d: kafka.wire.Decoder) -> Vec<PartitionError> fails { kafka.wire.WireError } {
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<PartitionError> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let error_code = d.i16()?
+            d.skip_tagged_fields()?
+            out.push(PartitionError { topic: topic.clone(), partition, error_code })
+        }
+        d.skip_tagged_fields()?
+    }
+    d.skip_tagged_fields()?
+    out
+}
+
+pub struct OffsetFetchTopic {
+    pub topic: str
+    pub partitions: Vec<i32>
+}
+
+pub struct CommittedOffset {
+    pub topic: str
+    pub partition: i32
+    /// -1 when the group has no committed offset for the partition.
+    pub offset: i64
+    pub leader_epoch: i32
+    pub metadata: Option<str>
+    pub error_code: i16
+}
+
+pub struct OffsetFetchResponse {
+    pub throttle_time_ms: i32
+    pub offsets: Vec<CommittedOffset>
+    pub error_code: i16
+}
+
+/// `topics: .None` fetches every partition the group has committed.
+pub fn encode_offset_fetch_request(correlation_id: i32, client_id: str, group_id: str, topics: Option<Vec<OffsetFetchTopic>>) -> Vec<u8> {
+    let e = begin_request(OFFSET_FETCH, correlation_id, client_id)
+    e.compact_string(group_id)
+    match topics {
+        .Some(ts) => {
+            e.compact_array_len(ts.len())
+            for t in ts {
+                e.compact_string(t.topic)
+                e.compact_array_len(t.partitions.len())
+                for p in t.partitions {
+                    e.i32(p)
+                }
+                e.no_tagged_fields()
+            }
+        }
+        .None => e.compact_null_array()
+    }
+    e.no_tagged_fields()
+    finish_request(move e)
+}
+
+pub fn decode_offset_fetch_response(mut d: kafka.wire.Decoder) -> OffsetFetchResponse fails { kafka.wire.WireError } {
+    let throttle_time_ms = d.i32()?
+    let offsets: Vec<CommittedOffset> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let offset = d.i64()?
+            let leader_epoch = d.i32()?
+            let metadata = d.compact_nullable_string()?
+            let error_code = d.i16()?
+            d.skip_tagged_fields()?
+            offsets.push(CommittedOffset { topic: topic.clone(), partition, offset, leader_epoch, metadata, error_code })
+        }
+        d.skip_tagged_fields()?
+    }
+    let error_code = d.i16()?
+    d.skip_tagged_fields()?
+    OffsetFetchResponse { throttle_time_ms, offsets, error_code }
+}

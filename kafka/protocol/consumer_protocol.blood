@@ -1,0 +1,76 @@
+/// The "consumer" group protocol's member metadata and assignments, carried as opaque bytes in
+/// JoinGroup and SyncGroup. Versioned (an i16 prefix) but never flexible. We write v0 and read any
+/// version, ignoring fields we don't use, so we can share a group with Java consumers.
+namespace kafka.protocol
+
+pub struct TopicPartitions {
+    pub topic: str
+    pub partitions: Vec<i32>
+}
+
+pub struct Subscription {
+    pub topics: Vec<str>
+    pub user_data: Option<Vec<u8>> = .None
+}
+
+pub struct Assignment {
+    pub partitions: Vec<TopicPartitions>
+    pub user_data: Option<Vec<u8>> = .None
+}
+
+pub fn encode_subscription(s: Subscription) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    e.i16(0)
+    e.array_len(s.topics.len())
+    for t in s.topics {
+        e.string(t)
+    }
+    e.nullable_bytes(s.user_data.clone())
+    e.into_vec()
+}
+
+pub fn decode_subscription(bytes: [u8]) -> Subscription fails { kafka.wire.WireError } {
+    let d = kafka.wire.Decoder.new(bytes)
+    let _version = d.i16()?
+    let topics: Vec<str> = []
+    for _ in 0..(d.array_len()? ?? 0) {
+        topics.push(d.string()?)
+    }
+    let user_data: Option<Vec<u8>> = if d.is_empty() { .None } else { d.nullable_bytes()? }
+    Subscription { topics, user_data }
+}
+
+pub fn encode_assignment(a: Assignment) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    e.i16(0)
+    e.array_len(a.partitions.len())
+    for tp in a.partitions {
+        e.string(tp.topic)
+        e.array_len(tp.partitions.len())
+        for p in tp.partitions {
+            e.i32(p)
+        }
+    }
+    e.nullable_bytes(a.user_data.clone())
+    e.into_vec()
+}
+
+/// An empty assignment (no bytes) is what the broker sends a member that was assigned nothing.
+pub fn decode_assignment(bytes: [u8]) -> Assignment fails { kafka.wire.WireError } {
+    if bytes.is_empty() {
+        return Assignment { partitions: [] }
+    }
+    let d = kafka.wire.Decoder.new(bytes)
+    let _version = d.i16()?
+    let partitions: Vec<TopicPartitions> = []
+    for _ in 0..(d.array_len()? ?? 0) {
+        let topic = d.string()?
+        let ps: Vec<i32> = []
+        for _ in 0..(d.array_len()? ?? 0) {
+            ps.push(d.i32()?)
+        }
+        partitions.push(TopicPartitions { topic, partitions: ps })
+    }
+    let user_data: Option<Vec<u8>> = if d.is_empty() { .None } else { d.nullable_bytes()? }
+    Assignment { partitions, user_data }
+}

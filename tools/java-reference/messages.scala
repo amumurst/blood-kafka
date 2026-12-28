@@ -42,3 +42,94 @@ def out(name: String, a: Array[Byte]) = println(s"$name ${hex(a)}")
   val topics = new MetadataResponseData.MetadataResponseTopicCollection()
   topics.add(new MetadataResponseData.MetadataResponseTopic().setErrorCode(0).setName("orders").setIsInternal(false).setPartitions(parts))
   out("metadata_resp", ser(new MetadataResponseData().setThrottleTimeMs(0).setBrokers(brokers).setClusterId("c1").setControllerId(1).setTopics(topics), 9))
+
+@main def messages2(): Unit =
+  val recs = Array[Byte](1, 2, 3)
+  out("produce_req", req(0, 9, 9, new ProduceRequestData().setAcks(-1).setTimeoutMs(30000).setTransactionalId(null)
+    .setTopicData(new ProduceRequestData.TopicProduceDataCollection(List(
+      new ProduceRequestData.TopicProduceData().setName("orders").setPartitionData(List(
+        new ProduceRequestData.PartitionProduceData().setIndex(2).setRecords(org.apache.kafka.common.record.MemoryRecords.readableRecords(ByteBuffer.wrap(recs)))
+      ).asJava)).asJava.iterator()))))
+  val presp = new ProduceResponseData().setThrottleTimeMs(0)
+  presp.responses().add(new ProduceResponseData.TopicProduceResponse().setName("orders").setPartitionResponses(List(
+    new ProduceResponseData.PartitionProduceResponse().setIndex(2).setErrorCode(0).setBaseOffset(42).setLogAppendTimeMs(-1).setLogStartOffset(0),
+    new ProduceResponseData.PartitionProduceResponse().setIndex(3).setErrorCode(6).setBaseOffset(-1).setErrorMessage("not leader")
+      .setRecordErrors(List(new ProduceResponseData.BatchIndexAndErrorMessage().setBatchIndex(1).setBatchIndexErrorMessage("bad")).asJava),
+  ).asJava))
+  out("produce_resp", ser(presp, 9))
+
+  out("list_offsets_req", req(2, 6, 10, new ListOffsetsRequestData().setReplicaId(-1).setIsolationLevel(0).setTopics(List(
+    new ListOffsetsRequestData.ListOffsetsTopic().setName("orders").setPartitions(List(
+      new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-2),
+      new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-1),
+    ).asJava)).asJava)))
+  out("list_offsets_resp", ser(new ListOffsetsResponseData().setThrottleTimeMs(0).setTopics(List(
+    new ListOffsetsResponseData.ListOffsetsTopicResponse().setName("orders").setPartitions(List(
+      new ListOffsetsResponseData.ListOffsetsPartitionResponse().setPartitionIndex(0).setErrorCode(0).setTimestamp(-1).setOffset(5).setLeaderEpoch(3),
+    ).asJava)).asJava), 6))
+
+  out("fetch_req", req(1, 12, 11, new FetchRequestData().setReplicaId(-1).setMaxWaitMs(500).setMinBytes(1).setMaxBytes(52428800)
+    .setIsolationLevel(0).setSessionId(0).setSessionEpoch(-1).setRackId("").setTopics(List(
+      new FetchRequestData.FetchTopic().setTopic("orders").setPartitions(List(
+        new FetchRequestData.FetchPartition().setPartition(0).setFetchOffset(7).setPartitionMaxBytes(1048576)
+      ).asJava)).asJava)))
+  out("fetch_resp", ser(new FetchResponseData().setThrottleTimeMs(0).setErrorCode(0).setSessionId(0).setResponses(List(
+    new FetchResponseData.FetchableTopicResponse().setTopic("orders").setPartitions(List(
+      new FetchResponseData.PartitionData().setPartitionIndex(0).setErrorCode(0).setHighWatermark(10).setLastStableOffset(10)
+        .setLogStartOffset(0).setAbortedTransactions(null).setPreferredReadReplica(-1)
+        .setRecords(org.apache.kafka.common.record.MemoryRecords.readableRecords(ByteBuffer.wrap(recs)))
+    ).asJava)).asJava), 12))
+
+@main def messages3(): Unit =
+  import org.apache.kafka.clients.consumer.internals.ConsumerProtocol
+  import org.apache.kafka.clients.consumer.ConsumerPartitionAssignor
+  import org.apache.kafka.common.TopicPartition
+  def bytes(bb: ByteBuffer) = { val a = new Array[Byte](bb.remaining()); bb.get(a); a }
+  out("find_coordinator_req", req(10, 3, 12, new FindCoordinatorRequestData().setKey("my-group").setKeyType(0)))
+  out("find_coordinator_resp", ser(new FindCoordinatorResponseData().setThrottleTimeMs(0).setErrorCode(0).setErrorMessage(null)
+    .setNodeId(1).setHost("b1").setPort(9092), 3))
+  val sub = Array[Byte](0, 0, 0, 0, 0, 1, 0, 6, 'o', 'r', 'd', 'e', 'r', 's', -1, -1, -1, -1)
+  out("join_group_req", req(11, 6, 13, new JoinGroupRequestData().setGroupId("my-group").setSessionTimeoutMs(45000)
+    .setRebalanceTimeoutMs(300000).setMemberId("").setGroupInstanceId(null).setProtocolType("consumer")
+    .setProtocols(new JoinGroupRequestData.JoinGroupRequestProtocolCollection(List(
+      new JoinGroupRequestData.JoinGroupRequestProtocol().setName("range").setMetadata(sub)).asJava.iterator()))))
+  out("join_group_resp", ser(new JoinGroupResponseData().setThrottleTimeMs(0).setErrorCode(0).setGenerationId(3)
+    .setProtocolName("range").setLeader("m-1").setMemberId("m-1").setMembers(List(
+      new JoinGroupResponseData.JoinGroupResponseMember().setMemberId("m-1").setMetadata(sub),
+      new JoinGroupResponseData.JoinGroupResponseMember().setMemberId("m-2").setGroupInstanceId("i-2").setMetadata(sub),
+    ).asJava), 6))
+  out("sync_group_req", req(14, 4, 14, new SyncGroupRequestData().setGroupId("my-group").setGenerationId(3).setMemberId("m-1")
+    .setAssignments(List(new SyncGroupRequestData.SyncGroupRequestAssignment().setMemberId("m-1").setAssignment(Array[Byte](9))).asJava)))
+  out("sync_group_resp", ser(new SyncGroupResponseData().setThrottleTimeMs(0).setErrorCode(0).setAssignment(Array[Byte](9, 8)), 4))
+  out("heartbeat_req", req(12, 4, 15, new HeartbeatRequestData().setGroupId("my-group").setGenerationId(3).setMemberId("m-1")))
+  out("heartbeat_resp", ser(new HeartbeatResponseData().setThrottleTimeMs(0).setErrorCode(27), 4))
+  out("leave_group_req", req(13, 4, 16, new LeaveGroupRequestData().setGroupId("my-group").setMembers(List(
+    new LeaveGroupRequestData.MemberIdentity().setMemberId("m-1")).asJava)))
+  out("leave_group_resp", ser(new LeaveGroupResponseData().setThrottleTimeMs(0).setErrorCode(0).setMembers(List(
+    new LeaveGroupResponseData.MemberResponse().setMemberId("m-1").setErrorCode(25)).asJava), 4))
+  out("offset_commit_req", req(8, 8, 17, new OffsetCommitRequestData().setGroupId("my-group").setGenerationIdOrMemberEpoch(3)
+    .setMemberId("m-1").setTopics(List(new OffsetCommitRequestData.OffsetCommitRequestTopic().setName("orders").setPartitions(List(
+      new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(0).setCommittedOffset(100).setCommittedMetadata(null)
+    ).asJava)).asJava)))
+  out("offset_commit_resp", ser(new OffsetCommitResponseData().setThrottleTimeMs(0).setTopics(List(
+    new OffsetCommitResponseData.OffsetCommitResponseTopic().setName("orders").setPartitions(List(
+      new OffsetCommitResponseData.OffsetCommitResponsePartition().setPartitionIndex(0).setErrorCode(0)).asJava)).asJava), 8))
+  out("offset_fetch_req", req(9, 6, 18, new OffsetFetchRequestData().setGroupId("my-group").setTopics(List(
+    new OffsetFetchRequestData.OffsetFetchRequestTopic().setName("orders").setPartitionIndexes(List(Integer.valueOf(0), Integer.valueOf(1)).asJava)).asJava)))
+  out("offset_fetch_resp", ser(new OffsetFetchResponseData().setThrottleTimeMs(0).setErrorCode(0).setTopics(List(
+    new OffsetFetchResponseData.OffsetFetchResponseTopic().setName("orders").setPartitions(List(
+      new OffsetFetchResponseData.OffsetFetchResponsePartition().setPartitionIndex(0).setCommittedOffset(100).setMetadata(""),
+      new OffsetFetchResponseData.OffsetFetchResponsePartition().setPartitionIndex(1).setCommittedOffset(-1).setMetadata(""),
+    ).asJava)).asJava), 6))
+  out("sasl_handshake_req", req(17, 1, 19, new SaslHandshakeRequestData().setMechanism("PLAIN")).patch(10, Nil, 0))
+  out("sasl_handshake_resp", ser(new SaslHandshakeResponseData().setErrorCode(0).setMechanisms(List("PLAIN", "SCRAM-SHA-256").asJava), 1))
+  out("sasl_auth_req", req(36, 2, 20, new SaslAuthenticateRequestData().setAuthBytes("\u0000u\u0000p".getBytes)))
+  out("sasl_auth_resp", ser(new SaslAuthenticateResponseData().setErrorCode(0).setErrorMessage(null).setAuthBytes(Array[Byte]()).setSessionLifetimeMs(3600000), 2))
+  val jsub = new ConsumerPartitionAssignor.Subscription(List("orders", "users").asJava, null,
+    List(new TopicPartition("orders", 1)).asJava, 4, java.util.Optional.of("rack-a"))
+  out("java_subscription_v3", bytes(ConsumerProtocol.serializeSubscription(jsub, 3.toShort)))
+  out("java_assignment_v3", bytes(ConsumerProtocol.serializeAssignment(new ConsumerPartitionAssignor.Assignment(
+    List(new TopicPartition("orders", 0), new TopicPartition("orders", 2)).asJava), 3.toShort)))
+  out("java_subscription_v0", bytes(ConsumerProtocol.serializeSubscription(new ConsumerPartitionAssignor.Subscription(List("orders").asJava), 0.toShort)))
+  out("java_assignment_v0", bytes(ConsumerProtocol.serializeAssignment(new ConsumerPartitionAssignor.Assignment(
+    List(new TopicPartition("orders", 0), new TopicPartition("orders", 2)).asJava), 0.toShort)))
