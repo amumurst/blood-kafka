@@ -46,8 +46,13 @@ pub enum Sasl {
 pub struct ClientConfig {
     pub bootstrap: Vec<BrokerAddress>
     pub client_id: str = "blood-kafka"
+    /// Covers the TCP connect and the TLS handshake.
     pub connect_timeout_ms: u64 = 10_000
-    /// Credentials sent with SASL/PLAIN on every connection.
+    /// How long to wait for a broker's response before giving up on the connection.
+    pub request_timeout_ms: u64 = 30_000
+    /// Connect with TLS (`SSL`, or `SASL_SSL` together with `sasl`).
+    pub tls: Option<TlsConfig> = .None
+    /// Credentials sent with SASL on every connection.
     pub sasl: Option<Sasl> = .None
     /// How many times a request is retried after a retriable error.
     pub retries: u32 = 5

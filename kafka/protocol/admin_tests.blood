@@ -1,0 +1,45 @@
+namespace kafka.protocol
+
+// Expected bytes come from org.apache.kafka:kafka-clients 3.9.0 (tools/java-reference/messages.scala, admin).
+
+test "CreateTopics v7 request matches Java" {
+    let compact: Vec<TopicConfig> = [TopicConfig { name: "cleanup.policy", value: .Some("compact") }]
+    let req = CreateTopicsRequest {
+        topics: [
+            CreatableTopic { name: "orders", partitions: 3, configs: compact },
+            CreatableTopic { name: "users", replication_factor: 2 },
+        ],
+        timeout_ms: 10000,
+    }
+    assert encode_create_topics_request(11, "app", req) == gx("0000004c001300070000000b00036170700003076f726465727300000003ffff01020f636c65616e75702e706f6c69637908636f6d706163740000067573657273ffffffff0002010100000027100000")
+}
+
+test "CreateTopics v7 response decodes Java's" {
+    let d = kafka.wire.Decoder.new(gx("0000000003076f72646572730102030405060708090a0b0c0d0e0f10000000000000030001020f636c65616e75702e706f6c69637908636f6d7061637400010000000675736572730000000000000000000000000000000000241e546f706963202775736572732720616c7265616479206578697374732effffffffffff000000"))
+    let r = decode_create_topics_response(mut d)?
+    assert decoder_done(d)
+    assert r.len() == 2
+    assert r[0].name == "orders"
+    assert r[0].error_code == NONE
+    assert r[0].topic_id[0] == 1 && r[0].topic_id[15] == 16
+    assert r[0].partitions == 3
+    assert r[0].replication_factor == 1
+    assert r[1].name == "users"
+    assert r[1].error_code == TOPIC_ALREADY_EXISTS
+    assert r[1].error_message == .Some("Topic 'users' already exists.")
+    assert r[1].partitions == -1
+}
+
+test "DeleteTopics v6 matches Java" {
+    let names: Vec<str> = ["orders"]
+    assert encode_delete_topics_request(12, "app", names, 5000) == gx("0000002c001400060000000c00036170700002076f726465727300000000000000000000000000000000000000138800")
+    let d = kafka.wire.Decoder.new(gx("0000000003076f7264657273000000000000000000000000000000000000000005676f6e6500000000000000000000000000000000000308756e6b6e6f776e0000"))
+    let r = decode_delete_topics_response(mut d)?
+    assert decoder_done(d)
+    assert r.len() == 2
+    assert r[0].name == .Some("orders")
+    assert r[0].error_code == NONE
+    assert r[1].name == .Some("gone")
+    assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+    assert r[1].error_message == .Some("unknown")
+}

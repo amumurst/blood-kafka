@@ -38,7 +38,7 @@ struct PartitionBatch {
 /// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
 /// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
 /// metadata refresh, up to `client.config.retries` times.
-pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -133,13 +133,13 @@ fn Client.partition_records(c: Client, records: [ProducerRecord], seed: u64) -> 
         if partition < 0 || partition.to_u64() >= info.partitions.len() {
             fail ClientError.UnknownTopic { topic: "${r.topic} partition $partition" }
         }
-        let found = false
-        for b in mut batches {
+        let found = for b in mut batches {
             if b.partition == partition && b.topic == r.topic {
                 b.indices.push(i)
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !found {
             batches.push(PartitionBatch { topic: r.topic.clone(), partition, indices: [i] })
@@ -168,7 +168,7 @@ fn Client.produce_to(
     timestamps: [i64],
     batches: [PartitionBatch],
     mut results: Vec<RecordMetadata>,
-) -> Vec<PartitionBatch> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+) -> Vec<PartitionBatch> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let mine: Vec<u64> = []
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
@@ -186,13 +186,13 @@ fn Client.produce_to(
             e => fail ClientError.Records { error: e }
         }
         let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
-        let placed = false
-        for t in mut topics {
+        let placed = for t in mut topics {
             if t.topic == b.topic {
                 t.partitions.push(part.clone())
-                placed = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !placed {
             topics.push(kafka.protocol.TopicProduceData { topic: b.topic.clone(), partitions: [part] })

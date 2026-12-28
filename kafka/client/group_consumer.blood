@@ -40,7 +40,7 @@ pub fn GroupConsumer.assignment(g: GroupConsumer) -> Vec<Position> {
 
 /// Joins the group if needed, heartbeats when due, and fetches. Call it more often than the session
 /// timeout: heartbeats are sent from here, so a gap longer than `session_timeout_ms` loses membership.
-pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if !g.joined {
         g.join(mut c)?
     } else if std.sys.Clock.now() - g.last_heartbeat_ns >= g.group.heartbeat_interval_ms * 1_000_000 {
@@ -52,7 +52,7 @@ pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Vec<ConsumerRe
 }
 
 /// Commits the current positions (the offset of the next record to read) for every owned partition.
-pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if !g.joined {
         return .Rebalancing
     }
@@ -99,7 +99,7 @@ pub fn GroupConsumer.commit(mut g: GroupConsumer, mut c: Client) -> Membership n
 }
 
 /// Leaves the group so its partitions are reassigned right away instead of after the session timeout.
-pub fn GroupConsumer.close(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+pub fn GroupConsumer.close(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if !g.joined || g.group.group_instance_id.is_some() {
         // Static members keep their partitions through restarts; leaving would trigger a rebalance.
         return
@@ -135,7 +135,7 @@ fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
     false
 }
 
-fn GroupConsumer.heartbeat(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+fn GroupConsumer.heartbeat(mut g: GroupConsumer, mut c: Client) -> Membership needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let id = c.correlation_id()
     let frame = kafka.protocol.encode_heartbeat_request(id, c.config.client_id, g.group.group_id, g.generation_id, g.member_id, g.group.group_instance_id)
     let body = g.call_coordinator(mut c, kafka.protocol.HEARTBEAT, id, frame)?
@@ -153,11 +153,13 @@ fn GroupConsumer.heartbeat(mut g: GroupConsumer, mut c: Client) -> Membership ne
 }
 
 /// Sends to the coordinator, finding it first if needed. A connection failure forgets the coordinator.
-fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafka.protocol.Api, id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafka.protocol.Api, id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if g.coordinator < 0 {
         g.coordinator = c.find_coordinator(g.group.group_id)?
     }
-    let r = try c.call(g.coordinator, api, id, frame)
+    // The coordinator holds JoinGroup until every member has joined, up to the rebalance timeout.
+    let timeout_ms = if api.key == kafka.protocol.JOIN_GROUP.key { g.group.rebalance_timeout_ms.to_u64() + 5000 } else { c.config.request_timeout_ms }
+    let r = try c.call_within(g.coordinator, api, id, frame, timeout_ms)
     match move r {
         .Ok(body) => body
         .Err(e) => {
@@ -169,7 +171,7 @@ fn GroupConsumer.call_coordinator(mut g: GroupConsumer, mut c: Client, api: kafk
 
 /// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
 /// each assigned partition at the group's committed offset (or per the reset policy).
-fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     c.ensure_topics(g.topics)?
     let attempts: u32 = 0
     loop {
@@ -215,7 +217,7 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { std.sys.Net, 
     }
 }
 
-fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.topics.clone() })
     let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
     let req = kafka.protocol.JoinGroupRequest {
@@ -234,7 +236,7 @@ fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protoco
     }
 }
 
-fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let req = kafka.protocol.SyncGroupRequest {
         group_id: g.group.group_id.clone(),
         generation_id: g.generation_id,
@@ -251,7 +253,7 @@ fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments
 }
 
 /// As leader: decode every member's subscription and compute the range assignment.
-fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
     for m in join.members {
@@ -281,7 +283,7 @@ fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protoco
 }
 
 /// Replaces the consumer's partitions with `assignment`, starting each at its committed offset.
-fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment: kafka.protocol.Assignment) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment: kafka.protocol.Assignment) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     g.consumer.positions.clear()
     if assignment.partitions.is_empty() {
         return
@@ -325,7 +327,7 @@ fn committed_offset(r: kafka.protocol.OffsetFetchResponse, topic: str, partition
 }
 
 /// The coordinator of `group_id`, retrying while the coordinator is loading or unavailable.
-pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     for attempt in 0..20u64 {
         let id = c.correlation_id()
         let frame = kafka.protocol.encode_find_coordinator_request(id, c.config.client_id, group_id, kafka.protocol.COORDINATOR_GROUP)

@@ -1,3 +1,6 @@
 Workspace {
     members: ["kafka"]
+    grants: [
+        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
+    ]
 }

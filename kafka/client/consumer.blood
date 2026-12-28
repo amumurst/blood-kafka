@@ -56,7 +56,7 @@ pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {
 }
 
 /// Assigns `partitions` of `topic` (all of them for `.None`), starting at `start`.
-pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let names: Vec<str> = [topic.clone()]
     c.ensure_topics(names)?
     let wanted: Vec<i32> = match partitions {
@@ -105,7 +105,7 @@ pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64
 
 /// Fetches once from every leader of an assigned partition and returns the records, in offset order per
 /// partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
-pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     cons.resolve_positions(mut c)?
     let out: Vec<ConsumerRecord> = []
     let stale: Vec<str> = []
@@ -150,7 +150,7 @@ pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> n
 }
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let topics: Vec<kafka.protocol.FetchTopic> = []
     for p in cons.positions {
         if (c.leader(p.topic, p.partition) ?? -1) != node {
@@ -158,13 +158,13 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Ve
         }
         let .Some(offset) = p.offset else { continue }
         let fp = kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes }
-        let placed = false
-        for t in mut topics {
+        let placed = for t in mut topics {
             if t.topic == p.topic {
                 t.partitions.push(fp)
-                placed = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !placed {
             topics.push(kafka.protocol.FetchTopic { topic: p.topic.clone(), partitions: [fp] })
@@ -280,7 +280,7 @@ fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
 }
 
 /// Resolves `.None` positions with ListOffsets, one request per leader.
-fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let nodes: Vec<i32> = []
     for p in cons.positions {
         if p.offset.is_none() {
@@ -301,13 +301,13 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { std.sys
                 _ => kafka.protocol.EARLIEST_TIMESTAMP
             }
             let lp = kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: ts }
-            let placed = false
-            for t in mut topics {
+            let placed = for t in mut topics {
                 if t.topic == p.topic {
                     t.partitions.push(lp)
-                    placed = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !placed {
                 topics.push(kafka.protocol.ListOffsetsTopic { topic: p.topic.clone(), partitions: [lp] })

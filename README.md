@@ -15,9 +15,13 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
   committed offsets. Works in the same group as Java consumers.
+- TLS 1.3 (`SSL` and `SASL_SSL`), checking the broker certificate against system roots or a PEM CA bundle.
 - SASL/PLAIN.
+- Admin: create and delete topics.
+- Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS, SCRAM, idempotent/transactional producing, background heartbeats (heartbeats are sent from `poll`), admin APIs.
+Not yet: TLS 1.2, mutual TLS, SCRAM, idempotent/transactional producing, background heartbeats (heartbeats are
+sent from `poll`).
 
 ## Layout
 
@@ -26,8 +30,8 @@ Not yet: TLS, SCRAM, idempotent/transactional producing, background heartbeats (
 | `kafka/wire/` | Protocol primitive types (classic and compact encodings, varints, tagged fields) |
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages, API versions, error codes |
-| `kafka/conn/` | A connection to one broker |
-| `kafka/client/` | `Client` (metadata, connection pool, SASL), producer, `Consumer`, `GroupConsumer`, range assignor |
+| `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts |
+| `kafka/client/` | `Client` (metadata, connection pool, SASL), producer, `Consumer`, `GroupConsumer`, range assignor, admin |
 | `kafka/partition.blood` | Key to partition mapping |
 
 ## Tests
@@ -39,7 +43,7 @@ blood test
 Integration tests run only against a broker you point them at:
 
 ```sh
-podman run -d --name kafka -p 9092:9092 docker.io/apache/kafka:3.9.0
+podman run -d --name kafka -p 9092:9092 -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" docker.io/apache/kafka:3.9.0
 for t in it-produce:3 it-offsets:1 it-txn:1; do
   podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic ${t%:*} --partitions ${t#*:}
 done
@@ -56,6 +60,16 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_MIXED_GROUP=mixed-group blood test -k
 
 SASL/PLAIN needs a broker with a SASL_PLAINTEXT listener and a JAAS file defining `user_alice="alice-secret"`;
 see `tools/sasl-broker.sh`. Then `KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test -k "sasl broker:"`.
+
+TLS: `tools/tls-broker.sh DIR` makes a test CA and a certificate for `localhost` in `DIR` and starts a broker with
+`SSL` on 9094 and `SASL_SSL` on 9095:
+
+```sh
+tools/tls-broker.sh /tmp/kafka-tls
+KAFKA_IT_TLS_CA=/tmp/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test -k "tls broker:"
+```
+
+The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.
 
 ### Reference vectors
 

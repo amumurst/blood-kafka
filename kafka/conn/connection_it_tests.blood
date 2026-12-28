@@ -14,7 +14,7 @@ fn it_bootstrap() -> Option<(str, u16)> needs { std.sys.Env } {
 test "broker: ApiVersions supports every pinned API version" {
     provide { std.sys.Host } {
         let .Some(bootstrap) = it_bootstrap() else { return }
-        let c = Connection.open(bootstrap.0, bootstrap.1, -1, "blood-kafka-it", 5000)?
+        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
         let id = c.correlation_id()
         let frame = kafka.protocol.encode_api_versions_request(id, c.client_id, "blood-kafka", "0.1.0")
@@ -39,7 +39,7 @@ test "broker: ApiVersions supports every pinned API version" {
 test "broker: Metadata lists the broker" {
     provide { std.sys.Host } {
         let .Some(bootstrap) = it_bootstrap() else { return }
-        let c = Connection.open(bootstrap.0, bootstrap.1, -1, "blood-kafka-it", 5000)?
+        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
         let id = c.correlation_id()
         let frame = kafka.protocol.encode_metadata_request(id, c.client_id, .None, false)

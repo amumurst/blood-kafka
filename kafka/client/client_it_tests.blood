@@ -3,7 +3,7 @@ namespace kafka
 // Integration tests against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:".
 // They expect topics `it-produce` (3 partitions) and `it-offsets` (1 partition).
 
-fn it_client() -> Option<Client> needs { std.sys.Env, std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn it_client() -> Option<Client> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let .Some(servers) = std.sys.Env.var("KAFKA_IT_BOOTSTRAP") else { return .None }
     let bootstrap = try { parse_bootstrap(servers)? } catch { e => fail ClientError.Config { error: e } }
     .Some(Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it" })?)
@@ -106,7 +106,7 @@ test "broker: Latest starts after existing records, Earliest at the log start" {
 }
 
 // `it-txn` is written by tools/java-reference/txn-producer.scala: committed [c1, c2], aborted [a1], committed [c3].
-fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, "it-txn", .Some(parts), .Earliest)?

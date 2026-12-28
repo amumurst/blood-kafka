@@ -14,7 +14,7 @@ KafkaServer {
 JAAS
 "$engine" run -d --name kafka-sasl -p 9093:9093 -v "$dir":/sasl:ro \
   -e CLUSTER_ID=4L6g3nShT-eMCtK--X86sw \
-  -e KAFKA_OPTS="-Djava.security.auth.login.config=/sasl/jaas.conf" \
+  -e KAFKA_OPTS="-Djava.security.auth.login.config=/sasl/jaas.conf" -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" \
   -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
   -e KAFKA_LISTENERS=SASL_PLAINTEXT://:9093,CONTROLLER://:9094 \
   -e KAFKA_ADVERTISED_LISTENERS=SASL_PLAINTEXT://localhost:9093 \
