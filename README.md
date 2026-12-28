@@ -12,6 +12,8 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh,
   acks 0/1/all, all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
   `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
+  `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
+  abort, consume-transform-produce with `send_group_offsets`).
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
@@ -21,7 +23,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, transactional producing, background heartbeats (heartbeats are
+Not yet: TLS 1.2, mutual TLS, background heartbeats (heartbeats are
 sent from `poll`).
 
 ## Layout
@@ -32,7 +34,7 @@ sent from `poll`).
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages, API versions, error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts |
-| `kafka/client/` | `Client` (metadata, connection pool, SASL), producer, `Consumer`, `GroupConsumer`, range assignor, admin |
+| `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin |
 | `kafka/partition.blood` | Key to partition mapping |
 
 ## Tests
@@ -51,6 +53,9 @@ done
 scala tools/java-reference/txn-producer.scala -- localhost:9092   # transactions for the read_committed test
 KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:"
 ```
+
+The transactional producer tests create their own topic (`it-txn-blood`). To see what a Java read_committed
+consumer makes of them: `scala tools/java-reference/read-committed.scala -- it-txn-blood localhost:9092`.
 
 A group shared with a Java consumer (run the Java member first, then the test):
 

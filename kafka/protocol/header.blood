@@ -28,6 +28,10 @@ pub const API_VERSIONS: Api = Api { key: 18, version: 3 }
 pub const CREATE_TOPICS: Api = Api { key: 19, version: 7 }
 pub const DELETE_TOPICS: Api = Api { key: 20, version: 6 }
 pub const INIT_PRODUCER_ID: Api = Api { key: 22, version: 4 }
+pub const ADD_PARTITIONS_TO_TXN: Api = Api { key: 24, version: 3 }
+pub const ADD_OFFSETS_TO_TXN: Api = Api { key: 25, version: 3 }
+pub const END_TXN: Api = Api { key: 26, version: 3 }
+pub const TXN_OFFSET_COMMIT: Api = Api { key: 28, version: 3 }
 pub const SASL_AUTHENTICATE: Api = Api { key: 36, version: 2 }
 
 /// Starts a size-prefixed request with header v2 (v1 for a non-flexible API). Write the body, then call `finish_request`.

@@ -52,10 +52,10 @@ struct ProducerIdentity {
 /// metadata refresh, up to `client.config.retries` times.
 pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
-    c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences)?
+    c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)?
 }
 
-fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -82,7 +82,7 @@ fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRe
         let failed: Vec<PartitionBatch> = []
         let last_error: Option<ClientError> = .None
         for node in leaders_of(mut c, batches)? {
-            let sent = try c.produce_to(node, config, identity, records, timestamps, batches, mut results)
+            let sent = try c.produce_to(node, config, identity, transactional_id, records, timestamps, batches, mut results)
             match move sent {
                 .Ok(retry) => {
                     for b in move retry {
@@ -185,6 +185,7 @@ fn Client.produce_to(
     node: i32,
     config: ProducerConfig,
     identity: ProducerIdentity,
+    transactional_id: Option<str>,
     records: [ProducerRecord],
     timestamps: [i64],
     batches: [PartitionBatch],
@@ -203,7 +204,7 @@ fn Client.produce_to(
             let r = records[i]
             rs.push(kafka.records.NewRecord { timestamp: timestamps[i], key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
         }
-        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence })? } catch {
+        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence, transactional: transactional_id.is_some() })? } catch {
             e => fail ClientError.Records { error: e }
         }
         let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
@@ -220,7 +221,7 @@ fn Client.produce_to(
         }
     }
     let id = c.correlation_id()
-    let req = kafka.protocol.ProduceRequest { acks: config.acks, timeout_ms: config.request_timeout_ms, topics }
+    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks, timeout_ms: config.request_timeout_ms, topics }
     let frame = kafka.protocol.encode_produce_request(id, c.config.client_id, req)
     let retry: Vec<PartitionBatch> = []
     if config.acks == 0 {
@@ -316,7 +317,7 @@ pub fn Producer.producer_id(p: Producer) -> i64 {
 pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     if !p.config.idempotent {
         let none: Map<str, i32> = Map.new()
-        return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none)?
+        return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
     }
     if p.config.acks != -1 {
         fail ClientError.Config { error: ConfigError { reason: "an idempotent producer needs acks = -1 (all)" } }
@@ -325,7 +326,7 @@ pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) 
         p.identity = c.init_producer_id()?
         p.sequences = Map.new()
     }
-    let sent = try c.produce_as(p.config, records, p.identity, mut p.sequences)
+    let sent = try c.produce_as(p.config, records, p.identity, mut p.sequences, .None)
     match move sent {
         .Ok(metadata) => metadata
         .Err(e) => {

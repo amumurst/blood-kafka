@@ -308,7 +308,7 @@ fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment
     for tp in assignment.partitions {
         let parts: Vec<i32> = []
         for p in tp.partitions {
-            let offset = committed_offset(committed, tp.topic, p)
+            let offset = committed_in(committed, tp.topic, p)
             let start: StartFrom = if offset >= 0 { .Offset { offset } } else { reset }
             let one: Vec<i32> = [p]
             g.consumer.assign(mut c, tp.topic, .Some(one), start)?
@@ -317,7 +317,7 @@ fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment
     }
 }
 
-fn committed_offset(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
+fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
     for o in r.offsets {
         if o.topic == topic && o.partition == partition && o.error_code == kafka.protocol.NONE {
             return o.offset
@@ -328,9 +328,14 @@ fn committed_offset(r: kafka.protocol.OffsetFetchResponse, topic: str, partition
 
 /// The coordinator of `group_id`, retrying while the coordinator is loading or unavailable.
 pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    c.find_coordinator_of(group_id, kafka.protocol.COORDINATOR_GROUP)?
+}
+
+/// The group (`COORDINATOR_GROUP`) or transaction (`COORDINATOR_TRANSACTION`) coordinator of `key`.
+fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
     for attempt in 0..20u64 {
         let id = c.correlation_id()
-        let frame = kafka.protocol.encode_find_coordinator_request(id, c.config.client_id, group_id, kafka.protocol.COORDINATOR_GROUP)
+        let frame = kafka.protocol.encode_find_coordinator_request(id, c.config.client_id, key, key_type)
         let body = c.call_any(kafka.protocol.FIND_COORDINATOR, id, frame)?
         let r = try { kafka.protocol.decode_find_coordinator_response(mut kafka.wire.Decoder.new(body))? } catch {
             e => fail decode_error("find coordinator response", move e)
@@ -341,8 +346,26 @@ pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { std.
         }
         let err = kafka.protocol.KafkaError { code: r.error_code }
         if !err.is_retriable() || attempt == 19 {
-            fail ClientError.Broker { context: "find coordinator for $group_id", error: err, message: r.error_message.clone() }
+            fail ClientError.Broker { context: "find coordinator for $key", error: err, message: r.error_message.clone() }
         }
+        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64()))
     }
     -1
+}
+
+/// The offset `group_id` has committed for a partition, or -1 if none. Offsets committed by an
+/// open transaction don't count until it commits.
+pub fn Client.committed_offset(mut c: Client, group_id: str, topic: str, partition: i32) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let coordinator = c.find_coordinator(group_id)?
+    let fetch: Vec<kafka.protocol.OffsetFetchTopic> = [kafka.protocol.OffsetFetchTopic { topic: topic.clone(), partitions: [partition] }]
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_offset_fetch_request(id, c.config.client_id, group_id, .Some(fetch))
+    let body = c.call(coordinator, kafka.protocol.OFFSET_FETCH, id, frame)?
+    let r = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("offset fetch response", move e)
+    }
+    if r.error_code != kafka.protocol.NONE {
+        fail ClientError.Broker { context: "fetch committed offsets of $group_id", error: kafka.protocol.KafkaError { code: r.error_code }, message: .None }
+    }
+    committed_in(r, topic, partition)
 }

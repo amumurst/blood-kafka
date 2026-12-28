@@ -1,0 +1,181 @@
+namespace kafka
+
+// Transactional producing against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "txn broker:".
+// The tests create topic `it-txn-blood` (2 partitions) themselves.
+
+const TXN_TOPIC: str = "it-txn-blood"
+
+fn txn_client() -> Option<Client> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let .Some(c) = it_client()? else { return .None }
+    let made = try c.create_topics([NewTopic { name: TXN_TOPIC, partitions: 2 }], 10_000, true)
+    if made is .Err(e) {
+        c.close()
+        fail e
+    }
+    .Some(c)
+}
+
+fn txn_record(partition: i32, value: str) -> ProducerRecord {
+    ProducerRecord { topic: TXN_TOPIC, partition: .Some(partition), value: bytes(value) }
+}
+
+/// Every value on both partitions that starts with `marker`, in partition then offset order.
+fn txn_values(mut c: Client, isolation_level: i8, marker: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
+    cons.assign(mut c, TXN_TOPIC, .Some([0, 1]), .Earliest)?
+    let found: Vec<str> = []
+    let idle: u64 = 0
+    while idle < 3 {
+        let got = cons.poll(mut c)?
+        if got.is_empty() {
+            idle += 1
+        }
+        for r in got {
+            let v = text(r.value)
+            if v.starts_with(marker) {
+                found.push(v)
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+test "txn broker: committed records become visible together, aborted ones never do" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "txn-${std.sys.Clock.now()}-"
+        let p = TransactionalProducer.new(ProducerConfig {}, "blood-it-$m")
+        p.init(mut c)?
+        assert p.state() == .Ready
+
+        p.begin()?
+        let sent = p.send(mut c, [txn_record(0, "${m}c1"), txn_record(1, "${m}c2")])?
+        assert sent.len() == 2 && sent[0].partition == 0 && sent[1].partition == 1
+        // Not committed yet: a read_committed consumer can't see them.
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty()
+        p.commit(mut c)?
+
+        p.begin()?
+        let _ = p.send(mut c, [txn_record(0, "${m}a1")])?
+        p.abort(mut c)?
+
+        p.begin()?
+        let _ = p.send(mut c, [txn_record(1, "${m}c3")])?
+        p.commit(mut c)?
+
+        let committed = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+        let want: Vec<str> = ["${m}c1", "${m}c2", "${m}c3"]
+        assert committed == want
+        let all = txn_values(mut c, kafka.protocol.READ_UNCOMMITTED, m)?
+        assert all.len() == 4 && all.contains("${m}a1")
+    }
+}
+
+test "txn broker: a second producer with the same transactional id fences the first" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "fence-${std.sys.Clock.now()}-"
+        let first = TransactionalProducer.new(ProducerConfig {}, "blood-it-$m")
+        first.init(mut c)?
+        first.begin()?
+        let _ = first.send(mut c, [txn_record(0, "${m}zombie")])?
+
+        // The newer instance takes over the id and aborts the open transaction.
+        let second = TransactionalProducer.new(ProducerConfig {}, "blood-it-$m")
+        second.init(mut c)?
+        let r = try first.commit(mut c)
+        assert r.is_err()
+        assert first.state() == .Fenced
+        assert (try first.begin()).is_err()
+
+        second.begin()?
+        let _ = second.send(mut c, [txn_record(0, "${m}live")])?
+        second.commit(mut c)?
+        let seen = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+        let want: Vec<str> = ["${m}live"]
+        assert seen == want
+    }
+}
+
+test "txn broker: offsets sent with a transaction are committed only if it commits" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "offsets-${std.sys.Clock.now()}"
+        let group = "it-txn-group-$m"
+        let p = TransactionalProducer.new(ProducerConfig {}, "blood-it-$m")
+        p.init(mut c)?
+
+        p.begin()?
+        let _ = p.send(mut c, [txn_record(0, "$m-aborted")])?
+        p.send_offsets(mut c, group, -1, "", [TxnOffset { topic: TXN_TOPIC, partition: 1, offset: 5 }])?
+        p.abort(mut c)?
+        assert c.committed_offset(group, TXN_TOPIC, 1)? == -1
+
+        p.begin()?
+        let _ = p.send(mut c, [txn_record(0, "$m-committed")])?
+        p.send_offsets(mut c, group, -1, "", [TxnOffset { topic: TXN_TOPIC, partition: 1, offset: 7 }])?
+        p.commit(mut c)?
+        // The coordinator applies the offsets when the commit marker lands, which can lag a little.
+        let committed = loop (tries: u64 = 0) {
+            let o = c.committed_offset(group, TXN_TOPIC, 1)?
+            if o >= 0 || tries >= 20 {
+                break o
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue(tries + 1)
+        }
+        assert committed == 7
+    }
+}
+
+test "txn broker: sending outside a transaction is refused" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let p = TransactionalProducer.new(ProducerConfig {}, "blood-it-idle-${std.sys.Clock.now()}")
+        let before = try p.send(mut c, [txn_record(0, "x")])
+        assert before is .Err(ClientError.Config { .. })
+        p.init(mut c)?
+        let ready = try p.send(mut c, [txn_record(0, "x")])
+        assert ready is .Err(ClientError.Config { .. })
+        assert p.state() == .Ready
+    }
+}
+
+test "txn broker: a group consumer's positions commit with the transaction (consume, transform, produce)" {
+    provide { std.sys.Host } {
+        let .Some(c) = txn_client()? else { return }
+        defer c.close()
+        let m = "ctp-${std.sys.Clock.now()}"
+        let group = "it-txn-ctp-$m"
+        let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 100, isolation_level: kafka.protocol.READ_COMMITTED }, [TXN_TOPIC])
+        let consumed: u64 = 0
+        for _ in 0..10u64 {
+            consumed += g.poll(mut c)?.len()
+        }
+        assert consumed > 0
+        let pos0 = g.consumer.position(TXN_TOPIC, 0) ?? -1
+        assert pos0 > 0
+
+        let p = TransactionalProducer.new(ProducerConfig {}, "blood-it-$m")
+        p.init(mut c)?
+        p.begin()?
+        let _ = p.send(mut c, [txn_record(1, "$m-derived")])?
+        p.send_group_offsets(mut c, g)?
+        p.commit(mut c)?
+        let committed = loop (tries: u64 = 0) {
+            let o = c.committed_offset(group, TXN_TOPIC, 0)?
+            if o >= 0 || tries >= 20 {
+                break o
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue(tries + 1)
+        }
+        assert committed == pos0
+        g.close(mut c)?
+    }
+}
