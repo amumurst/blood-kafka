@@ -1,0 +1,133 @@
+namespace kafka
+
+// Integration tests against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:".
+// They expect topics `it-produce` (3 partitions) and `it-offsets` (1 partition).
+
+fn it_client() -> Option<Client> needs { std.sys.Env, std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let .Some(servers) = std.sys.Env.var("KAFKA_IT_BOOTSTRAP") else { return .None }
+    let bootstrap = try { parse_bootstrap(servers)? } catch { e => fail ClientError.Config { error: e } }
+    .Some(Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it" })?)
+}
+
+fn bytes(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}
+
+test "broker: produce keyed records lands them on the Java client's partitions" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let records: Vec<ProducerRecord> = [
+            ProducerRecord { topic: "it-produce", key: bytes("foobar"), value: bytes("one") },
+            ProducerRecord { topic: "it-produce", key: bytes("k"), value: bytes("two") },
+            ProducerRecord { topic: "it-produce", key: bytes("foobar"), value: bytes("three") },
+            ProducerRecord { topic: "it-produce", value: bytes("no key") },
+        ]
+        let meta = c.produce(ProducerConfig { compression: .Lz4 }, records)?
+        assert meta.len() == 4
+        assert meta[0].partition == partition_for_key(std.bytes.of_str("foobar"), 3).to_i32()
+        assert meta[1].partition == partition_for_key(std.bytes.of_str("k"), 3).to_i32()
+        assert meta[0].partition != meta[1].partition
+        assert meta[2].partition == meta[0].partition
+        assert meta[2].offset == meta[0].offset + 1
+        assert meta[3].offset >= 0
+        let _ = dbg("produced: p${meta[0].partition}@${meta[0].offset} p${meta[1].partition}@${meta[1].offset} p${meta[3].partition}@${meta[3].offset}")
+    }
+}
+
+test "broker: producing to a missing topic fails with UnknownTopic" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-does-not-exist", value: bytes("x") }]
+        let got = try { c.produce(ProducerConfig {}, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
+        assert got == "it-does-not-exist"
+    }
+}
+
+fn text(v: Option<Vec<u8>>) -> str {
+    match v {
+        .Some(b) => std.text.from_utf8_lossy(b)
+        .None => "null"
+    }
+}
+
+test "broker: a consumer reads back what the producer wrote, in partition order" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let marker = "marker-${std.sys.Clock.now()}"
+        let records: Vec<ProducerRecord> = [
+            ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("a") },
+            ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("b") },
+            ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("c") },
+        ]
+        let meta = c.produce(ProducerConfig { compression: .Zstd }, records)?
+        let partition = meta[0].partition
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 200 })
+        let parts: Vec<i32> = [partition]
+        cons.assign(mut c, "it-produce", .Some(parts), .Offset { offset: meta[0].offset })?
+        let seen: Vec<str> = []
+        for _ in 0..20u64 {
+            for r in cons.poll(mut c)? {
+                if text(r.key) == marker {
+                    seen.push(text(r.value))
+                }
+            }
+            if seen.len() >= 3 {
+                break
+            }
+        }
+        assert seen.len() == 3
+        assert seen[0] == "a"
+        assert seen[2] == "c"
+        assert (cons.position("it-produce", partition) ?? -1) >= meta[2].offset + 1
+    }
+}
+
+test "broker: Latest starts after existing records, Earliest at the log start" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let seed: Vec<ProducerRecord> = [ProducerRecord { topic: "it-offsets", value: bytes("seed") }]
+        let _ = c.produce(ProducerConfig {}, seed)?
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100 })
+        let parts: Vec<i32> = [0]
+        cons.assign(mut c, "it-offsets", .Some(parts.clone()), .Latest)?
+        let none = cons.poll(mut c)?
+        assert none.is_empty()
+        let latest = cons.position("it-offsets", 0) ?? -1
+        assert latest > 0
+        cons.assign(mut c, "it-offsets", .Some(parts), .Earliest)?
+        let first = cons.poll(mut c)?
+        assert first.len() > 0
+        assert first[0].offset == 0
+    }
+}
+
+// `it-txn` is written by tools/java-reference/txn-producer.scala: committed [c1, c2], aborted [a1], committed [c3].
+fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
+    let parts: Vec<i32> = [0]
+    cons.assign(mut c, "it-txn", .Some(parts), .Earliest)?
+    let values: Vec<str> = []
+    for _ in 0..5u64 {
+        for r in cons.poll(mut c)? {
+            values.push(text(r.value))
+        }
+    }
+    values
+}
+
+test "broker: read_committed hides aborted transactions, read_uncommitted shows them" {
+    provide { std.sys.Host } {
+        let .Some(c) = it_client()? else { return }
+        defer c.close()
+        let committed = read_all_values(mut c, kafka.protocol.READ_COMMITTED)?
+        let want: Vec<str> = ["c1", "c2", "c3"]
+        assert committed == want
+        let all = read_all_values(mut c, kafka.protocol.READ_UNCOMMITTED)?
+        let want_all: Vec<str> = ["c1", "c2", "a1", "c3"]
+        assert all == want_all
+    }
+}

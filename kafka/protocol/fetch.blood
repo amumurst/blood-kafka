@@ -1,6 +1,7 @@
 /// Fetch (key 1), v12, without fetch sessions: every request is a full fetch.
 namespace kafka.protocol
 
+@derive(Copy)
 pub struct FetchPartition {
     pub partition: i32
     pub current_leader_epoch: i32 = -1
@@ -22,6 +23,7 @@ pub struct FetchRequest {
     pub rack_id: str = ""
 }
 
+@derive(Copy)
 pub struct AbortedTransaction {
     pub producer_id: i64
     pub first_offset: i64

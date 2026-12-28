@@ -1,0 +1,334 @@
+/// A cluster client: bootstrap, metadata cache and one connection per broker.
+namespace kafka
+
+pub enum ClientError {
+    Connection { error: ConnectionError }
+    /// A broker answered with an error code.
+    Broker { context: str, error: kafka.protocol.KafkaError, message: Option<str> }
+    /// A broker's response could not be decoded.
+    Decode { context: str, error: kafka.wire.WireError }
+    Records { error: kafka.records.RecordsError }
+    Config { error: ConfigError }
+    UnknownTopic { topic: str }
+    /// A broker doesn't support a protocol version this client needs (Kafka 2.8+ is required).
+    Unsupported { api: kafka.protocol.Api }
+    Auth { reason: str }
+}
+
+pub fn ClientError.show(e: ClientError) -> str {
+    match e {
+        .Connection { error } => error.show()
+        .Broker { context, error, message } => {
+            let detail = if message is .Some(m) { ": $m" } else { "" }
+            "$context: ${error.name()}$detail"
+        }
+        .Decode { context, error } => "$context: ${error.show()}"
+        .Records { error } => error.show()
+        .Config { error } => "configuration: ${error.reason}"
+        .UnknownTopic { topic } => "unknown topic $topic"
+        .Unsupported { api } => "broker does not support API ${api.key} v${api.version}; Kafka 2.8 or newer is required"
+        .Auth { reason } => "authentication failed: $reason"
+    }
+}
+
+/// Whether retrying (after a metadata refresh) may succeed.
+pub fn ClientError.is_retriable(e: ClientError) -> bool {
+    match e {
+        .Connection { .. } => true
+        .Broker { error, .. } => error.is_retriable()
+        .UnknownTopic { .. } => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PartitionInfo {
+    pub partition: i32
+    /// -1 while the partition has no leader.
+    pub leader: i32
+    pub leader_epoch: i32
+}
+
+pub struct TopicInfo {
+    pub name: str
+    /// Sorted by partition number; index `i` is partition `i`.
+    pub partitions: Vec<PartitionInfo>
+}
+
+pub linear struct Client {
+    pub config: ClientConfig
+    priv conns: Vec<Connection>
+    priv brokers: Map<i32, BrokerAddress>
+    priv topics: Map<str, TopicInfo>
+    priv next_id: i32
+}
+
+fn conn_error(move e: ConnectionError) -> ClientError {
+    ClientError.Connection { error: e }
+}
+
+fn decode_error(context: str, move e: kafka.wire.WireError) -> ClientError {
+    ClientError.Decode { context: context.clone(), error: e }
+}
+
+/// Connects to the first reachable bootstrap server and loads the broker list.
+pub fn Client.connect(move config: ClientConfig) -> Client needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let c = Client { config, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), next_id: 1 }
+    let empty: Vec<str> = []
+    try { c.refresh_metadata(empty)? } catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+    c
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { conns, .. } = move c
+    Vec.drain_with(move conns) { move conn => conn.close() }
+}
+
+pub fn Client.correlation_id(mut c: Client) -> i32 {
+    let id = c.next_id
+    c.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
+    id
+}
+
+pub fn Client.client_id(c: Client) -> str {
+    c.config.client_id.clone()
+}
+
+/// The cached metadata for `topic`, if it has been loaded.
+pub fn Client.topic(c: Client, topic: str) -> Option<view TopicInfo> from { c } {
+    c.topics.get_view(topic)
+}
+
+pub fn Client.broker_ids(c: Client) -> Vec<i32> {
+    c.brokers.keys_view().to_vec()
+}
+
+/// Sends a request to broker `node` and returns the response body. A connection that fails is
+/// dropped, so the next request to that broker reconnects.
+pub fn Client.call(mut c: Client, node: i32, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let conn = c.take_connection(node)?
+    let result = try conn.round_trip(api, correlation_id, frame)
+    match move result {
+        .Ok(body) => {
+            c.conns.push_linear(move conn)
+            body
+        }
+        .Err(e) => {
+            conn.close()
+            fail conn_error(move e)
+        }
+    }
+}
+
+/// Sends a request that expects no response (Produce with acks=0).
+pub fn Client.send_only(mut c: Client, node: i32, frame: [u8]) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let conn = c.take_connection(node)?
+    let result = try conn.send(frame)
+    match move result {
+        .Ok(_) => c.conns.push_linear(move conn)
+        .Err(e) => {
+            conn.close()
+            fail conn_error(move e)
+        }
+    }
+}
+
+/// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
+pub fn Client.call_any(mut c: Client, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let last: Option<ClientError> = .None
+    let nodes: Vec<i32> = []
+    for i in 0..c.conns.len_linear() {
+        nodes.push(c.conns.view_linear()[i].node_id)
+    }
+    for id in c.brokers.keys_view() {
+        if !nodes.contains(id) {
+            nodes.push(id)
+        }
+    }
+    for node in nodes {
+        let r = try c.call(node, api, correlation_id, frame)
+        match move r {
+            .Ok(body) => return body
+            .Err(e) => last = .Some(e)
+        }
+    }
+    // No known broker answered: fall back to the bootstrap list.
+    for i in 0..c.config.bootstrap.len() {
+        let r = try c.call_bootstrap(i, api, correlation_id, frame)
+        match move r {
+            .Ok(body) => return body
+            .Err(e) => last = .Some(e)
+        }
+    }
+    match move last {
+        .Some(e) => fail e
+        .None => fail ClientError.Config { error: ConfigError { reason: "no bootstrap servers" } }
+    }
+}
+
+fn Client.call_bootstrap(mut c: Client, index: u64, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let addr = c.config.bootstrap[index]
+    let conn = c.open(addr.host, addr.port, -1)?
+    let result = try conn.round_trip(api, correlation_id, frame)
+    conn.close()
+    match move result {
+        .Ok(body) => body
+        .Err(e) => fail conn_error(move e)
+    }
+}
+
+/// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
+pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let id = c.correlation_id()
+    let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
+    let frame = kafka.protocol.encode_metadata_request(id, c.config.client_id, names, false)
+    let body = c.call_any(kafka.protocol.METADATA, id, frame)?
+    let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("metadata response", move e)
+    }
+    let brokers: Map<i32, BrokerAddress> = Map.new()
+    for b in r.brokers {
+        brokers.insert(b.node_id, BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
+    }
+    c.brokers = brokers
+    c.drop_connections_to_removed_brokers()
+    for t in r.topics {
+        if t.error_code != kafka.protocol.NONE {
+            let _ = c.topics.remove(t.name)
+            continue
+        }
+        let parts: Vec<PartitionInfo> = []
+        for p in t.partitions {
+            parts.push(PartitionInfo { partition: p.partition, leader: p.leader_id, leader_epoch: p.leader_epoch })
+        }
+        parts.sort_by { a, b => a.partition.cmp(b.partition) }
+        c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })
+    }
+}
+
+/// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
+pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let missing: Vec<str> = []
+    for t in topics {
+        if !c.topics.contains(t) && !missing.contains(t) {
+            missing.push(t.clone())
+        }
+    }
+    if missing.is_empty() {
+        return
+    }
+    c.refresh_metadata(missing)?
+    for t in missing {
+        if !c.topics.contains(t) {
+            fail ClientError.UnknownTopic { topic: t.clone() }
+        }
+    }
+}
+
+/// The leader of `topic`/`partition` from cached metadata.
+pub fn Client.leader(c: Client, topic: str, partition: i32) -> i32 fails { ClientError } {
+    let .Some(t) = c.topics.get_view(topic) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
+    let .Some(p) = t.partitions.get_view(partition.to_u64()) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
+    if p.leader < 0 {
+        fail ClientError.Broker {
+            context: "partition $topic-$partition",
+            error: kafka.protocol.KafkaError { code: kafka.protocol.LEADER_NOT_AVAILABLE },
+            message: .None,
+        }
+    }
+    p.leader
+}
+
+fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { std.sys.Net } {
+    let i: u64 = 0
+    while i < c.conns.len_linear() {
+        let node = c.conns.view_linear()[i].node_id
+        if c.brokers.contains(node) {
+            i += 1
+        } else {
+            let gone = c.conns.swap_remove(i) catch { std.NotFound {} => return }
+            gone.close()
+        }
+    }
+}
+
+/// Takes the connection to `node` out of the pool, opening one if there is none.
+fn Client.take_connection(mut c: Client, node: i32) -> Connection needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    for i in 0..c.conns.len_linear() {
+        if c.conns.view_linear()[i].node_id == node {
+            let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
+            return conn
+        }
+    }
+    let .Some(addr) = c.brokers.get_view(node) else {
+        fail ClientError.Connection { error: .Io { op: "connecting to broker $node", reason: "unknown broker id" } }
+    }
+    c.open(addr.host, addr.port, node)?
+}
+
+/// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
+fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Connection needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let conn = try { Connection.open(host, port, node, c.config.client_id, c.config.connect_timeout_ms)? } catch { e => fail conn_error(move e) }
+    let ok = try c.handshake(mut conn)
+    match move ok {
+        .Ok(_) => conn
+        .Err(e) => {
+            conn.close()
+            fail e
+        }
+    }
+}
+
+fn Client.handshake(mut c: Client, mut conn: Connection) needs { std.sys.Net } fails { ClientError } {
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_api_versions_request(id, c.config.client_id, "blood-kafka", "0.1.0")
+    let body = try { conn.round_trip(kafka.protocol.API_VERSIONS, id, frame)? } catch { e => fail conn_error(move e) }
+    let versions = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("api versions response", move e)
+    }
+    if versions.error_code != kafka.protocol.NONE {
+        fail ClientError.Broker { context: "api versions", error: kafka.protocol.KafkaError { code: versions.error_code }, message: .None }
+    }
+    let needed: Vec<kafka.protocol.Api> = [kafka.protocol.METADATA, kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS]
+    for api in needed {
+        if !versions.supports(api) {
+            fail ClientError.Unsupported { api }
+        }
+    }
+    if c.config.sasl is .Some(sasl) {
+        c.authenticate(mut conn, sasl)?
+    }
+}
+
+fn Client.authenticate(mut c: Client, mut conn: Connection, sasl: Sasl) needs { std.sys.Net } fails { ClientError } {
+    let Sasl.Plain { username, password } = sasl
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_sasl_handshake_request(id, c.config.client_id, "PLAIN")
+    let body = try { conn.round_trip(kafka.protocol.SASL_HANDSHAKE, id, frame)? } catch { e => fail conn_error(move e) }
+    let hs = try { kafka.protocol.decode_sasl_handshake_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("sasl handshake response", move e)
+    }
+    if hs.error_code != kafka.protocol.NONE {
+        fail ClientError.Auth { reason: "broker refused SASL/PLAIN; it offers ${std.text.join(hs.mechanisms, ", ")}" }
+    }
+    // RFC 4616: authzid NUL authcid NUL passwd, with an empty authzid.
+    let token = std.bytes.Bytes.new()
+    token.push_byte(0)
+    token.push_str(username)
+    token.push_byte(0)
+    token.push_str(password)
+    let auth_id = c.correlation_id()
+    let auth = kafka.protocol.encode_sasl_authenticate_request(auth_id, c.config.client_id, token.view_of())
+    let auth_body = try { conn.round_trip(kafka.protocol.SASL_AUTHENTICATE, auth_id, auth)? } catch { e => fail conn_error(move e) }
+    let r = try { kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(auth_body))? } catch {
+        e => fail decode_error("sasl authenticate response", move e)
+    }
+    if r.error_code != kafka.protocol.NONE {
+        fail ClientError.Auth { reason: r.error_message ?? kafka.protocol.KafkaError { code: r.error_code }.name() }
+    }
+}

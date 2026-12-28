@@ -8,6 +8,7 @@ pub const EARLIEST_TIMESTAMP: i64 = -2
 pub const READ_UNCOMMITTED: i8 = 0
 pub const READ_COMMITTED: i8 = 1
 
+@derive(Copy)
 pub struct ListOffsetsPartition {
     pub partition: i32
     pub current_leader_epoch: i32 = -1
@@ -19,6 +20,7 @@ pub struct ListOffsetsTopic {
     pub partitions: Vec<ListOffsetsPartition>
 }
 
+@derive(Copy)
 pub struct ListOffsetsPartitionResponse {
     pub partition: i32
     pub error_code: i16

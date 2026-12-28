@@ -1,0 +1,55 @@
+/// Client configuration.
+namespace kafka
+
+@derive(Eq)
+pub struct BrokerAddress {
+    pub host: str
+    pub port: u16
+}
+
+pub fn BrokerAddress.show(a: BrokerAddress) -> str {
+    "${a.host}:${a.port}"
+}
+
+/// Parses a `bootstrap.servers` style list: `host:port[,host:port...]`.
+pub fn parse_bootstrap(servers: str) -> Vec<BrokerAddress> fails { ConfigError } {
+    let out: Vec<BrokerAddress> = []
+    for part in servers.split(",") {
+        let s = part.trim()
+        if s.is_empty() {
+            continue
+        }
+        let colon = s.rfind(":") ?? s.len()
+        if colon == s.len() || colon == 0 {
+            fail ConfigError { reason: "bootstrap server `$s` is not host:port" }
+        }
+        let port = std.num.parse_u64(s[colon + 1..s.len()]) ?? 0
+        if port == 0 || port > 65535 {
+            fail ConfigError { reason: "bootstrap server `$s` has an invalid port" }
+        }
+        out.push(BrokerAddress { host: s[0..colon].clone(), port: port.to_u16() })
+    }
+    if out.is_empty() {
+        fail ConfigError { reason: "no bootstrap servers" }
+    }
+    out
+}
+
+pub struct ConfigError {
+    pub reason: str
+}
+
+pub enum Sasl {
+    Plain { username: str, password: str }
+}
+
+pub struct ClientConfig {
+    pub bootstrap: Vec<BrokerAddress>
+    pub client_id: str = "blood-kafka"
+    pub connect_timeout_ms: u64 = 10_000
+    /// Credentials sent with SASL/PLAIN on every connection.
+    pub sasl: Option<Sasl> = .None
+    /// How many times a request is retried after a retriable error.
+    pub retries: u32 = 5
+    pub retry_backoff_ms: u64 = 100
+}

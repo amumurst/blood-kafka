@@ -1,0 +1,331 @@
+/// Consuming assigned partitions: positions, fetching, offset resets and transactions.
+namespace kafka
+
+@derive(Copy)
+pub enum StartFrom {
+    Earliest
+    Latest
+    Offset { offset: i64 }
+}
+
+/// What to do when a position is outside the partition's log (`auto.offset.reset`).
+@derive(Copy, Eq)
+pub enum OffsetReset {
+    Earliest
+    Latest
+    Fail
+}
+
+@derive(Copy)
+pub struct ConsumerConfig {
+    pub max_wait_ms: i32 = 500
+    pub min_bytes: i32 = 1
+    pub max_bytes: i32 = 52_428_800
+    pub partition_max_bytes: i32 = 1_048_576
+    /// `kafka.protocol.READ_COMMITTED` hides records from aborted and open transactions.
+    pub isolation_level: i8 = kafka.protocol.READ_UNCOMMITTED
+    pub reset: OffsetReset = .Earliest
+}
+
+pub struct ConsumerRecord {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub timestamp: i64
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<kafka.records.Header>
+}
+
+/// An assigned partition and the offset of the next record to return.
+pub struct Position {
+    pub topic: str
+    pub partition: i32
+    /// `.None` until resolved with ListOffsets from `start`.
+    pub offset: Option<i64>
+    pub start: StartFrom
+}
+
+pub struct Consumer {
+    pub config: ConsumerConfig
+    pub positions: Vec<Position>
+}
+
+pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {
+    Consumer { config, positions: [] }
+}
+
+/// Assigns `partitions` of `topic` (all of them for `.None`), starting at `start`.
+pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let names: Vec<str> = [topic.clone()]
+    c.ensure_topics(names)?
+    let wanted: Vec<i32> = match partitions {
+        .Some(ps) => ps.clone()
+        .None => {
+            let all: Vec<i32> = []
+            if c.topic(topic) is .Some(info) {
+                for p in info.partitions {
+                    all.push(p.partition)
+                }
+            }
+            all
+        }
+    }
+    for p in wanted {
+        cons.unassign(topic, p)
+        let offset: Option<i64> = match start {
+            .Offset { offset } => .Some(offset)
+            _ => .None
+        }
+        cons.positions.push(Position { topic: topic.clone(), partition: p, offset, start })
+    }
+}
+
+pub fn Consumer.unassign(mut cons: Consumer, topic: str, partition: i32) {
+    cons.positions.retain { p => !(p.topic == topic && p.partition == partition) }
+}
+
+/// The offset of the next record `poll` returns for a partition, once known.
+pub fn Consumer.position(cons: Consumer, topic: str, partition: i32) -> Option<i64> {
+    for p in cons.positions {
+        if p.topic == topic && p.partition == partition {
+            return p.offset
+        }
+    }
+    .None
+}
+
+pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64) {
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.offset = .Some(offset)
+        }
+    }
+}
+
+/// Fetches once from every leader of an assigned partition and returns the records, in offset order per
+/// partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
+pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    cons.resolve_positions(mut c)?
+    let out: Vec<ConsumerRecord> = []
+    let stale: Vec<str> = []
+    let nodes: Vec<i32> = []
+    for p in cons.positions {
+        let leader = c.leader(p.topic, p.partition) ?? -1
+        if leader < 0 {
+            if !stale.contains(p.topic) {
+                stale.push(p.topic.clone())
+            }
+        } else if !nodes.contains(leader) {
+            nodes.push(leader)
+        }
+    }
+    for node in nodes {
+        let r = try cons.fetch_from(mut c, node, mut out)
+        match move r {
+            .Ok(topics) => {
+                for t in topics {
+                    if !stale.contains(t) {
+                        stale.push(t.clone())
+                    }
+                }
+            }
+            .Err(e) => {
+                if !e.is_retriable() {
+                    fail e
+                }
+                // The broker went away or moved leadership: refresh and pick it up on the next poll.
+                for p in cons.positions {
+                    if (c.leader(p.topic, p.partition) ?? -1) == node && !stale.contains(p.topic) {
+                        stale.push(p.topic.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        c.refresh_metadata(stale)?
+    }
+    out
+}
+
+/// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
+fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let topics: Vec<kafka.protocol.FetchTopic> = []
+    for p in cons.positions {
+        if (c.leader(p.topic, p.partition) ?? -1) != node {
+            continue
+        }
+        let .Some(offset) = p.offset else { continue }
+        let fp = kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes }
+        let placed = false
+        for t in mut topics {
+            if t.topic == p.topic {
+                t.partitions.push(fp)
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            topics.push(kafka.protocol.FetchTopic { topic: p.topic.clone(), partitions: [fp] })
+        }
+    }
+    let stale: Vec<str> = []
+    if topics.is_empty() {
+        return stale
+    }
+    let id = c.correlation_id()
+    let req = kafka.protocol.FetchRequest {
+        max_wait_ms: cons.config.max_wait_ms,
+        min_bytes: cons.config.min_bytes,
+        max_bytes: cons.config.max_bytes,
+        isolation_level: cons.config.isolation_level,
+        topics,
+    }
+    let frame = kafka.protocol.encode_fetch_request(id, c.config.client_id, req)
+    let body = c.call(node, kafka.protocol.FETCH, id, frame)?
+    let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("fetch response", move e)
+    }
+    if resp.error_code != kafka.protocol.NONE {
+        fail ClientError.Broker { context: "fetch from broker $node", error: kafka.protocol.KafkaError { code: resp.error_code }, message: .None }
+    }
+    for t in resp.topics {
+        for p in t.partitions {
+            let err = kafka.protocol.KafkaError { code: p.error_code }
+            if p.error_code == kafka.protocol.NONE {
+                cons.take_records(t.topic, p, mut out)?
+            } else if p.error_code == kafka.protocol.OFFSET_OUT_OF_RANGE {
+                cons.reset_position(t.topic, p.partition)?
+            } else if err.needs_metadata_refresh() || err.is_retriable() {
+                if !stale.contains(t.topic) {
+                    stale.push(t.topic.clone())
+                }
+            } else {
+                fail ClientError.Broker { context: "fetch ${t.topic}-${p.partition}", error: err, message: .None }
+            }
+        }
+    }
+    stale
+}
+
+fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails { ClientError } {
+    let start: StartFrom = match cons.config.reset {
+        .Earliest => .Earliest
+        .Latest => .Latest
+        .Fail => fail ClientError.Broker {
+            context: "fetch $topic-$partition",
+            error: kafka.protocol.KafkaError { code: kafka.protocol.OFFSET_OUT_OF_RANGE },
+            message: .Some("position ${cons.position(topic, partition) ?? -1} is out of range and reset is Fail"),
+        }
+    }
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.offset = .None
+            p.start = start
+        }
+    }
+}
+
+/// Decodes a partition's batches into `out`, skipping records before the position, control batches and,
+/// under read_committed, batches of aborted transactions. Advances the position past what it read.
+fn Consumer.take_records(mut cons: Consumer, topic: str, p: kafka.protocol.FetchPartitionResponse, mut out: Vec<ConsumerRecord>) fails { ClientError } {
+    let .Some(position) = cons.position(topic, p.partition) else { return }
+    let batches = try { kafka.records.decode_batches(p.records)? } catch { e => fail ClientError.Records { error: e } }
+    let committed_only = cons.config.isolation_level == kafka.protocol.READ_COMMITTED
+    let aborted = p.aborted_transactions.clone()
+    aborted.sort_by { a, b => a.first_offset.cmp(b.first_offset) }
+    let next_aborted: u64 = 0
+    let aborting: Vec<i64> = []
+    let pos = position
+    for b in batches {
+        let last = b.next_offset() - 1
+        if committed_only {
+            while next_aborted < aborted.len() && aborted[next_aborted].first_offset <= last {
+                aborting.push(aborted[next_aborted].producer_id)
+                next_aborted += 1
+            }
+        }
+        if b.control {
+            if committed_only && is_abort_marker(b) {
+                aborting.retain { id => id != b.producer_id }
+            }
+        } else if !(committed_only && b.transactional && aborting.contains(b.producer_id)) {
+            for r in b.records {
+                if r.offset >= pos {
+                    out.push(ConsumerRecord {
+                        topic: topic.clone(),
+                        partition: p.partition,
+                        offset: r.offset,
+                        timestamp: r.timestamp,
+                        key: r.key.clone(),
+                        value: r.value.clone(),
+                        headers: r.headers.clone(),
+                    })
+                }
+            }
+        }
+        if b.next_offset() > pos {
+            pos = b.next_offset()
+        }
+    }
+    cons.seek(topic, p.partition, pos)
+}
+
+/// A control batch's record key is (version: i16, type: i16); type 0 aborts, 1 commits.
+fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
+    let .Some(r) = b.records.get_view(0) else { return false }
+    let .Some(key) = r.key else { return false }
+    key.len() >= 4 && key[2] == 0 && key[3] == 0
+}
+
+/// Resolves `.None` positions with ListOffsets, one request per leader.
+fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let nodes: Vec<i32> = []
+    for p in cons.positions {
+        if p.offset.is_none() {
+            let leader = c.leader(p.topic, p.partition)?
+            if !nodes.contains(leader) {
+                nodes.push(leader)
+            }
+        }
+    }
+    for node in nodes {
+        let topics: Vec<kafka.protocol.ListOffsetsTopic> = []
+        for p in cons.positions {
+            if p.offset.is_some() || (c.leader(p.topic, p.partition) ?? -1) != node {
+                continue
+            }
+            let ts = match p.start {
+                .Latest => kafka.protocol.LATEST_TIMESTAMP
+                _ => kafka.protocol.EARLIEST_TIMESTAMP
+            }
+            let lp = kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: ts }
+            let placed = false
+            for t in mut topics {
+                if t.topic == p.topic {
+                    t.partitions.push(lp)
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                topics.push(kafka.protocol.ListOffsetsTopic { topic: p.topic.clone(), partitions: [lp] })
+            }
+        }
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_list_offsets_request(id, c.config.client_id, cons.config.isolation_level, topics)
+        let body = c.call(node, kafka.protocol.LIST_OFFSETS, id, frame)?
+        let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(body))? } catch {
+            e => fail decode_error("list offsets response", move e)
+        }
+        for t in resp.topics {
+            for lp in t.partitions {
+                if lp.error_code != kafka.protocol.NONE {
+                    fail ClientError.Broker { context: "list offsets ${t.topic}-${lp.partition}", error: kafka.protocol.KafkaError { code: lp.error_code }, message: .None }
+                }
+                cons.seek(t.topic, lp.partition, lp.offset)
+            }
+        }
+    }
+}

@@ -47,7 +47,7 @@ pub struct ProduceResponse {
 
 pub fn encode_produce_request(correlation_id: i32, client_id: str, r: ProduceRequest) -> Vec<u8> {
     let e = begin_request(PRODUCE, correlation_id, client_id)
-    e.compact_nullable_string(r.transactional_id.clone())
+    e.compact_nullable_string(r.transactional_id)
     e.i16(r.acks)
     e.i32(r.timeout_ms)
     e.compact_array_len(r.topics.len())

@@ -1,0 +1,252 @@
+/// Producing: partitioning, one Produce request per leader, retries.
+namespace kafka
+
+pub struct ProducerRecord {
+    pub topic: str
+    /// `.None` lets the partitioner choose: by key hash like the Java client, or round-robin without a key.
+    pub partition: Option<i32> = .None
+    pub key: Option<Vec<u8>> = .None
+    pub value: Option<Vec<u8>> = .None
+    pub headers: Vec<kafka.records.Header> = []
+    /// Milliseconds since the epoch; `.None` uses the current time.
+    pub timestamp: Option<i64> = .None
+}
+
+@derive(Copy)
+pub struct ProducerConfig {
+    /// 0 = fire and forget, 1 = leader only, -1 = all in-sync replicas.
+    pub acks: i16 = -1
+    pub compression: kafka.records.Compression = .None
+    pub request_timeout_ms: i32 = 30_000
+}
+
+@derive(Copy, Eq)
+pub struct RecordMetadata {
+    pub partition: i32
+    /// -1 when acks = 0.
+    pub offset: i64
+    pub timestamp: i64
+}
+
+/// Records destined for one partition, with their positions in the caller's list.
+struct PartitionBatch {
+    topic: str
+    partition: i32
+    indices: Vec<u64>
+}
+
+/// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
+/// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
+/// metadata refresh, up to `client.config.retries` times.
+pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { ClientError } {
+    let topics: Vec<str> = []
+    for r in records {
+        if !topics.contains(r.topic) {
+            topics.push(r.topic.clone())
+        }
+    }
+    c.ensure_topics(topics)?
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let results: Vec<RecordMetadata> = []
+    let timestamps: Vec<i64> = []
+    for r in records {
+        let ts = r.timestamp ?? now_ms
+        timestamps.push(ts)
+        results.push(RecordMetadata { partition: -1, offset: -1, timestamp: ts })
+    }
+
+    let batches = c.partition_records(records, std.sys.Clock.now())?
+    let attempt: u32 = 0
+    loop {
+        let failed: Vec<PartitionBatch> = []
+        let last_error: Option<ClientError> = .None
+        for node in leaders_of(mut c, batches)? {
+            let sent = try c.produce_to(node, config, records, timestamps, batches, mut results)
+            match move sent {
+                .Ok(retry) => {
+                    for b in move retry {
+                        failed.push(b)
+                    }
+                }
+                .Err(e) => {
+                    if !e.is_retriable() {
+                        fail e
+                    }
+                    for b in batches {
+                        if (c.leader(b.topic, b.partition) ?? -1) == node {
+                            failed.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone() })
+                        }
+                    }
+                    last_error = .Some(e)
+                }
+            }
+        }
+        if failed.is_empty() {
+            break
+        }
+        attempt += 1
+        if attempt > c.config.retries {
+            match move last_error {
+                .Some(e) => fail e
+                .None => fail ClientError.Broker {
+                    context: "produce to ${failed[0].topic}-${failed[0].partition}",
+                    error: kafka.protocol.KafkaError { code: kafka.protocol.REQUEST_TIMED_OUT },
+                    message: .Some("retries exhausted"),
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+        let names: Vec<str> = []
+        for b in failed {
+            if !names.contains(b.topic) {
+                names.push(b.topic.clone())
+            }
+        }
+        c.refresh_metadata(names)?
+        batches = failed
+    }
+    results
+}
+
+/// Groups records by target partition, choosing partitions the way the Java client does for keyed records.
+fn Client.partition_records(c: Client, records: [ProducerRecord], seed: u64) -> Vec<PartitionBatch> fails { ClientError } {
+    let batches: Vec<PartitionBatch> = []
+    // Keyless records without a partition share one partition per topic per call (sticky), as in the Java client.
+    let sticky: Map<str, i32> = Map.new()
+    for i in 0..records.len() {
+        let r = records[i]
+        let .Some(info) = c.topic(r.topic) else { fail ClientError.UnknownTopic { topic: r.topic.clone() } }
+        let count = info.partitions.len().to_u32()
+        let partition: i32 = match r.partition {
+            .Some(p) => p
+            .None => match r.key {
+                .Some(k) => kafka.partition_for_key(k, count).to_i32()
+                .None => {
+                    if !sticky.contains(r.topic) {
+                        sticky.insert(r.topic.clone(), ((seed / 1000) % count.to_u64()).to_i32())
+                    }
+                    sticky.get(r.topic) ?? 0
+                }
+            }
+        }
+        if partition < 0 || partition.to_u64() >= info.partitions.len() {
+            fail ClientError.UnknownTopic { topic: "${r.topic} partition $partition" }
+        }
+        let found = false
+        for b in mut batches {
+            if b.partition == partition && b.topic == r.topic {
+                b.indices.push(i)
+                found = true
+                break
+            }
+        }
+        if !found {
+            batches.push(PartitionBatch { topic: r.topic.clone(), partition, indices: [i] })
+        }
+    }
+    batches
+}
+
+fn leaders_of(mut c: Client, batches: [PartitionBatch]) -> Vec<i32> fails { ClientError } {
+    let nodes: Vec<i32> = []
+    for b in batches {
+        let leader = c.leader(b.topic, b.partition)?
+        if !nodes.contains(leader) {
+            nodes.push(leader)
+        }
+    }
+    nodes
+}
+
+/// Sends every batch led by `node` in one Produce request. Returns the batches to retry.
+fn Client.produce_to(
+    mut c: Client,
+    node: i32,
+    config: ProducerConfig,
+    records: [ProducerRecord],
+    timestamps: [i64],
+    batches: [PartitionBatch],
+    mut results: Vec<RecordMetadata>,
+) -> Vec<PartitionBatch> needs { std.sys.Net, std.sys.Dns } fails { ClientError } {
+    let mine: Vec<u64> = []
+    let topics: Vec<kafka.protocol.TopicProduceData> = []
+    for bi in 0..batches.len() {
+        let b = batches[bi]
+        if (c.leader(b.topic, b.partition) ?? -1) != node {
+            continue
+        }
+        mine.push(bi)
+        let rs: Vec<kafka.records.NewRecord> = []
+        for i in b.indices {
+            let r = records[i]
+            rs.push(kafka.records.NewRecord { timestamp: timestamps[i], key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
+        }
+        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression })? } catch {
+            e => fail ClientError.Records { error: e }
+        }
+        let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
+        let placed = false
+        for t in mut topics {
+            if t.topic == b.topic {
+                t.partitions.push(part.clone())
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            topics.push(kafka.protocol.TopicProduceData { topic: b.topic.clone(), partitions: [part] })
+        }
+    }
+    let id = c.correlation_id()
+    let req = kafka.protocol.ProduceRequest { acks: config.acks, timeout_ms: config.request_timeout_ms, topics }
+    let frame = kafka.protocol.encode_produce_request(id, c.config.client_id, req)
+    let retry: Vec<PartitionBatch> = []
+    if config.acks == 0 {
+        c.send_only(node, frame)?
+        for bi in mine {
+            let b = batches[bi]
+            for i in b.indices {
+                results.items.set(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
+            }
+        }
+        return retry
+    }
+    let body = c.call(node, kafka.protocol.PRODUCE, id, frame)?
+    let resp = try { kafka.protocol.decode_produce_response(mut kafka.wire.Decoder.new(body))? } catch {
+        e => fail decode_error("produce response", move e)
+    }
+    for bi in mine {
+        let b = batches[bi]
+        let .Some(p) = find_partition_response(resp, b.topic, b.partition) else {
+            fail ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } }
+        }
+        if p.error_code != kafka.protocol.NONE {
+            let err = kafka.protocol.KafkaError { code: p.error_code }
+            if err.is_retriable() {
+                retry.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone() })
+                continue
+            }
+            fail ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
+        }
+        for j in 0..b.indices.len() {
+            let i = b.indices[j]
+            let ts = if p.log_append_time_ms >= 0 { p.log_append_time_ms } else { timestamps[i] }
+            results.items.set(i, RecordMetadata { partition: b.partition, offset: p.base_offset + j.to_i64(), timestamp: ts })
+        }
+    }
+    retry
+}
+
+fn find_partition_response(r: kafka.protocol.ProduceResponse, topic: str, partition: i32) -> Option<kafka.protocol.PartitionProduceResponse> {
+    for t in r.topics {
+        if t.topic == topic {
+            for p in t.partitions {
+                if p.partition == partition {
+                    return .Some(p.clone())
+                }
+            }
+        }
+    }
+    .None
+}

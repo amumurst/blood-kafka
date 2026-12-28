@@ -29,6 +29,8 @@ pub linear struct Connection {
     pub client_id: str
     pub host: str
     pub port: u16
+    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known.
+    pub node_id: i32
 }
 
 fn io_error(op: str, e: std.sys.IoError) -> ConnectionError {
@@ -36,7 +38,7 @@ fn io_error(op: str, e: std.sys.IoError) -> ConnectionError {
 }
 
 /// Resolves `host` and connects to the first address that accepts.
-pub fn Connection.open(host: str, port: u16, client_id: str, timeout_ms: u64) -> Connection needs { std.sys.Net, std.sys.Dns } fails { ConnectionError } {
+pub fn Connection.open(host: str, port: u16, node_id: i32, client_id: str, timeout_ms: u64) -> Connection needs { std.sys.Net, std.sys.Dns } fails { ConnectionError } {
     let addrs = try { std.sys.Dns.resolve(host)? } catch {
         e => fail ConnectionError.Resolve { host: host.clone(), reason: std.text.show(e) }
     }
@@ -59,6 +61,7 @@ pub fn Connection.open(host: str, port: u16, client_id: str, timeout_ms: u64) ->
                 client_id: client_id.clone(),
                 host: host.clone(),
                 port,
+                node_id,
             }
         }
     }

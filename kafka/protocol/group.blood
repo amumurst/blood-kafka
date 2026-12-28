@@ -76,7 +76,7 @@ pub fn encode_join_group_request(correlation_id: i32, client_id: str, r: JoinGro
     e.i32(r.session_timeout_ms)
     e.i32(r.rebalance_timeout_ms)
     e.compact_string(r.member_id)
-    e.compact_nullable_string(r.group_instance_id.clone())
+    e.compact_nullable_string(r.group_instance_id)
     e.compact_string(r.protocol_type)
     e.compact_array_len(r.protocols.len())
     for p in r.protocols {
@@ -132,7 +132,7 @@ pub fn encode_sync_group_request(correlation_id: i32, client_id: str, r: SyncGro
     e.compact_string(r.group_id)
     e.i32(r.generation_id)
     e.compact_string(r.member_id)
-    e.compact_nullable_string(r.group_instance_id.clone())
+    e.compact_nullable_string(r.group_instance_id)
     e.compact_array_len(r.assignments.len())
     for a in r.assignments {
         e.compact_string(a.member_id)
