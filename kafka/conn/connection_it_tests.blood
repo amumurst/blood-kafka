@@ -1,19 +1,33 @@
 namespace kafka
 
-// Integration tests: run with a broker, e.g. KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:".
-fn it_bootstrap() -> Option<(str, u16)> needs { std.sys.Env } {
-    let .Some(v) = std.sys.Env.var("KAFKA_IT_BOOTSTRAP") else { return .None }
-    let parts = v.split(":")
-    if parts.len() != 2 {
-        return .None
+// Integration tests, tagged `it`: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
+// Without the variable they fail rather than pass unchecked; unit runs use `blood test --skip-tag it`.
+
+/// The value of `name`. An integration test whose broker isn't configured fails instead of passing
+/// without checking anything.
+fn it_env(name: str) -> str needs { std.sys.Env } fails { ClientError } {
+    let .Some(v) = std.sys.Env.var(name) else {
+        let reason = "$name is not set (unit tests only: blood test --skip-tag it)"
+        let _ = dbg(reason.clone())
+        fail ClientError.Config { error: ConfigError { reason } }
     }
-    let port = std.num.parse_u64(parts[1]) ?? 0
-    .Some((parts[0].clone(), port.to_u16()))
+    v
 }
 
+fn it_bootstrap() -> (str, u16) needs { std.sys.Env } fails { ClientError } {
+    let v = it_env("KAFKA_IT_BOOTSTRAP")?
+    let parts = v.split(":")
+    let port = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if port == 0 {
+        fail ClientError.Config { error: ConfigError { reason: "KAFKA_IT_BOOTSTRAP must be host:port, not $v" } }
+    }
+    (parts[0].clone(), port.to_u16())
+}
+
+@tag("it", "broker")
 test "broker: ApiVersions supports every pinned API version" {
     provide { std.sys.Host } {
-        let .Some(bootstrap) = it_bootstrap() else { return }
+        let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
         let id = c.correlation_id()
@@ -36,9 +50,10 @@ test "broker: ApiVersions supports every pinned API version" {
     }
 }
 
+@tag("it", "broker")
 test "broker: Metadata lists the broker" {
     provide { std.sys.Host } {
-        let .Some(bootstrap) = it_bootstrap() else { return }
+        let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
         let id = c.correlation_id()

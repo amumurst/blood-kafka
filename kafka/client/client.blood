@@ -74,7 +74,7 @@ fn decode_error(context: str, move e: kafka.wire.WireError) -> ClientError {
 }
 
 /// Connects to the first reachable bootstrap server and loads the broker list.
-pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Random } fails { ClientError } {
     let c = Client { config, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), next_id: 1, controller: -1 }
     let empty: Vec<str> = []
     try { c.refresh_metadata(empty)? } catch {
@@ -112,12 +112,12 @@ pub fn Client.broker_ids(c: Client) -> Vec<i32> {
 
 /// Sends a request to broker `node` and returns the response body. A connection that fails is
 /// dropped, so the next request to that broker reconnects.
-pub fn Client.call(mut c: Client, node: i32, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.call(mut c: Client, node: i32, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Random } fails { ClientError } {
     c.call_within(node, api, correlation_id, frame, c.config.request_timeout_ms)?
 }
 
 /// `call` waiting up to `timeout_ms` for the response, for requests a broker may hold on purpose.
-pub fn Client.call_within(mut c: Client, node: i32, api: kafka.protocol.Api, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.call_within(mut c: Client, node: i32, api: kafka.protocol.Api, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network, std.sys.Random } fails { ClientError } {
     let conn = c.take_connection(node)?
     let result = try conn.round_trip(api, correlation_id, frame, timeout_ms)
     match move result {
@@ -133,7 +133,7 @@ pub fn Client.call_within(mut c: Client, node: i32, api: kafka.protocol.Api, cor
 }
 
 /// Sends a request that expects no response (Produce with acks=0).
-pub fn Client.send_only(mut c: Client, node: i32, frame: [u8]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.send_only(mut c: Client, node: i32, frame: [u8]) needs { Network, std.sys.Random } fails { ClientError } {
     let conn = c.take_connection(node)?
     let result = try Network.send(mut conn, frame)
     match move result {
@@ -146,7 +146,7 @@ pub fn Client.send_only(mut c: Client, node: i32, frame: [u8]) needs { Network, 
 }
 
 /// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
-pub fn Client.call_any(mut c: Client, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.call_any(mut c: Client, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Random } fails { ClientError } {
     let last: Option<ClientError> = .None
     let nodes: Vec<i32> = []
     for i in 0..c.conns.len_linear() {
@@ -178,7 +178,7 @@ pub fn Client.call_any(mut c: Client, api: kafka.protocol.Api, correlation_id: i
     }
 }
 
-fn Client.call_bootstrap(mut c: Client, index: u64, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.call_bootstrap(mut c: Client, index: u64, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Random } fails { ClientError } {
     let addr = c.config.bootstrap[index]
     let conn = c.open(addr.host, addr.port, -1)?
     let result = try conn.round_trip(api, correlation_id, frame, c.config.request_timeout_ms)
@@ -190,7 +190,7 @@ fn Client.call_bootstrap(mut c: Client, index: u64, api: kafka.protocol.Api, cor
 }
 
 /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
-pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, std.sys.Random } fails { ClientError } {
     let id = c.correlation_id()
     let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
     let frame = kafka.protocol.encode_metadata_request(id, c.config.client_id, names, false)
@@ -220,7 +220,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
 }
 
 /// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
-pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network, std.sys.Random } fails { ClientError } {
     let missing: Vec<str> = []
     for t in topics {
         if !c.topics.contains(t) && !missing.contains(t) {
@@ -266,7 +266,7 @@ fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
 }
 
 /// Takes the connection to `node` out of the pool, opening one if there is none.
-fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
     for i in 0..c.conns.len_linear() {
         if c.conns.view_linear()[i].node_id == node {
             let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
@@ -280,7 +280,7 @@ fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std
 }
 
 /// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Link needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout_ms: c.config.connect_timeout_ms,
@@ -298,7 +298,7 @@ fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Link needs { N
     }
 }
 
-fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Random } fails { ClientError } {
     let id = c.correlation_id()
     let frame = kafka.protocol.encode_api_versions_request(id, c.config.client_id, "blood-kafka", "0.1.0")
     let body = try { conn.round_trip(kafka.protocol.API_VERSIONS, id, frame, c.config.request_timeout_ms)? } catch {
@@ -324,7 +324,7 @@ fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Cloc
     }
 }
 
-fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Network, std.sys.Random } fails { ClientError } {
     let mechanism = match sasl {
         .Plain { .. } => "PLAIN"
         .Scram { mechanism, .. } => mechanism.name()
@@ -362,7 +362,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
 }
 
 /// One SaslAuthenticate round trip; the broker's reply bytes.
-fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network, std.sys.Clock } fails { ClientError } {
+fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
     let id = c.correlation_id()
     let frame = kafka.protocol.encode_sasl_authenticate_request(id, c.config.client_id, auth_bytes)
     let body = try { conn.round_trip(kafka.protocol.SASL_AUTHENTICATE, id, frame, c.config.request_timeout_ms)? } catch { e => fail conn_error(move e) }
@@ -376,7 +376,7 @@ fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> 
 }
 
 /// A SaslAuthenticate round trip whose reply is text, as in SCRAM.
-fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str needs { Network, std.sys.Clock } fails { ClientError } {
+fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str needs { Network } fails { ClientError } {
     let reply = c.sasl_step(mut conn, auth_bytes)?
     try { std.text.from_utf8(reply)? } catch { std.Malformed { .. } => fail ClientError.Auth { reason: "the broker's SASL reply is not UTF-8" } }
 }

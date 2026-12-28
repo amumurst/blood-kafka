@@ -12,7 +12,7 @@ pub struct NewTopic {
 }
 
 /// The controller's node id, loading metadata if it isn't known.
-fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Random } fails { ClientError } {
     if c.controller < 0 {
         let none: Vec<str> = []
         c.refresh_metadata(none)?
@@ -25,7 +25,7 @@ fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Clock, 
 
 /// Creates topics, failing with the first topic's error. A topic that exists already fails with
 /// `TOPIC_ALREADY_EXISTS` unless `exists_ok`. `timeout_ms` is how long the controller may take.
-pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, exists_ok: bool = false) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, exists_ok: bool = false) needs { Network, std.sys.Random } fails { ClientError } {
     let creatable: Vec<kafka.protocol.CreatableTopic> = []
     for t in topics {
         creatable.push(kafka.protocol.CreatableTopic { name: t.name.clone(), partitions: t.partitions, replication_factor: t.replication_factor, configs: t.configs.clone() })
@@ -57,7 +57,7 @@ pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, 
 }
 
 /// Deletes topics by name, failing with the first topic's error.
-pub fn Client.delete_topics(mut c: Client, names: [str], timeout_ms: u64) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.delete_topics(mut c: Client, names: [str], timeout_ms: u64) needs { Network, std.sys.Random } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?

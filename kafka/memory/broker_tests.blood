@@ -3,7 +3,7 @@ namespace kafka
 // Client behaviour against the memory broker: no sockets, no containers, a test clock, and faults
 // on demand. These run with plain `blood test`.
 
-fn memory_client() -> Client needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn memory_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
     let bootstrap: Vec<BrokerAddress> = [BrokerAddress { host: MEMORY_HOST, port: MEMORY_PORT }]
     Client.connect(ClientConfig { bootstrap, client_id: "memory-test" })?
 }
@@ -33,7 +33,7 @@ test "memory: produce, consume in a group, and commit what was processed" {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         defer c.close()
-        let meta = c.produce(ProducerConfig {}, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
+        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
         assert meta.len() == 3 && meta[1].offset == 1
 
         let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
@@ -68,7 +68,7 @@ test "memory: a rebalance during a lease is seen by keep_alive, the commit still
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProducerConfig {}, [memory_record(0, "a"), memory_record(2, "z")])?
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(2, "z")])?
 
         let l = g.poll(mut c)?
         // Another member joins while the batch is being processed.
@@ -98,7 +98,7 @@ test "memory: an expired member's progress is refused and the rejoin reports the
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProducerConfig {}, [memory_record(1, "a")])?
+        let _ = c.produce(ProduceConfig {}, [memory_record(1, "a")])?
         let first_member = g.member_id()
 
         let l = g.poll(mut c)?
@@ -128,7 +128,7 @@ test "memory: a dropped fetch connection is retried on the next poll" {
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProducerConfig {}, [memory_record(0, "a")])?
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
         MemoryControl.drop_next(kafka.protocol.FETCH.key)
         let dropped = g.poll(mut c)?
         let empty = dropped.is_empty()
@@ -159,7 +159,7 @@ test "memory: a successor resumes from the committed offset" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProducerConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
         assert commit_first_and_leave(mut c)?
 
         let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
@@ -193,9 +193,9 @@ test "memory: each delivery mode writes, and only fire-and-forget leaves offsets
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let blind = c.produce(ProducerConfig { delivery: .FireAndForget }, [memory_record(0, "a")])?
-        let leader = c.produce(ProducerConfig { delivery: .Leader }, [memory_record(0, "b")])?
-        let all = c.produce(ProducerConfig { delivery: .AllReplicas }, [memory_record(0, "c")])?
+        let blind = c.produce(ProduceConfig { acks: .FireAndForget }, [memory_record(0, "a")])?
+        let leader = c.produce(ProduceConfig { acks: .Leader }, [memory_record(0, "b")])?
+        let all = c.produce(ProduceConfig { acks: .AllReplicas }, [memory_record(0, "c")])?
         let p = Producer.new(ProducerConfig {})
         let idem = p.send(mut c, [memory_record(0, "d")])?
         assert blind[0].offset == -1

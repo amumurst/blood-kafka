@@ -1,18 +1,19 @@
 namespace kafka
 
 // SASL/PLAIN against a broker that only accepts SASL_PLAINTEXT, with user alice/alice-secret:
-// KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test -k "sasl broker:". See README for the container.
+// KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl. See README for the container.
 
-fn sasl_client(password: str, use_sasl: bool) -> Option<Result<Client, ClientError>> needs { std.sys.Env, Network, std.sys.Clock, std.sys.Random } {
-    let .Some(servers) = std.sys.Env.var("KAFKA_IT_SASL_BOOTSTRAP") else { return .None }
+fn sasl_client(password: str, use_sasl: bool) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+    let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let bootstrap = parse_bootstrap(servers) ?? []
     let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: password.clone() }) } else { .None }
-    .Some(try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 }))
+    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 })
 }
 
+@tag("it", "sasl")
 test "sasl broker: PLAIN with the right password connects and loads metadata" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(r) = sasl_client("alice-secret", true) else { return }
+        let r = sasl_client("alice-secret", true)?
         let c = match move r {
             .Ok(c) => c
             .Err(e) => {
@@ -26,9 +27,10 @@ test "sasl broker: PLAIN with the right password connects and loads metadata" {
     }
 }
 
+@tag("it", "sasl")
 test "sasl broker: a wrong password fails with an authentication error" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(r) = sasl_client("wrong", true) else { return }
+        let r = sasl_client("wrong", true)?
         match move r {
             .Ok(c) => {
                 c.close()
@@ -42,9 +44,10 @@ test "sasl broker: a wrong password fails with an authentication error" {
     }
 }
 
+@tag("it", "sasl")
 test "sasl broker: connecting without SASL is refused" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(r) = sasl_client("", false) else { return }
+        let r = sasl_client("", false)?
         match move r {
             .Ok(c) => {
                 c.close()
@@ -58,11 +61,11 @@ test "sasl broker: connecting without SASL is refused" {
     }
 }
 
-fn scram_client(mechanism: ScramMechanism, password: str) -> Option<Result<Client, ClientError>> needs { std.sys.Env, Network, std.sys.Clock, std.sys.Random } {
-    let .Some(servers) = std.sys.Env.var("KAFKA_IT_SASL_BOOTSTRAP") else { return .None }
+fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+    let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let bootstrap = parse_bootstrap(servers) ?? []
     let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: password.clone() })
-    .Some(try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 }))
+    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 })
 }
 
 /// Whether the connection came up; closes it if so.
@@ -80,18 +83,20 @@ fn connected(move r: Result<Client, ClientError>) -> bool needs { Network } {
     }
 }
 
+@tag("it", "sasl")
 test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(r256) = scram_client(.Sha256, "alice-secret") else { return }
+        let r256 = scram_client(.Sha256, "alice-secret")?
         assert connected(r256)
-        let .Some(r512) = scram_client(.Sha512, "alice-secret") else { return }
+        let r512 = scram_client(.Sha512, "alice-secret")?
         assert connected(r512)
     }
 }
 
+@tag("it", "sasl")
 test "sasl broker: SCRAM with a wrong password fails with an authentication error" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(r) = scram_client(.Sha512, "wrong") else { return }
+        let r = scram_client(.Sha512, "wrong")?
         match move r {
             .Ok(c) => {
                 c.close()

@@ -174,12 +174,13 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 ## Tests
 
 ```sh
-blood test
+blood test --skip-tag it
 ```
 
 This includes the client tests against the memory broker (`memory:`).
 
-Integration tests run only against a broker you point them at:
+Integration tests are tagged `it` plus `broker`, `java`, `sasl` or `tls`, and need a broker you point them at.
+Without one they fail (naming the missing variable) instead of passing without checking anything:
 
 ```sh
 podman run -d --name kafka -p 9092:9092 -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" docker.io/apache/kafka:3.9.0
@@ -187,7 +188,7 @@ for t in it-produce:3 it-offsets:1 it-txn:1; do
   podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic ${t%:*} --partitions ${t#*:}
 done
 scala tools/java-reference/txn-producer.scala -- localhost:9092   # transactions for the read_committed test
-KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:"
+KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker
 ```
 
 The transactional producer tests create their own topic (`it-txn-blood`). To see what a Java read_committed
@@ -197,19 +198,21 @@ A group shared with a Java consumer (run the Java member first, then the test):
 
 ```sh
 scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce 40 &
-KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_MIXED_GROUP=mixed-group blood test -k "Java consumer"
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_MIXED_GROUP=mixed-group blood test --tag java
 ```
 
 SASL needs a broker with a SASL_PLAINTEXT listener that accepts PLAIN and SCRAM for alice/alice-secret;
-see `tools/sasl-broker.sh`. Then `KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test -k "sasl broker:"`.
+see `tools/sasl-broker.sh`. Then `KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl`.
 
 TLS: `tools/tls-broker.sh DIR` makes a test CA and a certificate for `localhost` in `DIR` and starts a broker with
 `SSL` on 9094 and `SASL_SSL` on 9095:
 
 ```sh
-tools/tls-broker.sh /tmp/kafka-tls
-KAFKA_IT_TLS_CA=/tmp/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test -k "tls broker:"
+tools/tls-broker.sh ~/kafka-tls
+KAFKA_IT_TLS_CA=~/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test --tag tls
 ```
+
+On macOS, keep `DIR` under your home directory: the podman VM doesn't share `/tmp`.
 
 The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.
 

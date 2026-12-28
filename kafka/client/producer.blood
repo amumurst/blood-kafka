@@ -12,8 +12,37 @@ pub struct ProducerRecord {
     pub timestamp: Option<i64> = .None
 }
 
-/// What a successful send promises. One choice instead of `acks` plus an idempotence flag, so the
-/// combinations Kafka rejects (idempotence without acks=all) can't be written down.
+/// Which replicas must have written a batch before the broker answers.
+@derive(Copy, Eq, Show)
+pub enum Acks {
+    /// acks=0: nothing is confirmed, offsets come back as -1, and a lost request loses its records.
+    FireAndForget
+    /// acks=1: the leader wrote it. Lost if the leader dies before a follower copies it.
+    Leader
+    /// acks=all: every in-sync replica wrote it.
+    AllReplicas
+}
+
+/// The Produce request's `acks`.
+pub fn Acks.code(a: Acks) -> i16 {
+    match a {
+        .FireAndForget => 0
+        .Leader => 1
+        .AllReplicas => -1
+    }
+}
+
+/// Settings for one stateless `Client.produce`. Without producer state there is no idempotence, so a
+/// retry after a lost response can write a batch twice; use a `Producer` to avoid that.
+@derive(Copy)
+pub struct ProduceConfig {
+    pub acks: Acks = .AllReplicas
+    pub compression: kafka.records.Compression = .None
+    pub request_timeout_ms: i32 = 30_000
+}
+
+/// What a successful `Producer.send` promises. One choice instead of `acks` plus an idempotence flag, so
+/// the combination Kafka rejects (idempotence without acks=all) can't be written down.
 @derive(Copy, Eq, Show)
 pub enum Delivery {
     /// acks=0: nothing is confirmed, offsets come back as -1, and a lost request loses its records.
@@ -24,18 +53,17 @@ pub enum Delivery {
     /// acks=all: every in-sync replica wrote it. A retry after a lost response can write it twice.
     AllReplicas
     /// acks=all, plus a producer id and per-partition sequence numbers, so the broker drops a retry it
-    /// already wrote. Needs the state a `Producer` keeps: the stateless `Client.produce` sends it as
-    /// `AllReplicas`.
+    /// already wrote.
     Idempotent
 }
 
-/// The Produce request's `acks`.
-pub fn Delivery.acks(d: Delivery) -> i16 {
+/// The acks a delivery waits for. Idempotence needs every in-sync replica.
+pub fn Delivery.acks(d: Delivery) -> Acks {
     match d {
-        .FireAndForget => 0
-        .Leader => 1
-        .AllReplicas => -1
-        .Idempotent => -1
+        .FireAndForget => .FireAndForget
+        .Leader => .Leader
+        .AllReplicas => .AllReplicas
+        .Idempotent => .AllReplicas
     }
 }
 
@@ -46,10 +74,15 @@ pub struct ProducerConfig {
     pub request_timeout_ms: i32 = 30_000
 }
 
+/// The per-request settings of a `ProducerConfig`. Producer state (idempotence) is passed separately.
+fn ProducerConfig.request(config: ProducerConfig) -> ProduceConfig {
+    ProduceConfig { acks: config.delivery.acks(), compression: config.compression, request_timeout_ms: config.request_timeout_ms }
+}
+
 @derive(Copy, Eq)
 pub struct RecordMetadata {
     pub partition: i32
-    /// -1 with `Delivery.FireAndForget`.
+    /// -1 with `Acks.FireAndForget`.
     pub offset: i64
     pub timestamp: i64
 }
@@ -73,12 +106,12 @@ struct ProducerIdentity {
 /// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
 /// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
 /// metadata refresh, up to `client.config.retries` times.
-pub fn Client.produce(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
     c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)?
 }
 
-fn Client.produce_as(mut c: Client, config: ProducerConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -206,14 +239,14 @@ fn leaders_of(mut c: Client, batches: [PartitionBatch]) -> Vec<i32> fails { Clie
 fn Client.produce_to(
     mut c: Client,
     node: i32,
-    config: ProducerConfig,
+    config: ProduceConfig,
     identity: ProducerIdentity,
     transactional_id: Option<str>,
     records: [ProducerRecord],
     timestamps: [i64],
     batches: [PartitionBatch],
     mut results: Vec<RecordMetadata>,
-) -> Vec<PartitionBatch> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+) -> Vec<PartitionBatch> needs { Network, std.sys.Random } fails { ClientError } {
     let mine: Vec<u64> = []
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
@@ -244,10 +277,10 @@ fn Client.produce_to(
         }
     }
     let id = c.correlation_id()
-    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.delivery.acks(), timeout_ms: config.request_timeout_ms, topics }
+    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: config.request_timeout_ms, topics }
     let frame = kafka.protocol.encode_produce_request(id, c.config.client_id, req)
     let retry: Vec<PartitionBatch> = []
-    if config.delivery == .FireAndForget {
+    if config.acks == .FireAndForget {
         c.send_only(node, frame)?
         for bi in mine {
             let b = batches[bi]
@@ -340,13 +373,13 @@ pub fn Producer.producer_id(p: Producer) -> i64 {
 pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     if p.config.delivery != .Idempotent {
         let none: Map<str, i32> = Map.new()
-        return c.produce_as(p.config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
+        return c.produce_as(p.config.request(), records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
     }
     if p.identity.producer_id < 0 {
         p.identity = c.init_producer_id()?
         p.sequences = Map.new()
     }
-    let sent = try c.produce_as(p.config, records, p.identity, mut p.sequences, .None)
+    let sent = try c.produce_as(p.config.request(), records, p.identity, mut p.sequences, .None)
     match move sent {
         .Ok(metadata) => metadata
         .Err(e) => {

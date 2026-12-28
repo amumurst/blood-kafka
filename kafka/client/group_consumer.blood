@@ -717,7 +717,7 @@ fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments
 }
 
 /// As leader: decode every member's subscription and compute the range assignment.
-fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.assign(mut g: GroupConsumer, mut c: Client, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Network, std.sys.Random } fails { ClientError } {
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
     for m in join.members {

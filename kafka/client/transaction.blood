@@ -359,7 +359,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
         r.partition = .Some(partition_of[i])
         pinned.push(r)
     }
-    c.produce_as(p.config, pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))?
+    c.produce_as(p.config.request(), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))?
 }
 
 fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Client, topics: [kafka.protocol.TxnTopic]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {

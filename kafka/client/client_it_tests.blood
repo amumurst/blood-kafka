@@ -1,21 +1,22 @@
 namespace kafka
 
-// Integration tests against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test -k "broker:".
+// Integration tests against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
 // They expect topics `it-produce` (3 partitions) and `it-offsets` (1 partition).
 
-fn it_client() -> Option<Client> needs { std.sys.Env, Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let .Some(servers) = std.sys.Env.var("KAFKA_IT_BOOTSTRAP") else { return .None }
+fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+    let servers = it_env("KAFKA_IT_BOOTSTRAP")?
     let bootstrap = try { parse_bootstrap(servers)? } catch { e => fail ClientError.Config { error: e } }
-    .Some(Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it" })?)
+    Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it" })?
 }
 
 fn bytes(s: str) -> Option<Vec<u8>> {
     .Some(std.bytes.of_str(s))
 }
 
+@tag("it", "broker")
 test "broker: produce keyed records lands them on the Java client's partitions" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let records: Vec<ProducerRecord> = [
             ProducerRecord { topic: "it-produce", key: bytes("foobar"), value: bytes("one") },
@@ -23,7 +24,7 @@ test "broker: produce keyed records lands them on the Java client's partitions" 
             ProducerRecord { topic: "it-produce", key: bytes("foobar"), value: bytes("three") },
             ProducerRecord { topic: "it-produce", value: bytes("no key") },
         ]
-        let meta = c.produce(ProducerConfig { compression: .Lz4 }, records)?
+        let meta = c.produce(ProduceConfig { compression: .Lz4 }, records)?
         assert meta.len() == 4
         assert meta[0].partition == partition_for_key(std.bytes.of_str("foobar"), 3).to_i32()
         assert meta[1].partition == partition_for_key(std.bytes.of_str("k"), 3).to_i32()
@@ -35,12 +36,13 @@ test "broker: produce keyed records lands them on the Java client's partitions" 
     }
 }
 
+@tag("it", "broker")
 test "broker: producing to a missing topic fails with UnknownTopic" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-does-not-exist", value: bytes("x") }]
-        let got = try { c.produce(ProducerConfig {}, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
+        let got = try { c.produce(ProduceConfig {}, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
         assert got == "it-does-not-exist"
     }
 }
@@ -52,9 +54,10 @@ fn text(v: Option<Vec<u8>>) -> str {
     }
 }
 
+@tag("it", "broker")
 test "broker: a consumer reads back what the producer wrote, in partition order" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let marker = "marker-${std.sys.Clock.now()}"
         let records: Vec<ProducerRecord> = [
@@ -62,7 +65,7 @@ test "broker: a consumer reads back what the producer wrote, in partition order"
             ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("b") },
             ProducerRecord { topic: "it-produce", key: bytes(marker), value: bytes("c") },
         ]
-        let meta = c.produce(ProducerConfig { compression: .Zstd }, records)?
+        let meta = c.produce(ProduceConfig { compression: .Zstd }, records)?
         let partition = meta[0].partition
         let cons = Consumer.new(ConsumerConfig { max_wait_ms: 200 })
         let parts: Vec<i32> = [partition]
@@ -85,12 +88,13 @@ test "broker: a consumer reads back what the producer wrote, in partition order"
     }
 }
 
+@tag("it", "broker")
 test "broker: Latest starts after existing records, Earliest at the log start" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let seed: Vec<ProducerRecord> = [ProducerRecord { topic: "it-offsets", value: bytes("seed") }]
-        let _ = c.produce(ProducerConfig {}, seed)?
+        let _ = c.produce(ProduceConfig {}, seed)?
         let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100 })
         let parts: Vec<i32> = [0]
         cons.assign(mut c, "it-offsets", .Some(parts.clone()), .Latest)?
@@ -106,7 +110,7 @@ test "broker: Latest starts after existing records, Earliest at the log start" {
 }
 
 // `it-txn` is written by tools/java-reference/txn-producer.scala: committed [c1, c2], aborted [a1], committed [c3].
-fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, "it-txn", .Some(parts), .Earliest)?
@@ -119,9 +123,10 @@ fn read_all_values(mut c: Client, isolation_level: i8) -> Vec<str> needs { Netwo
     values
 }
 
+@tag("it", "broker")
 test "broker: read_committed hides aborted transactions, read_uncommitted shows them" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let committed = read_all_values(mut c, kafka.protocol.READ_COMMITTED)?
         let want: Vec<str> = ["c1", "c2", "c3"]
@@ -132,9 +137,10 @@ test "broker: read_committed hides aborted transactions, read_uncommitted shows 
     }
 }
 
+@tag("it", "broker")
 test "broker: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let group = "it-group-${std.sys.Clock.now()}"
         let marker = "group-${std.sys.Clock.now()}"
@@ -151,7 +157,7 @@ test "broker: a group member owns every partition, commits what it processed, an
             ProducerRecord { topic: "it-produce", partition: .Some(0), key: bytes(marker), value: bytes("first") },
             ProducerRecord { topic: "it-produce", partition: .Some(0), key: bytes(marker), value: bytes("second") },
         ]
-        let meta = c.produce(ProducerConfig {}, records)?
+        let meta = c.produce(ProduceConfig {}, records)?
         // Process only the first of the two: the commit covers it, and the second comes back.
         let seen: Vec<str> = []
         for _ in 0..20u64 {
@@ -181,9 +187,10 @@ test "broker: a group member owns every partition, commits what it processed, an
     }
 }
 
+@tag("it", "broker")
 test "broker: an unfinished lease is fetched again, and stale progress is refused" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let group = "it-lease-${std.sys.Clock.now()}"
         let marker = "lease-${std.sys.Clock.now()}"
@@ -196,7 +203,7 @@ test "broker: an unfinished lease is fetched again, and stale progress is refuse
             ProducerRecord { topic: "it-produce", partition: .Some(1), key: bytes(marker), value: bytes("a") },
             ProducerRecord { topic: "it-produce", partition: .Some(1), key: bytes(marker), value: bytes("b") },
         ]
-        let meta = c.produce(ProducerConfig {}, records)?
+        let meta = c.produce(ProduceConfig {}, records)?
         // max_poll_records 1, so "a" comes alone. Released, it comes back before "b".
         let deliveries: Vec<str> = []
         for _ in 0..30u64 {
@@ -229,11 +236,12 @@ test "broker: an unfinished lease is fetched again, and stale progress is refuse
 
 // Mixed group with a Java member (tools/java-reference/group-member.scala) in the group named by
 // KAFKA_IT_MIXED_GROUP. Polls for KAFKA_IT_MIXED_SECONDS (default 20) and prints each assignment change.
+@tag("it", "java")
 test "broker: shares a group with a Java consumer" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(group) = std.sys.Env.var("KAFKA_IT_MIXED_GROUP") else { return }
+        let group = it_env("KAFKA_IT_MIXED_GROUP")?
         let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let topics: Vec<str> = ["it-produce"]
         let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval_ms: 1000 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
@@ -263,7 +271,7 @@ test "broker: shares a group with a Java consumer" {
 }
 
 /// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
-fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network, std.sys.Random } fails { ClientError } {
     let node = c.leader(topic, partition)?
     let id = c.correlation_id()
     let req = kafka.protocol.FetchRequest {
@@ -275,9 +283,10 @@ fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<ka
     try { kafka.records.decode_batches(r.topics[0].partitions[0].records)? } catch { e => fail ClientError.Records { error: e } }
 }
 
+@tag("it", "broker")
 test "broker: an idempotent producer numbers its batches per partition" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
         let first = p.send(mut c, [
@@ -302,17 +311,18 @@ test "broker: an idempotent producer numbers its batches per partition" {
     }
 }
 
+@tag("it", "broker")
 test "broker: a resent idempotent batch is not written twice" {
     provide { std.sys.Host, Network.Live } {
-        let .Some(c) = it_client()? else { return }
+        let c = it_client()?
         defer c.close()
         let identity = c.init_producer_id()?
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-produce", partition: .Some(1), value: bytes("once") }]
         // Both sends start from the same sequences, as a retry after a lost response does.
         let sequences: Map<str, i32> = Map.new()
         let again = sequences.clone()
-        let first = c.produce_as(ProducerConfig {}, records, identity, mut sequences, .None)?
-        let second = c.produce_as(ProducerConfig {}, records, identity, mut again, .None)?
+        let first = c.produce_as(ProduceConfig {}, records, identity, mut sequences, .None)?
+        let second = c.produce_as(ProduceConfig {}, records, identity, mut again, .None)?
         let _ = dbg("first ${first[0].offset}, resent ${second[0].offset}")
         assert second[0].offset == first[0].offset || second[0].offset == -1
         let batches = raw_batches(mut c, "it-produce", 1, first[0].offset)?
