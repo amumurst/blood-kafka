@@ -335,3 +335,91 @@ test "broker: a resent idempotent batch is not written twice" {
         assert mine.len() == 1
     }
 }
+
+fn topic_config(name: str, value: str) -> kafka.protocol.TopicConfig {
+    kafka.protocol.TopicConfig { name: name.clone(), value: .Some(value.clone()) }
+}
+
+/// Every record in partition 0 of `topic`, from the start.
+fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Network, std.sys.Random } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100 })
+    cons.assign(mut c, topic, .Some([0]), .Earliest)?
+    let all: Vec<ConsumerRecord> = []
+    let idle: u64 = 0
+    while idle < 3 {
+        let got = cons.poll(mut c)?
+        if got.is_empty() {
+            idle += 1
+        }
+        for r in got {
+            all.push(r.clone())
+        }
+    }
+    all
+}
+
+@tag("it", "broker")
+test "broker: a compacted topic: gaps where records were removed, tombstones kept, and a group reads and commits across them" {
+    provide { std.sys.Host, Network.Live } {
+        let c = it_client()?
+        defer c.close()
+        let topic = "it-compact-${std.sys.Clock.now()}"
+        let configs: Vec<kafka.protocol.TopicConfig> = [
+            topic_config("cleanup.policy", "compact"),
+            topic_config("segment.ms", "100"),
+            topic_config("min.cleanable.dirty.ratio", "0.001"),
+            topic_config("min.compaction.lag.ms", "0"),
+            topic_config("delete.retention.ms", "3600000"),
+        ]
+        c.create_topics([NewTopic { name: topic.clone(), partitions: 1, configs }], 10_000, true)?
+        let names: Topic<str, str> = Topic { name: topic.clone() }
+        // Separate batches, so compaction empties some of them and thins out another. The first is an
+        // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
+        let idempotent = Producer.new(ProducerConfig {})
+        let _ = idempotent.send(mut c, [names.record("k1", "a")])?
+        let _ = c.produce(ProduceConfig {}, [names.record("k2", "b")])?
+        let _ = c.produce(ProduceConfig {}, [names.record("k1", "c"), names.record("k2", "x"), names.tombstone("k2"), names.record("k3", "d")])?
+        // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
+        std.sys.Clock.sleep(std.time.millis(300))
+        let _ = c.produce(ProduceConfig {}, [names.record("roll", "r")])?
+
+        // The cleaner runs every 15 s by default.
+        let compacted = loop (tries: u64 = 0) {
+            let now = read_partition(mut c, topic)?
+            if now.len() == 4 || tries >= 60 {
+                break now
+            }
+            std.sys.Clock.sleep(std.time.millis(1000))
+            continue(tries + 1)
+        }
+        let offsets: Vec<i64> = []
+        for r in compacted {
+            offsets.push(r.offset)
+        }
+        let want_offsets: Vec<i64> = [2, 4, 5, 6]
+        assert offsets == want_offsets
+        // Reading from the start begins at that empty batch, so the consumer above stepped past it.
+        let batches = raw_batches(mut c, topic, 0, 0)?
+        assert batches.len() >= 1 && batches[0].base_offset == 0 && batches[0].records.is_empty()
+
+        // A group reads the same, decodes the tombstone as a key without a value, and commits past the gaps.
+        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}" }, ConsumerConfig { max_wait_ms: 100 }, [topic.clone()])
+        defer g.close(mut c)
+        let seen: Vec<str> = []
+        let rounds: u64 = 0
+        while seen.len() < 4 && rounds < 20 {
+            let l = g.poll(mut c)?
+            for i in 0..l.len() {
+                match names.decode(l.records[i]) {
+                    .Ok(r) => seen.push("${r.key ?? "?"}=${r.value ?? "<tombstone>"}@${r.offset}")
+                    .Err(bad) => seen.push(bad.show())
+                }
+            }
+            let _ = g.commit(mut c, l.done())?
+            rounds += 1
+        }
+        let want: Vec<str> = ["k1=c@2", "k2=<tombstone>@4", "k3=d@5", "roll=r@6"]
+        assert seen == want
+        assert c.committed_offset(g.group.group_id, topic, 0)? == 7
+    }
+}
