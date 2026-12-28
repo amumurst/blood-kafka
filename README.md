@@ -128,6 +128,37 @@ Why both exist:
 
 Both share one implementation, and a producer can switch between them between transactions.
 
+## Testing without a broker
+
+The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
+provides it next to the host services: `provide { std.sys.Host, Network.Live } { ... }`. Tests can provide
+`Network.Memory` instead, an in-process single-node broker. With it and the std test clock, client code runs
+without sockets or containers, deterministically:
+
+```blood
+test "a rebalance during a lease is seen, and the commit still lands" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 3)
+        let c = memory_client()?
+        // ... join, produce, poll a lease ...
+        MemoryControl.add_member("g", "zz-ghost", ["t"])          // another member joins mid-batch
+        std.sys.Clock.Test.advance(std.time.millis(3_001))        // a heartbeat is due
+        assert (try lease.keep_alive(mut c)) is .Ok(Membership.Rebalancing)
+        ...
+    }
+}
+```
+
+`MemoryControl` scripts what's hard to provoke on a real cluster:
+- `drop_next(api)` drops the connection on the next request for that API.
+- `error_next(api, code)` answers the next one with an error code.
+- `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
+
+It can also tell you what happened: `committed`, `generation`, `requests`. The memory broker speaks exactly the
+API versions this client pins. It covers producing, fetching, offsets and consumer groups, but not transactions or
+admin requests yet. See `kafka/memory/broker_tests.blood`. (`std.sys.Net` and `std.sys.Poll` are provided only so
+the layer can close a live link if one is ever handed to it; it opens no sockets.)
+
 ## Layout
 
 | Path | What |
@@ -135,15 +166,18 @@ Both share one implementation, and a producer can switch between them between tr
 | `kafka/wire/` | Protocol primitive types (classic and compact encodings, varints, tagged fields) |
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages, API versions, error codes |
-| `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts |
+| `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
 | `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin |
 | `kafka/partition.blood` | Key to partition mapping |
+| `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |
 
 ## Tests
 
 ```sh
 blood test
 ```
+
+This includes the client tests against the memory broker (`memory:`).
 
 Integration tests run only against a broker you point them at:
 

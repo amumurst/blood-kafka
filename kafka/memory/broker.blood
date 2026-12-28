@@ -1,0 +1,721 @@
+/// An in-process, single-node Kafka broker behind the `Network` service, for tests:
+/// `provide { Network.Memory, std.sys.Clock.Test, std.sys.Random.Live } { ... }` runs client code
+/// against it with no sockets, no containers and no waiting. `MemoryControl` creates topics and scripts
+/// what's hard to provoke on a real cluster: dropped connections, error codes, other members joining the
+/// group, members expiring.
+///
+/// It is not a broker implementation. It speaks exactly the API versions this client pins, keeps
+/// record batches as the client wrote them, and runs consumer groups the simple way: JoinGroup
+/// completes at once, so the one real member is always the leader, and "ghost" members added with
+/// `MemoryControl.add_member` only exist to be assigned partitions.
+namespace kafka
+
+/// The memory broker's node id, host and port.
+pub const MEMORY_NODE: i32 = 1
+pub const MEMORY_HOST: str = "memory"
+pub const MEMORY_PORT: u16 = 9092
+
+/// Scripts the memory broker. Only meaningful under `provide { Network.Memory }`.
+pub service MemoryControl {
+    fn create_topic(name: str, partitions: i32);
+    /// The next request for `api_key` closes its connection instead of being answered.
+    fn drop_next(api_key: i16);
+    /// The next request for `api_key` is answered with `error_code`. Supported for FindCoordinator,
+    /// JoinGroup, Heartbeat, OffsetCommit, Fetch and Produce.
+    fn error_next(api_key: i16, error_code: i16);
+    /// A member that only exists to be assigned partitions. Starts a rebalance.
+    fn add_member(group_id: str, member_id: str, topics: Vec<str>);
+    /// Starts a rebalance: heartbeats answer REBALANCE_IN_PROGRESS until the member rejoins.
+    fn rebalance(group_id: str);
+    /// Removes every real member, as if their sessions timed out.
+    fn expire_members(group_id: str);
+    fn generation(group_id: str) -> i32;
+    /// The committed offset, or -1.
+    fn committed(group_id: str, topic: str, partition: i32) -> i64;
+    /// How many requests for `api_key` arrived.
+    fn requests(api_key: i16) -> u64;
+}
+
+struct MemPartition {
+    /// Record batches as produced, with their base offsets assigned.
+    batches: Vec<Vec<u8>> = []
+    next_offset: i64 = 0
+}
+
+struct MemTopic {
+    name: str
+    partitions: Vec<MemPartition>
+}
+
+struct MemMember {
+    member_id: str
+    group_instance_id: Option<str> = .None
+    metadata: Vec<u8>
+    ghost: bool = false
+    /// The generation this member last joined.
+    joined: i32 = -1
+    assignment: Vec<u8> = []
+}
+
+struct MemGroup {
+    group_id: str
+    generation: i32 = 0
+    leader: str = ""
+    members: Vec<MemMember> = []
+    rebalancing: bool = false
+    committed: Vec<kafka.protocol.CommittedOffset> = []
+}
+
+@derive(Copy)
+struct MemFault {
+    api_key: i16
+    /// -1 drops the connection; otherwise the error code to answer with.
+    error_code: i16
+}
+
+struct MemResponse {
+    link: u64
+    frame: Vec<u8>
+}
+
+struct MemState {
+    topics: Vec<MemTopic> = []
+    groups: Map<str, MemGroup> = Map.new()
+    faults: Vec<MemFault> = []
+    responses: Vec<MemResponse> = []
+    counts: Map<i16, u64> = Map.new()
+    next_link: u64 = 1
+    next_member: u64 = 1
+    next_producer_id: i64 = 1000
+    /// Links the broker closed; their requests fail.
+    closed: Vec<u64> = []
+}
+
+/// What `send` makes of a request.
+enum MemOutcome {
+    Reply { frame: Vec<u8> }
+    /// acks=0 produce.
+    Silent
+    Drop
+}
+
+/// Needs the socket services only to close a live link if one is ever handed to it; it opens none.
+pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Poll } {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState {})
+
+    fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError } {
+        let _ = options
+        if host != MEMORY_HOST || port != MEMORY_PORT {
+            fail ConnectionError.Resolve { host: host.clone(), reason: "the memory broker is $MEMORY_HOST:$MEMORY_PORT" }
+        }
+        let id = state.with_mutex { s =>
+            let id = s.next_link
+            s.next_link += 1
+            id
+        }
+        Link { host: host.clone(), port, node_id, memory_id: id }
+    }
+
+    fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
+        let id = link.memory_id
+        let outcome = state.with_mutex { s => s.serve(id, frame) }
+        match move outcome {
+            .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
+            .Silent => {}
+            .Drop => {
+                state.with_mutex { s => s.closed.push(id) }
+                fail ConnectionError.Closed
+            }
+        }
+    }
+
+    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
+        let _ = timeout_ms
+        let id = link.memory_id
+        let next = state.with_mutex { s => s.take_response(id) }
+        let .Some(frame) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
+        let d = kafka.wire.Decoder.new(frame.view_of()[4..frame.len()])
+        let got = try { kafka.protocol.read_response_header(mut d, api)? } catch {
+            e => fail ConnectionError.Protocol { reason: "memory broker response header: ${e.show()}" }
+        }
+        if got != correlation_id {
+            fail ConnectionError.Protocol { reason: "expected correlation id $correlation_id, got $got" }
+        }
+        frame.view_of()[4 + d.pos()..frame.len()].to_vec()
+    }
+
+    fn close(move link: Link) {
+        let Link { host, port, node_id, live, memory_id } = link
+        let _ = (host, port, node_id)
+        match move live {
+            .Some(conn) => conn.close()
+            .None => {}
+        }
+        state.with_mutex { s => s.responses.retain { r => r.link != memory_id } }
+    }
+
+    fn create_topic(name: str, partitions: i32) {
+        state.with_mutex { s => s.create_topic(name, partitions) }
+    }
+
+    fn drop_next(api_key: i16) {
+        state.with_mutex { s => s.faults.push(MemFault { api_key, error_code: -1 }) }
+    }
+
+    fn error_next(api_key: i16, error_code: i16) {
+        state.with_mutex { s => s.faults.push(MemFault { api_key, error_code }) }
+    }
+
+    fn add_member(group_id: str, member_id: str, topics: Vec<str>) {
+        let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: topics.clone() })
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            g.members.push(MemMember { member_id: member_id.clone(), metadata: metadata.clone(), ghost: true })
+            g.rebalancing = true
+            s.put_group(g)
+        }
+    }
+
+    fn rebalance(group_id: str) {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            g.rebalancing = true
+            s.put_group(g)
+        }
+    }
+
+    fn expire_members(group_id: str) {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            g.members.retain { m => m.ghost }
+            g.rebalancing = true
+            s.put_group(g)
+        }
+    }
+
+    fn generation(group_id: str) -> i32 {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            let generation = g.generation
+            s.put_group(g)
+            generation
+        }
+    }
+
+    fn committed(group_id: str, topic: str, partition: i32) -> i64 {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            let offset = committed_in_group(g, topic, partition)
+            s.put_group(g)
+            offset
+        }
+    }
+
+    fn requests(api_key: i16) -> u64 {
+        state.with_mutex { s => s.counts.lookup(api_key) ?? 0 }
+    }
+}
+
+fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
+    for o in g.committed {
+        if o.topic == topic && o.partition == partition {
+            return o.offset
+        }
+    }
+    -1
+}
+
+fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) {
+    for t in s.topics {
+        if t.name == name {
+            return
+        }
+    }
+    let parts: Vec<MemPartition> = []
+    for _ in 0..partitions {
+        parts.push(MemPartition {})
+    }
+    s.topics.push(MemTopic { name: name.clone(), partitions: parts })
+}
+
+/// Takes the group out of the state (a new, empty one if unknown). Hand it back with `put_group`.
+fn MemState.take_group(mut s: MemState, group_id: str) -> MemGroup {
+    s.groups.remove(group_id) ?? MemGroup { group_id: group_id.clone() }
+}
+
+fn MemState.put_group(mut s: MemState, move g: MemGroup) {
+    s.groups.insert(g.group_id.clone(), g)
+}
+
+fn MemState.take_response(mut s: MemState, link: u64) -> Option<Vec<u8>> {
+    let found = for i in 0..s.responses.len() {
+        if s.responses[i].link == link {
+            break Option<u64>.Some(i)
+        }
+    } else { .None }
+    let .Some(i) = found else { return .None }
+    let rest: Vec<MemResponse> = []
+    let out: Option<Vec<u8>> = .None
+    let all = std.mem.take(mut s.responses)
+    let at: u64 = 0
+    for r in move all {
+        if at == i {
+            out = .Some(r.frame)
+        } else {
+            rest.push(r)
+        }
+        at += 1
+    }
+    s.responses = rest
+    out
+}
+
+/// The fault scripted for the next `api_key` request, if any (consumed).
+fn MemState.fault(mut s: MemState, api_key: i16) -> Option<i16> {
+    let found = for i in 0..s.faults.len() {
+        if s.faults[i].api_key == api_key {
+            break Option<u64>.Some(i)
+        }
+    } else { .None }
+    let .Some(i) = found else { return .None }
+    let code = s.faults[i].error_code
+    let kept: Vec<MemFault> = []
+    let all = std.mem.take(mut s.faults)
+    let at: u64 = 0
+    for f in move all {
+        if at != i {
+            kept.push(f)
+        }
+        at += 1
+    }
+    s.faults = kept
+    .Some(code)
+}
+
+fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
+    if s.closed.contains(link) || frame.len() < 4 {
+        return .Drop
+    }
+    let d = kafka.wire.Decoder.new(frame[4..frame.len()])
+    let r = try s.dispatch(link, mut d)
+    match move r {
+        .Ok(outcome) => outcome
+        // A request this broker can't parse: a real broker would close the connection too.
+        .Err(_) => .Drop
+    }
+}
+
+fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.WireError } {
+    let _ = link
+    let h = kafka.protocol.decode_request_header(mut d)?
+    let count = (s.counts.lookup(h.api_key) ?? 0) + 1
+    s.counts.insert(h.api_key, count)
+    let fault = s.fault(h.api_key)
+    if fault is .Some(-1) {
+        return .Drop
+    }
+    let err = fault ?? kafka.protocol.NONE
+    let id = h.correlation_id
+    let key = h.api_key
+    if key == kafka.protocol.API_VERSIONS.key {
+        let _ = kafka.protocol.decode_api_versions_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_api_versions_response(id, api_versions()) }
+    }
+    if key == kafka.protocol.METADATA.key {
+        let req = kafka.protocol.decode_metadata_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_metadata_response(id, s.metadata(req)) }
+    }
+    if key == kafka.protocol.FIND_COORDINATOR.key {
+        let req = kafka.protocol.decode_find_coordinator_request(mut d)?
+        let _ = req
+        let r = kafka.protocol.FindCoordinatorResponse { throttle_time_ms: 0, error_code: err, error_message: .None, node_id: MEMORY_NODE, host: MEMORY_HOST, port: MEMORY_PORT.to_i32() }
+        return .Reply { frame: kafka.protocol.encode_find_coordinator_response(id, r) }
+    }
+    if key == kafka.protocol.JOIN_GROUP.key {
+        let req = kafka.protocol.decode_join_group_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_join_group_response(id, s.join(req, err)) }
+    }
+    if key == kafka.protocol.SYNC_GROUP.key {
+        let req = kafka.protocol.decode_sync_group_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_sync_group_response(id, s.sync(req)) }
+    }
+    if key == kafka.protocol.HEARTBEAT.key {
+        let req = kafka.protocol.decode_heartbeat_request(mut d)?
+        let code = if err != kafka.protocol.NONE { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, true) }
+        return .Reply { frame: kafka.protocol.encode_heartbeat_response(id, code) }
+    }
+    if key == kafka.protocol.LEAVE_GROUP.key {
+        let req = kafka.protocol.decode_leave_group_request(mut d)?
+        let g = s.take_group(req.group_id)
+        for m in req.members {
+            g.members.retain { x => x.member_id != m.member_id }
+        }
+        if !g.members.is_empty() {
+            g.rebalancing = true
+        }
+        s.put_group(g)
+        return .Reply { frame: kafka.protocol.encode_leave_group_response(id, kafka.protocol.NONE) }
+    }
+    if key == kafka.protocol.OFFSET_COMMIT.key {
+        let req = kafka.protocol.decode_offset_commit_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_offset_commit_response(id, s.commit(req, err)) }
+    }
+    if key == kafka.protocol.OFFSET_FETCH.key {
+        let req = kafka.protocol.decode_offset_fetch_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(id, s.offset_fetch(req)) }
+    }
+    if key == kafka.protocol.LIST_OFFSETS.key {
+        let req = kafka.protocol.decode_list_offsets_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_list_offsets_response(id, s.list_offsets(req)) }
+    }
+    if key == kafka.protocol.FETCH.key {
+        let req = kafka.protocol.decode_fetch_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_fetch_response(id, s.fetch(req, err)) }
+    }
+    if key == kafka.protocol.PRODUCE.key {
+        let req = kafka.protocol.decode_produce_request(mut d)?
+        let r = s.produce(req, err)
+        if req.acks == 0 {
+            return .Silent
+        }
+        return .Reply { frame: kafka.protocol.encode_produce_response(id, r) }
+    }
+    if key == kafka.protocol.INIT_PRODUCER_ID.key {
+        let req = kafka.protocol.decode_init_producer_id_request(mut d)?
+        let producer_id = if req.producer_id >= 0 { req.producer_id } else { s.next_producer_id }
+        if req.producer_id < 0 {
+            s.next_producer_id += 1
+        }
+        let epoch: i16 = if req.producer_epoch >= 0 { req.producer_epoch + 1 } else { 0 }
+        let r = kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, producer_id, producer_epoch: epoch }
+        return .Reply { frame: kafka.protocol.encode_init_producer_id_response(id, r) }
+    }
+    // Not implemented here (transactions, admin, SASL): close, as for anything unparseable.
+    .Drop
+}
+
+fn api_versions() -> kafka.protocol.ApiVersionsResponse {
+    let pinned: Vec<kafka.protocol.Api> = [
+        kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS, kafka.protocol.METADATA,
+        kafka.protocol.OFFSET_COMMIT, kafka.protocol.OFFSET_FETCH, kafka.protocol.FIND_COORDINATOR,
+        kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
+        kafka.protocol.API_VERSIONS, kafka.protocol.INIT_PRODUCER_ID,
+    ]
+    let apis: Vec<kafka.protocol.ApiVersionRange> = []
+    for a in pinned {
+        apis.push(kafka.protocol.ApiVersionRange { key: a.key, min: 0, max: a.version })
+    }
+    kafka.protocol.ApiVersionsResponse { error_code: kafka.protocol.NONE, apis, throttle_time_ms: 0 }
+}
+
+fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest) -> kafka.protocol.MetadataResponse {
+    let names: Vec<str> = match req.topics {
+        .Some(ts) => ts.clone()
+        .None => {
+            let all: Vec<str> = []
+            for t in s.topics {
+                all.push(t.name.clone())
+            }
+            all
+        }
+    }
+    let topics: Vec<kafka.protocol.TopicMetadata> = []
+    for name in names {
+        let parts: Vec<kafka.protocol.PartitionMetadata> = []
+        let code = match s.topic_view(name) {
+            .Some(t) => {
+                for p in 0..t.partitions.len() {
+                    let one: Vec<i32> = [MEMORY_NODE]
+                    parts.push(kafka.protocol.PartitionMetadata { error_code: kafka.protocol.NONE, partition: p.to_i32(), leader_id: MEMORY_NODE, leader_epoch: 0, replicas: one.clone(), isr: one, offline_replicas: [] })
+                }
+                kafka.protocol.NONE
+            }
+            .None => kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
+        }
+        topics.push(kafka.protocol.TopicMetadata { error_code: code, name: name.clone(), is_internal: false, partitions: parts })
+    }
+    let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: MEMORY_NODE, host: MEMORY_HOST, port: MEMORY_PORT.to_i32(), rack: .None }]
+    kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }
+}
+
+fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s } {
+    for i in 0..s.topics.len() {
+        if s.topics[i].name == name {
+            return s.topics.get_view(i)
+        }
+    }
+    .None
+}
+
+/// JoinGroup completes at once: a new generation with every member, led by the first real one.
+fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: i16) -> kafka.protocol.JoinGroupResponse {
+    let fresh_id = "member-${s.next_member}"
+    let g = s.take_group(req.group_id)
+    if err != kafka.protocol.NONE {
+        s.put_group(g)
+        return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error_code: err, generation_id: -1, protocol_name: "", leader: "", member_id: req.member_id.clone(), members: [] }
+    }
+    let known = for m in g.members {
+        if m.member_id == req.member_id && !m.ghost {
+            break true
+        }
+    } else { false }
+    let member_id = if req.member_id != "" && known { req.member_id.clone() } else { fresh_id }
+    let metadata: Vec<u8> = if req.protocols.is_empty() { [] } else { req.protocols[0].metadata.clone() }
+    let protocol_name = if req.protocols.is_empty() { "" } else { req.protocols[0].name.clone() }
+    if known {
+        for m in mut g.members {
+            if m.member_id == member_id {
+                m.metadata = metadata.clone()
+            }
+        }
+    } else {
+        g.members.push(MemMember { member_id: member_id.clone(), group_instance_id: req.group_instance_id.clone(), metadata: metadata.clone() })
+    }
+    g.generation += 1
+    g.rebalancing = false
+    let leader = for m in g.members {
+        if !m.ghost {
+            break m.member_id.clone()
+        }
+    } else { member_id.clone() }
+    g.leader = leader.clone()
+    let generation = g.generation
+    let members: Vec<kafka.protocol.JoinGroupMember> = []
+    for m in mut g.members {
+        m.joined = generation
+        if leader == member_id {
+            members.push(kafka.protocol.JoinGroupMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), metadata: m.metadata.clone() })
+        }
+    }
+    let r = kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, generation_id: generation, protocol_name, leader, member_id, members }
+    s.put_group(g)
+    if r.member_id == "member-${s.next_member}" {
+        s.next_member += 1
+    }
+    r
+}
+
+fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest) -> kafka.protocol.SyncGroupResponse {
+    let code = s.membership_error(req.group_id, req.member_id, req.generation_id, false)
+    if code != kafka.protocol.NONE {
+        return kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: code, assignment: [] }
+    }
+    let g = s.take_group(req.group_id)
+    for a in req.assignments {
+        for m in mut g.members {
+            if m.member_id == a.member_id {
+                m.assignment = a.assignment.clone()
+            }
+        }
+    }
+    let mine = for m in g.members {
+        if m.member_id == req.member_id {
+            break m.assignment.clone()
+        }
+    } else { Vec.new() }
+    s.put_group(g)
+    kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, assignment: mine }
+}
+
+/// The error a member's request gets: unknown member, stale generation, or (for heartbeats) a rebalance.
+fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str, generation_id: i32, report_rebalance: bool) -> i16 {
+    let g = s.take_group(group_id)
+    let member = for m in g.members {
+        if m.member_id == member_id && !m.ghost {
+            break true
+        }
+    } else { false }
+    let code = if !member {
+        kafka.protocol.UNKNOWN_MEMBER_ID
+    } else if generation_id != g.generation {
+        kafka.protocol.ILLEGAL_GENERATION
+    } else if report_rebalance && g.rebalancing {
+        kafka.protocol.REBALANCE_IN_PROGRESS
+    } else {
+        kafka.protocol.NONE
+    }
+    s.put_group(g)
+    code
+}
+
+/// Commits from the current generation are accepted even while a rebalance is pending, as on a real
+/// broker; a member outside the generation is refused. Generation -1 is a simple (non-member) commit.
+fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err: i16) -> Vec<kafka.protocol.PartitionError> {
+    let code = if err != kafka.protocol.NONE {
+        err
+    } else if req.generation_id < 0 {
+        kafka.protocol.NONE
+    } else {
+        s.membership_error(req.group_id, req.member_id, req.generation_id, false)
+    }
+    let g = s.take_group(req.group_id)
+    let out: Vec<kafka.protocol.PartitionError> = []
+    for t in req.topics {
+        for p in t.partitions {
+            if code == kafka.protocol.NONE {
+                let updated = for o in mut g.committed {
+                    if o.topic == t.topic && o.partition == p.partition {
+                        o.offset = p.offset
+                        break true
+                    }
+                } else { false }
+                if !updated {
+                    g.committed.push(kafka.protocol.CommittedOffset { topic: t.topic.clone(), partition: p.partition, offset: p.offset, leader_epoch: -1, metadata: .None, error_code: kafka.protocol.NONE })
+                }
+            }
+            out.push(kafka.protocol.PartitionError { topic: t.topic.clone(), partition: p.partition, error_code: code })
+        }
+    }
+    s.put_group(g)
+    out
+}
+
+fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest) -> kafka.protocol.OffsetFetchResponse {
+    let g = s.take_group(req.group_id)
+    let offsets: Vec<kafka.protocol.CommittedOffset> = []
+    match req.topics {
+        .Some(ts) => {
+            for t in ts {
+                for p in t.partitions {
+                    offsets.push(kafka.protocol.CommittedOffset { topic: t.topic.clone(), partition: p, offset: committed_in_group(g, t.topic, p), leader_epoch: -1, metadata: .None, error_code: kafka.protocol.NONE })
+                }
+            }
+        }
+        .None => {
+            for o in g.committed {
+                offsets.push(o.clone())
+            }
+        }
+    }
+    s.put_group(g)
+    kafka.protocol.OffsetFetchResponse { throttle_time_ms: 0, offsets, error_code: kafka.protocol.NONE }
+}
+
+fn MemState.list_offsets(s: MemState, req: kafka.protocol.ListOffsetsRequest) -> kafka.protocol.ListOffsetsResponse {
+    let topics: Vec<kafka.protocol.ListOffsetsTopicResponse> = []
+    for t in req.topics {
+        let parts: Vec<kafka.protocol.ListOffsetsPartitionResponse> = []
+        for p in t.partitions {
+            let (code, offset): (i16, i64) = match s.partition_view(t.topic, p.partition) {
+                .Some(mp) => (kafka.protocol.NONE, if p.timestamp == kafka.protocol.LATEST_TIMESTAMP { mp.next_offset } else { 0 })
+                .None => (kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION, -1)
+            }
+            parts.push(kafka.protocol.ListOffsetsPartitionResponse { partition: p.partition, error_code: code, timestamp: -1, offset, leader_epoch: 0 })
+        }
+        topics.push(kafka.protocol.ListOffsetsTopicResponse { topic: t.topic.clone(), partitions: parts })
+    }
+    kafka.protocol.ListOffsetsResponse { throttle_time_ms: 0, topics }
+}
+
+fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Option<view MemPartition> from { s } {
+    for i in 0..s.topics.len() {
+        if s.topics[i].name == topic {
+            if partition < 0 {
+                return .None
+            }
+            return s.topics[i].partitions.get_view(partition.to_u64())
+        }
+    }
+    .None
+}
+
+/// Every stored batch that holds offsets at or past the fetch offset, at least one, up to the
+/// partition's byte limit. Never waits: an empty answer comes back at once.
+fn MemState.fetch(s: MemState, req: kafka.protocol.FetchRequest, err: i16) -> kafka.protocol.FetchResponse {
+    let topics: Vec<kafka.protocol.FetchTopicResponse> = []
+    for t in req.topics {
+        let parts: Vec<kafka.protocol.FetchPartitionResponse> = []
+        for p in t.partitions {
+            let records = kafka.wire.Encoder.new()
+            let code: i16 = err
+            let hw: i64 = -1
+            if code == kafka.protocol.NONE {
+                match s.partition_view(t.topic, p.partition) {
+                    .Some(mp) => {
+                        hw = mp.next_offset
+                        if p.fetch_offset > mp.next_offset || p.fetch_offset < 0 {
+                            code = kafka.protocol.OFFSET_OUT_OF_RANGE
+                        } else {
+                            for b in mp.batches {
+                                if batch_next_offset(b) > p.fetch_offset && (records.len() == 0 || records.len() + b.len() <= p.partition_max_bytes.to_u64()) {
+                                    records.raw(b)
+                                }
+                            }
+                        }
+                    }
+                    .None => code = kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
+                }
+            }
+            parts.push(kafka.protocol.FetchPartitionResponse { partition: p.partition, error_code: code, high_watermark: hw, last_stable_offset: hw, log_start_offset: 0, aborted_transactions: [], preferred_read_replica: -1, records: records.into_vec() })
+        }
+        topics.push(kafka.protocol.FetchTopicResponse { topic: t.topic.clone(), partitions: parts })
+    }
+    kafka.protocol.FetchResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, session_id: 0, topics }
+}
+
+/// A stored batch's base offset (bytes 0..8) plus its last offset delta (bytes 23..27), plus one.
+fn batch_next_offset(b: [u8]) -> i64 {
+    let d = kafka.wire.Decoder.new(b)
+    let base = d.i64() ?? 0
+    d.skip(15) ?? ()
+    let delta = d.i32() ?? 0
+    base + delta.to_i64() + 1
+}
+
+fn MemState.produce(mut s: MemState, req: kafka.protocol.ProduceRequest, err: i16) -> kafka.protocol.ProduceResponse {
+    let topics: Vec<kafka.protocol.TopicProduceResponse> = []
+    for t in req.topics {
+        let parts: Vec<kafka.protocol.PartitionProduceResponse> = []
+        for p in t.partitions {
+            let (code, base): (i16, i64) = if err != kafka.protocol.NONE { (err, -1) } else { s.append(t.topic, p.partition, p.records) }
+            parts.push(kafka.protocol.PartitionProduceResponse { partition: p.partition, error_code: code, base_offset: base, log_append_time_ms: -1, log_start_offset: 0, record_errors: [], error_message: .None })
+        }
+        topics.push(kafka.protocol.TopicProduceResponse { topic: t.topic.clone(), partitions: parts })
+    }
+    kafka.protocol.ProduceResponse { topics, throttle_time_ms: 0 }
+}
+
+/// Stores the batches in `records`, assigning offsets. Returns the error code and the first offset.
+fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8]) -> (i16, i64) {
+    let topics = std.mem.take(mut s.topics)
+    let result: (i16, i64) = (kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION, -1)
+    for t in mut topics {
+        if t.name != topic {
+            continue
+        }
+        let index: i32 = 0
+        for mp in mut t.partitions {
+            if index == partition {
+                result = append_batches(mut mp, records)
+            }
+            index += 1
+        }
+    }
+    s.topics = topics
+    result
+}
+
+fn append_batches(mut mp: MemPartition, records: [u8]) -> (i16, i64) {
+    let first = mp.next_offset
+    let at: u64 = 0
+    while at + 12 <= records.len() {
+        let d = kafka.wire.Decoder.new(records[at..records.len()])
+        let _ = d.i64() ?? 0
+        let length = (d.i32() ?? 0).to_u64()
+        let end = at + 12 + length
+        if end > records.len() {
+            return (kafka.protocol.CORRUPT_MESSAGE, -1)
+        }
+        let batch = records[at..end]
+        let head = kafka.wire.Decoder.new(batch)
+        let delta = batch_next_offset(batch) - (head.i64() ?? 0)
+        let e = kafka.wire.Encoder.new()
+        e.i64(mp.next_offset)
+        e.raw(batch[8..batch.len()])
+        mp.batches.push(e.into_vec())
+        mp.next_offset += delta
+        at = end
+    }
+    (kafka.protocol.NONE, first)
+}

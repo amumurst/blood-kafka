@@ -1,0 +1,641 @@
+/// The broker side of the pinned API versions: request decoders and response encoders, for an in-memory test broker.
+namespace kafka.protocol
+
+pub struct RequestHeader {
+    pub api_key: i16
+    pub api_version: i16
+    pub correlation_id: i32
+    pub client_id: Option<str>
+}
+
+/// Whether a request uses header v2 (flexible) rather than v1. Keys we don't know are taken as flexible.
+fn request_is_flexible(api_key: i16, api_version: i16) -> bool {
+    let first_flexible: i16 = match api_key {
+        0 => 9
+        1 => 12
+        2 => 6
+        3 => 9
+        8 => 8
+        9 => 6
+        10 => 3
+        11 => 6
+        12 => 4
+        13 => 4
+        14 => 4
+        17 => std.i16.MAX
+        18 => 3
+        19 => 5
+        20 => 4
+        22 => 2
+        24 => 3
+        25 => 3
+        26 => 3
+        28 => 3
+        36 => 2
+        _ => 0
+    }
+    api_version >= first_flexible
+}
+
+/// `d` starts right after the 4-byte size prefix. Leaves `d` at the start of the request body.
+pub fn decode_request_header(mut d: kafka.wire.Decoder) -> RequestHeader fails { kafka.wire.WireError } {
+    let api_key = d.i16()?
+    let api_version = d.i16()?
+    let correlation_id = d.i32()?
+    let client_id = d.nullable_string()?
+    if request_is_flexible(api_key, api_version) {
+        d.skip_tagged_fields()?
+    }
+    RequestHeader { api_key, api_version, correlation_id, client_id }
+}
+
+/// Starts a size-prefixed response: header v1 for a flexible API, v0 for ApiVersions and non-flexible ones.
+pub fn begin_response(api: Api, correlation_id: i32) -> kafka.wire.Encoder {
+    let e = kafka.wire.Encoder.new()
+    e.i32(0)
+    e.i32(correlation_id)
+    if api.flexible && api.key != API_VERSIONS.key {
+        e.no_tagged_fields()
+    }
+    e
+}
+
+/// Fills in the size prefix and returns the frame to send.
+pub fn finish_response(move e: kafka.wire.Encoder) -> Vec<u8> {
+    let size = e.len() - 4
+    e.put_i32(0, size.to_i32())
+    e.into_vec()
+}
+
+// ---------------------------------------------------------------- ApiVersions
+
+pub struct ApiVersionsRequest {
+    pub software_name: str
+    pub software_version: str
+}
+
+pub fn decode_api_versions_request(mut d: kafka.wire.Decoder) -> ApiVersionsRequest fails { kafka.wire.WireError } {
+    let software_name = d.compact_string()?
+    let software_version = d.compact_string()?
+    d.skip_tagged_fields()?
+    ApiVersionsRequest { software_name, software_version }
+}
+
+pub fn encode_api_versions_response(correlation_id: i32, r: ApiVersionsResponse) -> Vec<u8> {
+    let e = begin_response(API_VERSIONS, correlation_id)
+    e.i16(r.error_code)
+    e.compact_array_len(r.apis.len())
+    for a in r.apis {
+        e.i16(a.key)
+        e.i16(a.min)
+        e.i16(a.max)
+        e.no_tagged_fields()
+    }
+    e.i32(r.throttle_time_ms)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- Metadata
+
+/// Authorized-operations value meaning "not requested".
+const AUTHORIZED_OPERATIONS_OMITTED: i32 = std.i32.MIN
+
+pub struct MetadataRequest {
+    pub topics: Option<Vec<str>>
+    pub allow_auto_topic_creation: bool
+}
+
+pub fn decode_metadata_request(mut d: kafka.wire.Decoder) -> MetadataRequest fails { kafka.wire.WireError } {
+    let topics: Option<Vec<str>> = .None
+    if d.compact_array_len()? is .Some(n) {
+        let names: Vec<str> = []
+        for _ in 0..n {
+            names.push(d.compact_string()?)
+            d.skip_tagged_fields()?
+        }
+        topics = .Some(names)
+    }
+    let allow_auto_topic_creation = d.bool()?
+    let _include_cluster_authorized_operations = d.bool()?
+    let _include_topic_authorized_operations = d.bool()?
+    d.skip_tagged_fields()?
+    MetadataRequest { topics, allow_auto_topic_creation }
+}
+
+fn write_i32s(mut e: kafka.wire.Encoder, xs: [i32]) {
+    e.compact_array_len(xs.len())
+    for x in xs {
+        e.i32(x)
+    }
+}
+
+pub fn encode_metadata_response(correlation_id: i32, r: MetadataResponse) -> Vec<u8> {
+    let e = begin_response(METADATA, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.compact_array_len(r.brokers.len())
+    for b in r.brokers {
+        e.i32(b.node_id)
+        e.compact_string(b.host)
+        e.i32(b.port)
+        e.compact_nullable_string(b.rack)
+        e.no_tagged_fields()
+    }
+    e.compact_nullable_string(r.cluster_id)
+    e.i32(r.controller_id)
+    e.compact_array_len(r.topics.len())
+    for t in r.topics {
+        e.i16(t.error_code)
+        e.compact_string(t.name)
+        e.bool(t.is_internal)
+        e.compact_array_len(t.partitions.len())
+        for p in t.partitions {
+            e.i16(p.error_code)
+            e.i32(p.partition)
+            e.i32(p.leader_id)
+            e.i32(p.leader_epoch)
+            write_i32s(mut e, p.replicas)
+            write_i32s(mut e, p.isr)
+            write_i32s(mut e, p.offline_replicas)
+            e.no_tagged_fields()
+        }
+        e.i32(AUTHORIZED_OPERATIONS_OMITTED)
+        e.no_tagged_fields()
+    }
+    e.i32(AUTHORIZED_OPERATIONS_OMITTED)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- Group membership
+
+pub struct FindCoordinatorRequest {
+    pub key: str
+    pub key_type: i8
+}
+
+pub fn decode_find_coordinator_request(mut d: kafka.wire.Decoder) -> FindCoordinatorRequest fails { kafka.wire.WireError } {
+    let key = d.compact_string()?
+    let key_type = d.i8()?
+    d.skip_tagged_fields()?
+    FindCoordinatorRequest { key, key_type }
+}
+
+pub fn encode_find_coordinator_response(correlation_id: i32, r: FindCoordinatorResponse) -> Vec<u8> {
+    let e = begin_response(FIND_COORDINATOR, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.i16(r.error_code)
+    e.compact_nullable_string(r.error_message)
+    e.i32(r.node_id)
+    e.compact_string(r.host)
+    e.i32(r.port)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub fn decode_join_group_request(mut d: kafka.wire.Decoder) -> JoinGroupRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let session_timeout_ms = d.i32()?
+    let rebalance_timeout_ms = d.i32()?
+    let member_id = d.compact_string()?
+    let group_instance_id = d.compact_nullable_string()?
+    let protocol_type = d.compact_string()?
+    let protocols: Vec<GroupProtocol> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let name = d.compact_string()?
+        let metadata = d.compact_bytes()?
+        d.skip_tagged_fields()?
+        protocols.push(GroupProtocol { name, metadata })
+    }
+    d.skip_tagged_fields()?
+    JoinGroupRequest { group_id, session_timeout_ms, rebalance_timeout_ms, member_id, group_instance_id, protocol_type, protocols }
+}
+
+pub fn encode_join_group_response(correlation_id: i32, r: JoinGroupResponse) -> Vec<u8> {
+    let e = begin_response(JOIN_GROUP, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.i16(r.error_code)
+    e.i32(r.generation_id)
+    e.compact_string(r.protocol_name)
+    e.compact_string(r.leader)
+    e.compact_string(r.member_id)
+    e.compact_array_len(r.members.len())
+    for m in r.members {
+        e.compact_string(m.member_id)
+        e.compact_nullable_string(m.group_instance_id)
+        e.compact_bytes(m.metadata)
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub fn decode_sync_group_request(mut d: kafka.wire.Decoder) -> SyncGroupRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let generation_id = d.i32()?
+    let member_id = d.compact_string()?
+    let group_instance_id = d.compact_nullable_string()?
+    let assignments: Vec<SyncGroupAssignment> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let m_id = d.compact_string()?
+        let assignment = d.compact_bytes()?
+        d.skip_tagged_fields()?
+        assignments.push(SyncGroupAssignment { member_id: m_id, assignment })
+    }
+    d.skip_tagged_fields()?
+    SyncGroupRequest { group_id, generation_id, member_id, group_instance_id, assignments }
+}
+
+pub fn encode_sync_group_response(correlation_id: i32, r: SyncGroupResponse) -> Vec<u8> {
+    let e = begin_response(SYNC_GROUP, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.i16(r.error_code)
+    e.compact_bytes(r.assignment)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub struct HeartbeatRequest {
+    pub group_id: str
+    pub generation_id: i32
+    pub member_id: str
+    pub group_instance_id: Option<str>
+}
+
+pub fn decode_heartbeat_request(mut d: kafka.wire.Decoder) -> HeartbeatRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let generation_id = d.i32()?
+    let member_id = d.compact_string()?
+    let group_instance_id = d.compact_nullable_string()?
+    d.skip_tagged_fields()?
+    HeartbeatRequest { group_id, generation_id, member_id, group_instance_id }
+}
+
+pub fn encode_heartbeat_response(correlation_id: i32, error_code: i16) -> Vec<u8> {
+    let e = begin_response(HEARTBEAT, correlation_id)
+    e.i32(0)
+    e.i16(error_code)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub struct LeaveGroupMember {
+    pub member_id: str
+    pub group_instance_id: Option<str>
+}
+
+pub struct LeaveGroupRequest {
+    pub group_id: str
+    pub members: Vec<LeaveGroupMember>
+}
+
+pub fn decode_leave_group_request(mut d: kafka.wire.Decoder) -> LeaveGroupRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let members: Vec<LeaveGroupMember> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let member_id = d.compact_string()?
+        let group_instance_id = d.compact_nullable_string()?
+        d.skip_tagged_fields()?
+        members.push(LeaveGroupMember { member_id, group_instance_id })
+    }
+    d.skip_tagged_fields()?
+    LeaveGroupRequest { group_id, members }
+}
+
+/// Answers with the top-level error only and no per-member results.
+pub fn encode_leave_group_response(correlation_id: i32, error_code: i16) -> Vec<u8> {
+    let e = begin_response(LEAVE_GROUP, correlation_id)
+    e.i32(0)
+    e.i16(error_code)
+    e.compact_array_len(0)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- Offsets
+
+pub fn decode_offset_commit_request(mut d: kafka.wire.Decoder) -> OffsetCommitRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let generation_id = d.i32()?
+    let member_id = d.compact_string()?
+    let group_instance_id = d.compact_nullable_string()?
+    let topics: Vec<OffsetCommitTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<OffsetCommitPartition> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let offset = d.i64()?
+            let leader_epoch = d.i32()?
+            let metadata = d.compact_nullable_string()?
+            d.skip_tagged_fields()?
+            partitions.push(OffsetCommitPartition { partition, offset, leader_epoch, metadata })
+        }
+        d.skip_tagged_fields()?
+        topics.push(OffsetCommitTopic { topic, partitions })
+    }
+    d.skip_tagged_fields()?
+    OffsetCommitRequest { group_id, generation_id, member_id, group_instance_id, topics }
+}
+
+/// Topic names in first-seen order, for regrouping flat per-partition results by topic.
+fn distinct_topics(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        if !out.contains(n) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Results for one topic are grouped together on the wire, in the order their topic first appears.
+pub fn encode_offset_commit_response(correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
+    let names: Vec<str> = []
+    for r in results {
+        names.push(r.topic.clone())
+    }
+    let topics = distinct_topics(names)
+    let e = begin_response(OFFSET_COMMIT, correlation_id)
+    e.i32(0)
+    e.compact_array_len(topics.len())
+    for t in topics {
+        let n: u64 = 0
+        for r in results {
+            if r.topic == t {
+                n += 1
+            }
+        }
+        e.compact_string(t)
+        e.compact_array_len(n)
+        for r in results {
+            if r.topic == t {
+                e.i32(r.partition)
+                e.i16(r.error_code)
+                e.no_tagged_fields()
+            }
+        }
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub struct OffsetFetchRequest {
+    pub group_id: str
+    pub topics: Option<Vec<OffsetFetchTopic>>
+    /// Not on the wire before v7; always false for v6.
+    pub require_stable: bool
+}
+
+pub fn decode_offset_fetch_request(mut d: kafka.wire.Decoder) -> OffsetFetchRequest fails { kafka.wire.WireError } {
+    let group_id = d.compact_string()?
+    let topics: Option<Vec<OffsetFetchTopic>> = .None
+    if d.compact_array_len()? is .Some(n) {
+        let ts: Vec<OffsetFetchTopic> = []
+        for _ in 0..n {
+            let topic = d.compact_string()?
+            let partitions: Vec<i32> = []
+            for _ in 0..(d.compact_array_len()? ?? 0) {
+                partitions.push(d.i32()?)
+            }
+            d.skip_tagged_fields()?
+            ts.push(OffsetFetchTopic { topic, partitions })
+        }
+        topics = .Some(ts)
+    }
+    d.skip_tagged_fields()?
+    OffsetFetchRequest { group_id, topics, require_stable: false }
+}
+
+/// Offsets for one topic are grouped together on the wire, in the order their topic first appears.
+pub fn encode_offset_fetch_response(correlation_id: i32, r: OffsetFetchResponse) -> Vec<u8> {
+    let names: Vec<str> = []
+    for o in r.offsets {
+        names.push(o.topic.clone())
+    }
+    let topics = distinct_topics(names)
+    let e = begin_response(OFFSET_FETCH, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.compact_array_len(topics.len())
+    for t in topics {
+        let n: u64 = 0
+        for o in r.offsets {
+            if o.topic == t {
+                n += 1
+            }
+        }
+        e.compact_string(t)
+        e.compact_array_len(n)
+        for o in r.offsets {
+            if o.topic == t {
+                e.i32(o.partition)
+                e.i64(o.offset)
+                e.i32(o.leader_epoch)
+                e.compact_nullable_string(o.metadata)
+                e.i16(o.error_code)
+                e.no_tagged_fields()
+            }
+        }
+        e.no_tagged_fields()
+    }
+    e.i16(r.error_code)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub struct ListOffsetsRequest {
+    pub replica_id: i32
+    pub isolation_level: i8
+    pub topics: Vec<ListOffsetsTopic>
+}
+
+pub fn decode_list_offsets_request(mut d: kafka.wire.Decoder) -> ListOffsetsRequest fails { kafka.wire.WireError } {
+    let replica_id = d.i32()?
+    let isolation_level = d.i8()?
+    let topics: Vec<ListOffsetsTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<ListOffsetsPartition> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let current_leader_epoch = d.i32()?
+            let timestamp = d.i64()?
+            d.skip_tagged_fields()?
+            partitions.push(ListOffsetsPartition { partition, current_leader_epoch, timestamp })
+        }
+        d.skip_tagged_fields()?
+        topics.push(ListOffsetsTopic { topic, partitions })
+    }
+    d.skip_tagged_fields()?
+    ListOffsetsRequest { replica_id, isolation_level, topics }
+}
+
+pub fn encode_list_offsets_response(correlation_id: i32, r: ListOffsetsResponse) -> Vec<u8> {
+    let e = begin_response(LIST_OFFSETS, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.compact_array_len(r.topics.len())
+    for t in r.topics {
+        e.compact_string(t.topic)
+        e.compact_array_len(t.partitions.len())
+        for p in t.partitions {
+            e.i32(p.partition)
+            e.i16(p.error_code)
+            e.i64(p.timestamp)
+            e.i64(p.offset)
+            e.i32(p.leader_epoch)
+            e.no_tagged_fields()
+        }
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- Fetch and Produce
+
+/// Replica id, session id/epoch, per-partition last_fetched_epoch/log_start_offset and forgotten topics are read and dropped.
+pub fn decode_fetch_request(mut d: kafka.wire.Decoder) -> FetchRequest fails { kafka.wire.WireError } {
+    let _replica_id = d.i32()?
+    let max_wait_ms = d.i32()?
+    let min_bytes = d.i32()?
+    let max_bytes = d.i32()?
+    let isolation_level = d.i8()?
+    let _session_id = d.i32()?
+    let _session_epoch = d.i32()?
+    let topics: Vec<FetchTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<FetchPartition> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let current_leader_epoch = d.i32()?
+            let fetch_offset = d.i64()?
+            let _last_fetched_epoch = d.i32()?
+            let _log_start_offset = d.i64()?
+            let partition_max_bytes = d.i32()?
+            d.skip_tagged_fields()?
+            partitions.push(FetchPartition { partition, current_leader_epoch, fetch_offset, partition_max_bytes })
+        }
+        d.skip_tagged_fields()?
+        topics.push(FetchTopic { topic, partitions })
+    }
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let _topic = d.compact_string()?
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let _partition = d.i32()?
+        }
+        d.skip_tagged_fields()?
+    }
+    let rack_id = d.compact_string()?
+    d.skip_tagged_fields()?
+    FetchRequest { max_wait_ms, min_bytes, max_bytes, isolation_level, topics, rack_id }
+}
+
+pub fn encode_fetch_response(correlation_id: i32, r: FetchResponse) -> Vec<u8> {
+    let e = begin_response(FETCH, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.i16(r.error_code)
+    e.i32(r.session_id)
+    e.compact_array_len(r.topics.len())
+    for t in r.topics {
+        e.compact_string(t.topic)
+        e.compact_array_len(t.partitions.len())
+        for p in t.partitions {
+            e.i32(p.partition)
+            e.i16(p.error_code)
+            e.i64(p.high_watermark)
+            e.i64(p.last_stable_offset)
+            e.i64(p.log_start_offset)
+            e.compact_array_len(p.aborted_transactions.len())
+            for a in p.aborted_transactions {
+                e.i64(a.producer_id)
+                e.i64(a.first_offset)
+                e.no_tagged_fields()
+            }
+            e.i32(p.preferred_read_replica)
+            e.compact_bytes(p.records)
+            e.no_tagged_fields()
+        }
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+pub fn decode_produce_request(mut d: kafka.wire.Decoder) -> ProduceRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_nullable_string()?
+    let acks = d.i16()?
+    let timeout_ms = d.i32()?
+    let topics: Vec<TopicProduceData> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let topic = d.compact_string()?
+        let partitions: Vec<PartitionProduceData> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let partition = d.i32()?
+            let records = d.compact_nullable_bytes()? ?? []
+            d.skip_tagged_fields()?
+            partitions.push(PartitionProduceData { partition, records })
+        }
+        d.skip_tagged_fields()?
+        topics.push(TopicProduceData { topic, partitions })
+    }
+    d.skip_tagged_fields()?
+    ProduceRequest { transactional_id, acks, timeout_ms, topics }
+}
+
+pub fn encode_produce_response(correlation_id: i32, r: ProduceResponse) -> Vec<u8> {
+    let e = begin_response(PRODUCE, correlation_id)
+    e.compact_array_len(r.topics.len())
+    for t in r.topics {
+        e.compact_string(t.topic)
+        e.compact_array_len(t.partitions.len())
+        for p in t.partitions {
+            e.i32(p.partition)
+            e.i16(p.error_code)
+            e.i64(p.base_offset)
+            e.i64(p.log_append_time_ms)
+            e.i64(p.log_start_offset)
+            e.compact_array_len(p.record_errors.len())
+            for re in p.record_errors {
+                e.i32(re.batch_index)
+                e.compact_nullable_string(re.message)
+                e.no_tagged_fields()
+            }
+            e.compact_nullable_string(p.error_message)
+            e.no_tagged_fields()
+        }
+        e.no_tagged_fields()
+    }
+    e.i32(r.throttle_time_ms)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- InitProducerId
+
+pub struct InitProducerIdRequest {
+    pub transactional_id: Option<str>
+    pub transaction_timeout_ms: i32
+    pub producer_id: i64
+    pub producer_epoch: i16
+}
+
+pub fn decode_init_producer_id_request(mut d: kafka.wire.Decoder) -> InitProducerIdRequest fails { kafka.wire.WireError } {
+    let transactional_id = d.compact_nullable_string()?
+    let transaction_timeout_ms = d.i32()?
+    let producer_id = d.i64()?
+    let producer_epoch = d.i16()?
+    d.skip_tagged_fields()?
+    InitProducerIdRequest { transactional_id, transaction_timeout_ms, producer_id, producer_epoch }
+}
+
+pub fn encode_init_producer_id_response(correlation_id: i32, r: InitProducerIdResponse) -> Vec<u8> {
+    let e = begin_response(INIT_PRODUCER_ID, correlation_id)
+    e.i32(r.throttle_time_ms)
+    e.i16(r.error_code)
+    e.i64(r.producer_id)
+    e.i16(r.producer_epoch)
+    e.no_tagged_fields()
+    finish_response(move e)
+}
