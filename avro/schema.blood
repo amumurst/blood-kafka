@@ -23,6 +23,49 @@ pub enum Node {
     Map { values: u64 }
     Union { branches: Vec<u64> }
     Fixed { name: str, size: u64 }
+    /// A logical type on top of node `base`: same bytes, read as a date, a decimal and so on.
+    Logical { kind: Logical, base: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Millis
+    Micros
+    Nanos
+}
+
+/// Avro's logical types, as far as this library reads them; others read as their base type.
+@derive(Copy, Eq, Show)
+pub enum Logical {
+    /// Days since 1970-01-01, on an `int`.
+    Date
+    /// Time of day: `time-millis` on an `int` or `time-micros` on a `long`.
+    Time { unit: Unit }
+    /// Since 1970-01-01T00:00Z on a `long`; `local` ones have no time zone.
+    Timestamp { unit: Unit, local: bool }
+    /// On a `string`, or a `fixed` of 16.
+    Uuid
+    /// An unscaled two's-complement integer on `bytes` or a `fixed`.
+    Decimal { precision: u32, scale: u32 }
+}
+
+fn unit_name(u: Unit) -> str {
+    match u {
+        .Millis => "millis"
+        .Micros => "micros"
+        .Nanos => "nanos"
+    }
+}
+
+/// The `logicalType` attribute's value: `timestamp-millis`.
+pub fn Logical.name(l: Logical) -> str {
+    match l {
+        .Date => "date"
+        .Time { unit } => "time-${unit_name(unit)}"
+        .Timestamp { unit, local } => if local { "local-timestamp-${unit_name(unit)}" } else { "timestamp-${unit_name(unit)}" }
+        .Uuid => "uuid"
+        .Decimal { .. } => "decimal"
+    }
 }
 
 pub struct FieldDef {
@@ -96,6 +139,44 @@ pub fn Schema.record(name: str, fields: Vec<NamedSchema>) -> Schema {
     Schema { nodes, root: nodes.len() - 1 }
 }
 
+pub fn Schema.logical(kind: Logical, base: Schema) -> Schema {
+    let nodes: Vec<Node> = []
+    let at = append(mut nodes, base)
+    nodes.push(.Logical { kind, base: at })
+    Schema { nodes, root: nodes.len() - 1 }
+}
+
+/// `s` with its timestamps and times of day in `unit`. Avro has no nanosecond time of day, so
+/// those stay in micros.
+pub fn Schema.with_unit(s: Schema, unit: Unit) -> Schema {
+    let nodes = s.nodes.clone()
+    for i in 0u64..nodes.len() {
+        let n = nodes[i].clone()
+        match n {
+            .Logical { kind: .Timestamp { local, .. }, base } => nodes[i] = .Logical { kind: .Timestamp { unit, local }, base }
+            .Logical { kind: .Time { .. }, base } => {
+                let u: Unit = if unit == .Nanos { .Micros } else { unit }
+                nodes[i] = .Logical { kind: .Time { unit: u }, base }
+                nodes[base] = if u == .Millis { .Int } else { .Long }
+            }
+            _ => {}
+        }
+    }
+    Schema { nodes, root: s.root }
+}
+
+/// `s` with its decimals given `precision` and `scale`.
+pub fn Schema.with_decimal(s: Schema, precision: u32, scale: u32) -> Schema {
+    let nodes = s.nodes.clone()
+    for i in 0u64..nodes.len() {
+        let n = nodes[i].clone()
+        if n is .Logical { kind: .Decimal { .. }, base } {
+            nodes[i] = .Logical { kind: .Decimal { precision, scale }, base }
+        }
+    }
+    Schema { nodes, root: s.root }
+}
+
 /// Copies `s`'s nodes onto the end of `nodes` and returns where its root went.
 priv fn append(mut nodes: Vec<Node>, s: Schema) -> u64 {
     let offset = nodes.len()
@@ -121,6 +202,7 @@ priv fn shifted(n: Node, by: u64) -> Node {
             }
             .Record { name: name.clone(), fields: moved }
         }
+        .Logical { kind, base } => .Logical { kind, base: base + by }
         other => other.clone()
     }
 }
@@ -221,6 +303,33 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
         .Map { values } => {
             out.push_str("{\"type\":\"map\",\"values\":")
             write_json(s, values, mut out, mut named, canonical)
+            out.push_str("}")
+        }
+        .Logical { kind, base } => {
+            if canonical {
+                write_json(s, base, mut out, mut named, canonical)
+                return
+            }
+            let attrs = match kind {
+                .Decimal { precision, scale } => ",\"logicalType\":\"decimal\",\"precision\":$precision,\"scale\":$scale"
+                other => ",\"logicalType\":\"${other.name()}\""
+            }
+            match s.nodes[base] {
+                .Fixed { name, size } => {
+                    if seen(mut named, name) {
+                        quoted(mut out, name)
+                        return
+                    }
+                    out.push_str("{\"name\":")
+                    quoted(mut out, name)
+                    out.push_str(",\"type\":\"fixed\",\"size\":$size")
+                }
+                _ => {
+                    out.push_str("{\"type\":")
+                    write_json(s, base, mut out, mut named, canonical)
+                }
+            }
+            out.push_str(attrs)
             out.push_str("}")
         }
         .Union { branches } => {

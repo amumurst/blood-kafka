@@ -10,7 +10,12 @@
 /// | `avro.Bytes` | `bytes` |
 /// | `Option<T>` | `["null", T]`, default `null` |
 /// | `Vec<T>` | `array` |
-/// | `std.Map<str, T>` | `map` |
+/// | `std.time.Date` | `date` |
+/// | `std.time.Timestamp` | `timestamp-millis` (or `unit: "micros"`, `"nanos"`) |
+/// | `std.time.DateTime` | `local-timestamp-millis` (or another `unit`) |
+/// | `std.time.TimeOfDay` | `time-millis` (or `unit: "micros"`) |
+/// | `std.Uuid` | `uuid` |
+/// | `avro.Decimal` | `decimal` (the field sets `precision` and `scale`) |
 ///
 /// Reading follows Avro's resolution rules, so data written with an older or newer version of a
 /// schema still reads: fields are matched by name, fields the reader doesn't know are skipped, a
@@ -28,13 +33,18 @@ pub fn AvroError.show(e: AvroError) -> str {
     e.reason.clone()
 }
 
-/// What `@avro.Avro(..)` may set. On a field: `name`, the field's name in the schema when it isn't
-/// the Blood name. On the type: `name`, the schema's full name when it isn't the Blood path.
+/// What `@avro.Avro(..)` may set. On the type: `name`, the schema's full name when it isn't the
+/// Blood path. On a field: `name`, the field's name in the schema when it isn't the Blood name;
+/// `precision` and `scale` for an `avro.Decimal` field (required there); `unit` (`"millis"`,
+/// `"micros"` or `"nanos"`) for a timestamp or time of day field.
 pub struct AvroAttrs {
     pub name: str = ""
+    pub precision: i64 = 0
+    pub scale: i64 = 0
+    pub unit: str = ""
 }
 
-@deriver(avro.derive_avro, attrs: avro.AvroAttrs, uses: [avro.internal.field_schema, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol])
+@deriver(avro.derive_avro, attrs: avro.AvroAttrs, uses: [avro.internal.field_schema, avro.internal.logical_field_schema, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol])
 pub trait Avro {
     fn avro_schema() -> Schema;
     fn to_avro(x: Self) -> Value;
@@ -234,4 +244,143 @@ pub fn avro.internal.symbol_of(v: Value) -> str fails { AvroError } {
 
 pub fn avro.internal.unknown_symbol(symbol: str) -> AvroError {
     AvroError { reason: "unknown symbol $symbol" }
+}
+
+/// A `decimal`: `unscaled` / 10^`scale`, so `Decimal { unscaled: 12345, scale: 2 }` is 123.45. A
+/// field of it needs `@avro.Avro(precision: .., scale: ..)` for its schema. Writing rescales to the
+/// schema's scale, and fails rather than round; reading keeps the writer's scale.
+@derive(Copy, Eq)
+pub struct Decimal {
+    pub unscaled: i64
+    pub scale: u32
+}
+
+impl Avro for Decimal {
+    fn avro_schema() -> Schema { Schema.logical(.Decimal { precision: 18, scale: 0 }, Schema.bytes()) }
+    fn to_avro(x: Decimal) -> Value { .Decimal { unscaled: x.unscaled, scale: x.scale } }
+    fn from_avro(v: Value) -> Decimal fails { AvroError } {
+        match v {
+            .Decimal { unscaled, scale } => Decimal { unscaled, scale }
+            other => fail mismatch("decimal", other)
+        }
+    }
+}
+
+impl Avro for std.Uuid {
+    fn avro_schema() -> Schema { Schema.logical(.Uuid, Schema.string()) }
+    fn to_avro(x: std.Uuid) -> Value { .Uuid { value: x } }
+    fn from_avro(v: Value) -> std.Uuid fails { AvroError } {
+        match v {
+            .Uuid { value } => value
+            other => fail mismatch("uuid", other)
+        }
+    }
+}
+
+impl Avro for std.time.Date {
+    fn avro_schema() -> Schema { Schema.logical(.Date, Schema.int()) }
+    fn to_avro(x: std.time.Date) -> Value { .Date { days: std.time.days_from_civil(x) } }
+    fn from_avro(v: Value) -> std.time.Date fails { AvroError } {
+        match v {
+            .Date { days } => {
+                if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { fail AvroError { reason: "$days days is out of range" } }
+                std.time.civil_from_days(days)
+            }
+            other => fail mismatch("date", other)
+        }
+    }
+}
+
+/// `timestamp-millis` unless the field says `@avro.Avro(unit: "micros")` or `"nanos"`.
+impl Avro for std.time.Timestamp {
+    fn avro_schema() -> Schema { Schema.logical(.Timestamp { unit: .Millis, local: false }, Schema.long()) }
+    fn to_avro(x: std.time.Timestamp) -> Value { .Timestamp { value: x.ns, unit: .Nanos, local: false } }
+    fn from_avro(v: Value) -> std.time.Timestamp fails { AvroError } {
+        match v {
+            .Timestamp { value, unit, local: false } => std.time.Timestamp { ns: convert_unit(value, unit, .Nanos)? }
+            other => fail mismatch("timestamp", other)
+        }
+    }
+}
+
+priv const NANOS_PER_DAY: i64 = 86_400_000_000_000
+
+priv fn nanos_of_day(t: std.time.TimeOfDay) -> i64 {
+    t.hour.to_i64() * 3_600_000_000_000 + t.minute.to_i64() * 60_000_000_000 + t.second.to_i64() * 1_000_000_000 + t.nano.to_i64()
+}
+
+priv fn time_of_day(n: i64) -> std.time.TimeOfDay fails { AvroError } {
+    if n < 0 || n >= NANOS_PER_DAY { fail AvroError { reason: "$n ns isn't a time of day" } }
+    let secs = n / 1_000_000_000
+    let h = (secs / 3600).to_u8()
+    let m = (secs / 60 % 60).to_u8()
+    let s = (secs % 60).to_u8()
+    let nano = (n % 1_000_000_000).to_u32()
+    if h >= 24 || m >= 60 || s >= 60 || nano >= 1_000_000_000 { fail AvroError { reason: "$n ns isn't a time of day" } }
+    std.time.TimeOfDay { hour: std.time.Hour(h), minute: std.time.Minute(m), second: std.time.Second(s), nano: std.time.Nano(nano) }
+}
+
+/// `time-millis` unless the field says `@avro.Avro(unit: "micros")`.
+impl Avro for std.time.TimeOfDay {
+    fn avro_schema() -> Schema { Schema.logical(.Time { unit: .Millis }, Schema.int()) }
+    fn to_avro(x: std.time.TimeOfDay) -> Value { .Time { value: nanos_of_day(x), unit: .Nanos } }
+    fn from_avro(v: Value) -> std.time.TimeOfDay fails { AvroError } {
+        match v {
+            .Time { value, unit } => time_of_day(convert_unit(value, unit, .Nanos)?)?
+            other => fail mismatch("time", other)
+        }
+    }
+}
+
+/// A date and time with no time zone: `local-timestamp-millis`, or another unit with
+/// `@avro.Avro(unit: ..)`.
+impl Avro for std.time.DateTime {
+    fn avro_schema() -> Schema { Schema.logical(.Timestamp { unit: .Millis, local: true }, Schema.long()) }
+    fn to_avro(x: std.time.DateTime) -> Value {
+        let days = std.time.days_from_civil(x.date)
+        let tod = nanos_of_day(x.time)
+        // Nanoseconds cover 1677 to 2262; microseconds about 290,000 years either way.
+        if days > -106_751 && days < 106_751 {
+            .Timestamp { value: days * NANOS_PER_DAY + tod, unit: .Nanos, local: true }
+        } else if days > -106_751_991 && days < 106_751_991 {
+            .Timestamp { value: days * 86_400_000_000 + tod / 1000, unit: .Micros, local: true }
+        } else {
+            let capped = if days < 0 { -106_751_991_167 } else { 106_751_991_167 }
+            .Timestamp { value: capped * 86_400_000, unit: .Millis, local: true }
+        }
+    }
+    fn from_avro(v: Value) -> std.time.DateTime fails { AvroError } {
+        match v {
+            .Timestamp { value, unit, local: true } => {
+                let per_day = per_second(unit) * 86_400
+                let days = value / per_day
+                let rem = value % per_day
+                if rem < 0 {
+                    days -= 1
+                    rem += per_day
+                }
+                if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { fail AvroError { reason: "$value is out of range" } }
+                let date = std.time.civil_from_days(days)
+                std.time.DateTime { date, time: time_of_day(convert_unit(rem, unit, .Nanos)?)? }
+            }
+            other => fail mismatch("local timestamp", other)
+        }
+    }
+}
+
+/// A record field's schema with the field's `@avro.Avro(precision, scale, unit)` applied to the
+/// logical types in it (0 and "" for unset).
+pub fn avro.internal.logical_field_schema<T: Avro>(name: str, precision: i64, scale: i64, unit: str) -> NamedSchema {
+    let f = avro.internal.field_schema<T>(name)
+    let schema = f.schema
+    if precision > 0 {
+        schema = schema.with_decimal(precision.to_u32(), scale.to_u32())
+    }
+    match unit {
+        "millis" => schema = schema.with_unit(.Millis)
+        "micros" => schema = schema.with_unit(.Micros)
+        "nanos" => schema = schema.with_unit(.Nanos)
+        _ => {}
+    }
+    NamedSchema { name: f.name, schema, default: f.default }
 }

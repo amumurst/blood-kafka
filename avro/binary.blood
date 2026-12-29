@@ -140,6 +140,7 @@ priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path:
             }
             other => fail at_path(path, "expected map, got ${other.kind()}")
         }
+        .Logical { kind, base } => write_logical(s, kind, base, v, mut out, path)?
         .Union { branches } => {
             let branch = pick_branch(s, branches, v)
             let .Some(i) = branch else { fail at_path(path, "no branch of the union takes a ${v.kind()}") }
@@ -181,6 +182,11 @@ priv fn exact(n: Node, v: Value) -> bool {
         (.Record { name, .. }, .Record { name: other, .. }) => name == other
         (.Enum { symbols, .. }, .Enum { symbol }) => symbols.contains(symbol)
         (.Fixed { size, .. }, .Fixed { value }) => value.len() == size
+        (.Logical { kind: .Date, .. }, .Date { .. }) => true
+        (.Logical { kind: .Time { .. }, .. }, .Time { .. }) => true
+        (.Logical { kind: .Timestamp { local, .. }, .. }, .Timestamp { local: other, .. }) => local == other
+        (.Logical { kind: .Uuid, .. }, .Uuid { .. }) => true
+        (.Logical { kind: .Decimal { .. }, .. }, .Decimal { .. }) => true
         _ => false
     }
 }
@@ -331,6 +337,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
             }
             .Map { entries: out }
         }
+        .Logical { kind, base } => read_logical(s, kind, base, bytes, mut at, depth)?
         .Union { branches } => {
             let i = get_long(bytes, mut at)?
             if i < 0 || i.to_u64() >= branches.len() {
@@ -338,5 +345,162 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
             }
             read_node(s, branches[i.to_u64()], bytes, mut at, depth + 1)?
         }
+    }
+}
+
+priv fn per_second(u: Unit) -> i64 {
+    match u {
+        .Millis => 1_000
+        .Micros => 1_000_000
+        .Nanos => 1_000_000_000
+    }
+}
+
+/// `value` in `from` units, in `to` units: finer is exact or fails if it doesn't fit, coarser
+/// rounds down (towards the past, as Java's `floorDiv`).
+pub fn convert_unit(value: i64, from: Unit, to: Unit) -> i64 fails { AvroError } {
+    let f = per_second(from)
+    let t = per_second(to)
+    if f == t { return value }
+    if t > f {
+        let k = t / f
+        if value > std.i64.MAX / k || value < std.i64.MIN / k {
+            fail AvroError { reason: "$value ${unit_name(from)} doesn't fit in ${unit_name(to)}" }
+        }
+        return value * k
+    }
+    let k = f / t
+    let q = value / k
+    if value % k != 0 && value < 0 { q - 1 } else { q }
+}
+
+priv fn pow10(n: u32) -> i64 fails { AvroError } {
+    if n > 18 { fail AvroError { reason: "a scale of $n doesn't fit in an i64 decimal" } }
+    let p: i64 = 1
+    for _ in 0u32..n { p = p * 10 }
+    p
+}
+
+/// `unscaled` at `from` scale, at scale `to`; fails rather than round.
+pub fn rescale(unscaled: i64, from: u32, to: u32) -> i64 fails { AvroError } {
+    if from == to { return unscaled }
+    if to > from {
+        let k = pow10(to - from)?
+        if unscaled > std.i64.MAX / k || unscaled < std.i64.MIN / k {
+            fail AvroError { reason: "a decimal doesn't fit an i64 at scale $to" }
+        }
+        return unscaled * k
+    }
+    let k = pow10(from - to)?
+    if unscaled % k != 0 {
+        fail AvroError { reason: "a decimal at scale $from would be rounded to fit scale $to" }
+    }
+    unscaled / k
+}
+
+priv fn digits(n: i64) -> u32 {
+    let d: u32 = 1
+    let v = n
+    while v >= 10 || v <= -10 {
+        v = v / 10
+        d += 1
+    }
+    d
+}
+
+/// Big-endian two's complement in as few bytes as hold `n` (Java's `BigInteger.toByteArray`).
+priv fn twos_complement(n: i64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for i in 0u64..8 {
+        all.push(((n >> ((7 - i) * 8).to_i64()) & 0xff).to_u8())
+    }
+    let start: u64 = 0
+    while start < 7 {
+        let b = all[start]
+        let next_high = all[start + 1] >= 0x80
+        if (b == 0 && !next_high) || (b == 0xff && next_high) { start += 1 } else { break }
+    }
+    all[start..8].to_vec()
+}
+
+priv fn from_twos_complement(b: [u8]) -> i64 fails { AvroError } {
+    if b.len() == 0 { return 0 }
+    let negative = b[0] >= 0x80
+    let fill: u8 = if negative { 0xff } else { 0 }
+    if b.len() > 8 {
+        for i in 0u64..b.len() - 8 {
+            if b[i] != fill { fail AvroError { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
+        }
+        if (b[b.len() - 8] >= 0x80) != negative { fail AvroError { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
+    }
+    let n: i64 = if negative { -1 } else { 0 }
+    for x in b {
+        n = (n << 8) | x.to_i64()
+    }
+    n
+}
+
+priv fn write_logical(s: Schema, kind: Logical, base: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { AvroError } {
+    let want = kind.name()
+    match (kind, v) {
+        (.Date, .Date { days }) => {
+            if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail at_path(path, "$days days is out of range for a date") }
+            put_long(mut out, days)
+        }
+        (.Time { unit }, .Time { value, unit: from }) => {
+            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e.reason) }
+            if unit == .Millis && (n < 0 || n > std.i32.MAX.to_i64()) { fail at_path(path, "$n isn't a time of day in millis") }
+            put_long(mut out, n)
+        }
+        (.Timestamp { unit, local }, .Timestamp { value, unit: from, local: vlocal }) => {
+            if local != vlocal { fail at_path(path, "expected $want, got ${v.kind()}") }
+            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e.reason) }
+            put_long(mut out, n)
+        }
+        (.Uuid, .Uuid { value }) => match s.node(base) {
+            .Fixed { size, .. } => {
+                if size != 16 { fail at_path(path, "a uuid needs a fixed of 16, not $size") }
+                out.push_u64_be(value.hi)
+                out.push_u64_be(value.lo)
+            }
+            _ => put_bytes(mut out, std.bytes.of_str(value.text()))
+        }
+        (.Decimal { precision, scale }, .Decimal { unscaled, scale: from }) => {
+            let n = try { rescale(unscaled, from, scale)? } catch { e => fail at_path(path, e.reason) }
+            if digits(n) > precision { fail at_path(path, "${digits(n)} digits don't fit a precision of $precision") }
+            let b = twos_complement(n)
+            match s.node(base) {
+                .Fixed { size, .. } => {
+                    if b.len() > size { fail at_path(path, "the decimal doesn't fit a fixed of $size") }
+                    let fill: u8 = if n < 0 { 0xff } else { 0 }
+                    for _ in 0u64..size - b.len() { out.push_byte(fill) }
+                    out.push_bytes(b)
+                }
+                _ => put_bytes(mut out, b)
+            }
+        }
+        _ => fail at_path(path, "expected $want, got ${v.kind()}")
+    }
+}
+
+priv fn read_logical(s: Schema, kind: Logical, base: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { AvroError } {
+    let raw = read_node(s, base, bytes, mut at, depth + 1)?
+    match (kind, raw) {
+        (.Date, .Int { value }) => .Date { days: value.to_i64() }
+        (.Time { unit }, .Int { value }) => .Time { value: value.to_i64(), unit }
+        (.Time { unit }, .Long { value }) => .Time { value, unit }
+        (.Timestamp { unit, local }, .Long { value }) => .Timestamp { value, unit, local }
+        (.Uuid, .String { value }) => {
+            let u = try { std.Uuid.parse(value)? } catch { std.Malformed { .. } => fail AvroError { reason: "$value isn't a uuid" } }
+            .Uuid { value: u }
+        }
+        (.Uuid, .Fixed { value }) => {
+            if value.len() != 16 { fail AvroError { reason: "a uuid is 16 bytes, not ${value.len()}" } }
+            .Uuid { value: std.Uuid { hi: std.bytes.load_u64_be(value, 0), lo: std.bytes.load_u64_be(value, 8) } }
+        }
+        (.Decimal { scale, .. }, .Bytes { value }) => .Decimal { unscaled: from_twos_complement(value)?, scale }
+        (.Decimal { scale, .. }, .Fixed { value }) => .Decimal { unscaled: from_twos_complement(value)?, scale }
+        // A logical type on a base it doesn't fit is ignored, as the spec says.
+        (_, other) => other
     }
 }

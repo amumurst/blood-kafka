@@ -1,0 +1,138 @@
+// Logical types. Vectors from Apache Avro 1.12.0 (tools/java-reference/avro-logical.scala).
+namespace avro
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Event")
+pub struct Event {
+    pub day: std.time.Date
+    pub at: std.time.Timestamp
+    @avro.Avro(unit: "micros")
+    pub at_us: std.time.Timestamp
+    @avro.Avro(unit: "micros")
+    pub local: std.time.DateTime
+    pub clock: std.time.TimeOfDay
+    @avro.Avro(unit: "micros")
+    pub clock_us: std.time.TimeOfDay
+    pub id: std.Uuid
+    @avro.Avro(precision: 9, scale: 2)
+    pub price: Decimal
+}
+
+/// Event plus a decimal on a fixed, which a derived schema doesn't make but a registry may hold.
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Event")
+pub struct EventIn {
+    pub day: std.time.Date
+    pub at: std.time.Timestamp
+    pub at_us: std.time.Timestamp
+    pub local: std.time.DateTime
+    pub clock: std.time.TimeOfDay
+    pub clock_us: std.time.TimeOfDay
+    pub id: std.Uuid
+    @avro.Avro(precision: 9, scale: 2)
+    pub price: Decimal
+    @avro.Avro(precision: 9, scale: 2)
+    pub fprice: Option<Decimal>
+}
+
+priv const EVENT_JAVA_SCHEMA: str = "{\"type\":\"record\",\"name\":\"Event\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"day\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"}},{\"name\":\"at\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-millis\"}},{\"name\":\"at_us\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-micros\"}},{\"name\":\"local\",\"type\":{\"type\":\"long\",\"logicalType\":\"local-timestamp-micros\"}},{\"name\":\"clock\",\"type\":{\"type\":\"int\",\"logicalType\":\"time-millis\"}},{\"name\":\"clock_us\",\"type\":{\"type\":\"long\",\"logicalType\":\"time-micros\"}},{\"name\":\"id\",\"type\":{\"type\":\"string\",\"logicalType\":\"uuid\"}},{\"name\":\"price\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2}},{\"name\":\"fprice\",\"type\":{\"type\":\"fixed\",\"name\":\"Money\",\"size\":4,\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2}}]}"
+priv const EVENT_JAVA_CANONICAL: str = "{\"name\":\"shop.Event\",\"type\":\"record\",\"fields\":[{\"name\":\"day\",\"type\":\"int\"},{\"name\":\"at\",\"type\":\"long\"},{\"name\":\"at_us\",\"type\":\"long\"},{\"name\":\"local\",\"type\":\"long\"},{\"name\":\"clock\",\"type\":\"int\"},{\"name\":\"clock_us\",\"type\":\"long\"},{\"name\":\"id\",\"type\":\"string\"},{\"name\":\"price\",\"type\":\"bytes\"},{\"name\":\"fprice\",\"type\":{\"name\":\"shop.Money\",\"type\":\"fixed\",\"size\":4}}]}"
+/// The Java bytes; the derived `Event` writes all but the last field, `fprice` (4 bytes).
+priv const EVENT_JAVA: str = "c0b802f6a1abfef96280898182838985068089818283898506aab2992ba898b1bed1024830313930653961332d346234632d376432652d396631302d31323334353637383961626306fe1dc60001e23a"
+
+priv fn event() -> Event fails { AvroError } {
+    let id = try { std.Uuid.parse("0190e9a3-4b4c-7d2e-9f10-123456789abc")? } catch { std.Malformed { .. } => fail AvroError { reason: "uuid" } }
+    let day = try { std.time.date(2024, 10, 4)? } catch { std.Malformed { .. } => fail AvroError { reason: "date" } }
+    Event {
+        day
+        at: std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
+        at_us: std.time.Timestamp { ns: 1_700_000_000_123_456_000 }
+        local: std.time.utc(std.time.Timestamp { ns: 1_700_000_000_123_456_000 })
+        clock: time_of_day(45_296_789_000_000)?
+        clock_us: time_of_day(45_296_789_012_000)?
+        id
+        price: Decimal { unscaled: -123450, scale: 2 }
+    }
+}
+
+test "logical: the derived schema carries logical types, units and decimal precision" {
+    let want = "{\"name\":\"shop.Event\",\"type\":\"record\",\"fields\":[{\"name\":\"day\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"}},{\"name\":\"at\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-millis\"}},{\"name\":\"at_us\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-micros\"}},{\"name\":\"local\",\"type\":{\"type\":\"long\",\"logicalType\":\"local-timestamp-micros\"}},{\"name\":\"clock\",\"type\":{\"type\":\"int\",\"logicalType\":\"time-millis\"}},{\"name\":\"clock_us\",\"type\":{\"type\":\"long\",\"logicalType\":\"time-micros\"}},{\"name\":\"id\",\"type\":{\"type\":\"string\",\"logicalType\":\"uuid\"}},{\"name\":\"price\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2}}]}"
+    assert Event.avro_schema().json() == want
+}
+
+test "logical: a derived record of every logical type encodes as Java does" {
+    let java = unhex(EVENT_JAVA)
+    assert encode(event()?)? == java[0..java.len() - 4].to_vec()
+}
+
+test "logical: Java's schema parses, with Java's canonical form, and its bytes read into Blood types" {
+    let s = Schema.parse(EVENT_JAVA_SCHEMA)?
+    assert s.canonical() == EVENT_JAVA_CANONICAL
+    let e = decode<EventIn>(s, unhex(EVENT_JAVA))?
+    let want = event()?
+    assert std.time.days_from_civil(e.day) == 20000
+    assert e.at == want.at && e.at_us == want.at_us
+    assert std.time.format_datetime_utc(e.local) == std.time.format_datetime_utc(want.local)
+    assert nanos_of_day(e.clock) == 45_296_789_000_000 && nanos_of_day(e.clock_us) == 45_296_789_012_000
+    assert e.id.text() == "0190e9a3-4b4c-7d2e-9f10-123456789abc"
+    assert e.price == Decimal { unscaled: -123450, scale: 2 }
+    assert e.fprice == .Some(Decimal { unscaled: 123450, scale: 2 })
+    assert write(s, read(s, unhex(EVENT_JAVA))?)? == unhex(EVENT_JAVA)
+}
+
+@derive(avro.Avro)
+pub struct Stamp {
+    pub at: std.time.Timestamp
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "avro.Stamp")
+pub struct StampNanos {
+    @avro.Avro(unit: "nanos")
+    pub at: std.time.Timestamp
+}
+
+test "logical: units convert on reading, and writing to a coarser unit rounds towards the past" {
+    let t = std.time.Timestamp { ns: -1_500_000 }
+    let millis = decode<StampNanos>(Stamp.avro_schema(), encode(Stamp { at: t })?)?
+    assert millis.at.ns == -2_000_000
+    // Reading is exact: a nanosecond writer read by the millis type still gives the nanoseconds.
+    let exact = decode<Stamp>(StampNanos.avro_schema(), encode(StampNanos { at: t })?)?
+    assert exact.at.ns == -1_500_000
+    let nanos = decode<StampNanos>(StampNanos.avro_schema(), encode(StampNanos { at: t })?)?
+    assert nanos.at.ns == -1_500_000
+    check_reads(StampNanos.avro_schema(), Stamp.avro_schema())?
+}
+
+@derive(avro.Avro)
+pub struct Price {
+    @avro.Avro(precision: 5, scale: 2)
+    pub amount: Decimal
+}
+
+test "logical: decimals rescale on writing, but never round or overflow the precision" {
+    let s = Price.avro_schema()
+    let tenth = decode<Price>(s, encode(Price { amount: Decimal { unscaled: 125, scale: 1 } })?)?
+    assert tenth.amount == Decimal { unscaled: 1250, scale: 2 }
+    let rounded = try { let _ = encode(Price { amount: Decimal { unscaled: 1255, scale: 3 } })?; "" } catch { e => e.reason }
+    assert rounded == "amount: a decimal at scale 3 would be rounded to fit scale 2"
+    let big = try { let _ = encode(Price { amount: Decimal { unscaled: 123456, scale: 2 } })?; "" } catch { e => e.reason }
+    assert big == "amount: 6 digits don't fit a precision of 5"
+    for n in [0i64, 1, -1, 127, 128, -128, -129, 32767, -32768, std.i64.MAX, std.i64.MIN] {
+        let back = decode<Price>(Schema.parse("{\"type\":\"record\",\"name\":\"avro.Price\",\"fields\":[{\"name\":\"amount\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":38,\"scale\":2}}]}")?, write(Schema.parse("{\"type\":\"record\",\"name\":\"avro.Price\",\"fields\":[{\"name\":\"amount\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":38,\"scale\":2}}]}")?, Price.to_avro(Price { amount: Decimal { unscaled: n, scale: 2 } }))?)?
+        assert back.amount.unscaled == n
+    }
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "avro.Stamp")
+pub struct StampLong {
+    pub at: i64
+}
+
+test "logical: a plain long and a timestamp don't read as each other" {
+    let r = try { check_reads(Stamp.avro_schema(), StampLong.avro_schema())?; "" } catch { e => e.reason }
+    assert r == "at: the writer's long doesn't read as the reader's timestamp-millis"
+    let d = try { let _ = decode<Stamp>(StampLong.avro_schema(), encode(StampLong { at: 5 })?)?; "" } catch { e => e.reason }
+    assert d == "at: expected timestamp, got long"
+}

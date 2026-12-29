@@ -101,16 +101,105 @@ pub fn AvroTopic.decode<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>
     }
     let value: Option<V> = match r.value {
         .Some(bytes) => {
-            let id = try { frame_id(bytes)? } catch { e => return undecodable(r, .Value, e.reason) }
-            let writer = try { Registry.schema(id)? } catch {
-                RegistryError.NotFound { what } => return undecodable(r, .Value, "the schema registry has no $what")
-                RegistryError.Rejected { message, .. } => return undecodable(r, .Value, message)
-                RegistryError.Unreachable { reason } => fail RegistryError.Unreachable { reason }
+            match read_framed<V>(bytes)? {
+                .Ok(v) => .Some(v)
+                .Err(reason) => return undecodable(r, .Value, reason)
             }
-            let decoded = try { avro.decode<V>(writer, bytes[5..bytes.len()])? } catch {
-                e => return undecodable(r, .Value, e.reason)
-            }
-            .Some(decoded)
+        }
+        .None => .None
+    }
+    .Ok(kafka.TypedRecord { topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, key, value, headers: r.headers.clone() })
+}
+
+/// Framed `bytes` read as a `T`, or why they don't; fails only if the registry can't be reached.
+priv fn read_framed<T: avro.Avro>(bytes: [u8]) -> Result<T, str> needs { Registry } fails { RegistryError } {
+    let id = try { frame_id(bytes)? } catch { e => return .Err(e.reason) }
+    let writer = try { Registry.schema(id)? } catch {
+        RegistryError.NotFound { what } => return .Err("the schema registry has no $what")
+        RegistryError.Rejected { message, .. } => return .Err(message)
+        RegistryError.Unreachable { reason } => fail RegistryError.Unreachable { reason }
+    }
+    let decoded = try avro.decode<T>(writer, bytes[5..bytes.len()])
+    match move decoded {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(e.reason)
+    }
+}
+
+/// A topic whose keys are Avro too, registered under `<topic>-key`. The key's bytes include its
+/// schema id, and Kafka partitions and compacts by those bytes: registering a new key schema
+/// version moves a key to another partition and keeps its old records apart from its new ones.
+/// Change a key schema only with a new topic.
+pub struct AvroKeyTopic<K, V> {
+    pub name: str
+}
+
+pub fn AvroKeyTopic.key_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
+    "${t.name}-key"
+}
+
+pub fn AvroKeyTopic.value_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
+    "${t.name}-value"
+}
+
+/// Registers `K`'s and `V`'s schemas and returns a writer for them.
+pub fn AvroKeyTopic.writer<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>) -> AvroKeyWriter<K, V> needs { Registry } fails { RegistryError } {
+    let key_schema = K.avro_schema()
+    let key_id = Registry.register(t.key_subject(), key_schema)?
+    let value_schema = V.avro_schema()
+    let value_id = Registry.register(t.value_subject(), value_schema)?
+    AvroKeyWriter { topic: t.name.clone(), key_schema, key_id, value_schema, value_id }
+}
+
+/// Writes Avro keys and values with registered schemas. Only `AvroKeyTopic.writer` makes one.
+pub struct AvroKeyWriter<K, V> {
+    pub topic: str
+    priv key_schema: avro.Schema
+    priv key_id: i32
+    priv value_schema: avro.Schema
+    priv value_id: i32
+}
+
+pub fn AvroKeyWriter.key_schema_id<K, V>(w: AvroKeyWriter<K, V>) -> i32 {
+    w.key_id
+}
+
+pub fn AvroKeyWriter.value_schema_id<K, V>(w: AvroKeyWriter<K, V>) -> i32 {
+    w.value_id
+}
+
+priv fn AvroKeyWriter.key<K: avro.Avro, V>(w: AvroKeyWriter<K, V>, key: K) -> Vec<u8> fails { avro.AvroError } {
+    frame(w.key_id, avro.write(w.key_schema, K.to_avro(key))?)
+}
+
+/// A record with `key` and `value`. Fails only for a hand-written `avro.Avro` whose value doesn't
+/// fit its own schema.
+pub fn AvroKeyWriter.record<K: avro.Avro, V: avro.Avro>(w: AvroKeyWriter<K, V>, key: K, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
+    let k = w.key(key)?
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(frame(w.value_id, avro.write(w.value_schema, V.to_avro(value))?)) }
+}
+
+/// A record with `key` and no value: on a compacted topic, it deletes the key.
+pub fn AvroKeyWriter.tombstone<K: avro.Avro, V>(w: AvroKeyWriter<K, V>, key: K) -> kafka.ProducerRecord fails { avro.AvroError } {
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(w.key(key)?) }
+}
+
+/// `r` decoded, as `AvroTopic.decode`, with the key read through the registry as well.
+pub fn AvroKeyTopic.decode<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>, r: kafka.ConsumerRecord) -> Result<kafka.TypedRecord<K, V>, kafka.Undecodable> needs { Registry } fails { RegistryError } {
+    if r.topic != t.name {
+        return undecodable(r, .Topic, "decoding it as ${t.name}")
+    }
+    let key: Option<K> = match r.key {
+        .Some(bytes) => match read_framed<K>(bytes)? {
+            .Ok(k) => .Some(k)
+            .Err(reason) => return undecodable(r, .Key, reason)
+        }
+        .None => .None
+    }
+    let value: Option<V> = match r.value {
+        .Some(bytes) => match read_framed<V>(bytes)? {
+            .Ok(v) => .Some(v)
+            .Err(reason) => return undecodable(r, .Value, reason)
         }
         .None => .None
     }

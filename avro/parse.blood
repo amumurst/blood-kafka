@@ -108,7 +108,12 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
     let kind = ty.as_str()?
     if primitive(kind) is .Some { value: n } {
         // A primitive with attributes, such as a logical type: the attributes don't change the bytes.
-        return push(mut p, n)
+        let logical = logical_of(c, n, 0)?
+        let at = push(mut p, n)
+        return match logical {
+            .Some(kind) => push(mut p, .Logical { kind, base: at })
+            .None => at
+        }
     }
     match kind {
         "record" | "error" => {
@@ -160,7 +165,14 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             let name = required_str(c, "name", "a fixed")?
             let full = full_name(name, c.str_or("namespace", ns)?)
             let size = c.field("size")?.as_u64()?
-            let at = push(mut p, .Fixed { name: full.clone(), size })
+            let fixed: Node = .Fixed { name: full.clone(), size }
+            let logical = logical_of(c, fixed, size)?
+            let base = push(mut p, fixed)
+            // Later references by name get the logical type too, as in Java.
+            let at = match logical {
+                .Some(kind) => push(mut p, .Logical { kind, base })
+                .None => base
+            }
             define(mut p, full, at)?
             at
         }
@@ -173,5 +185,32 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             push(mut p, .Map { values })
         }
         other => named(p, other, ns)?
+    }
+}
+
+/// The logical type an object schema declares, if it's one this library knows and it sits on a
+/// base that fits it; otherwise the object reads as its base type, as the spec says.
+priv fn logical_of(c: std.json.Cursor, base: Node, size: u64) -> Option<Logical> fails { std.json.Bad } {
+    let .Some(name) = c.opt_str("logicalType")? else { return .None }
+    let is_fixed = base is .Fixed { .. }
+    match name {
+        "date" => if base is .Int { .Some(.Date) } else { .None }
+        "time-millis" => if base is .Int { .Some(.Time { unit: .Millis }) } else { .None }
+        "time-micros" => if base is .Long { .Some(.Time { unit: .Micros }) } else { .None }
+        "timestamp-millis" => if base is .Long { .Some(.Timestamp { unit: .Millis, local: false }) } else { .None }
+        "timestamp-micros" => if base is .Long { .Some(.Timestamp { unit: .Micros, local: false }) } else { .None }
+        "timestamp-nanos" => if base is .Long { .Some(.Timestamp { unit: .Nanos, local: false }) } else { .None }
+        "local-timestamp-millis" => if base is .Long { .Some(.Timestamp { unit: .Millis, local: true }) } else { .None }
+        "local-timestamp-micros" => if base is .Long { .Some(.Timestamp { unit: .Micros, local: true }) } else { .None }
+        "local-timestamp-nanos" => if base is .Long { .Some(.Timestamp { unit: .Nanos, local: true }) } else { .None }
+        "uuid" => if base is .String || (is_fixed && size == 16) { .Some(.Uuid) } else { .None }
+        "decimal" => {
+            if !(base is .Bytes || is_fixed) { return .None }
+            let precision = c.i64_or("precision", 0)?
+            let scale = c.i64_or("scale", 0)?
+            if precision < 1 || precision > 1_000_000 || scale < 0 || scale > precision { return .None }
+            .Some(.Decimal { precision: precision.to_u32(), scale: scale.to_u32() })
+        }
+        _ => .None
     }
 }

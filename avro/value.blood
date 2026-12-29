@@ -18,6 +18,15 @@ pub enum Value {
     Array { items: Vec<Value> }
     Map { entries: Vec<MapEntry> }
     Fixed { value: Vec<u8> }
+    /// A `date`: days since 1970-01-01.
+    Date { days: i64 }
+    /// A time of day since midnight, in `unit`.
+    Time { value: i64, unit: Unit }
+    /// Since 1970-01-01T00:00Z in `unit`; if `local`, on a clock with no time zone.
+    Timestamp { value: i64, unit: Unit, local: bool }
+    Uuid { value: std.Uuid }
+    /// `unscaled` / 10^`scale`.
+    Decimal { unscaled: i64, scale: u32 }
 }
 
 @derive(Eq)
@@ -48,6 +57,11 @@ pub fn Value.kind(v: Value) -> str {
         .Array { .. } => "array"
         .Map { .. } => "map"
         .Fixed { .. } => "fixed"
+        .Date { .. } => "date"
+        .Time { .. } => "time"
+        .Timestamp { local, .. } => if local { "local-timestamp" } else { "timestamp" }
+        .Uuid { .. } => "uuid"
+        .Decimal { .. } => "decimal"
     }
 }
 

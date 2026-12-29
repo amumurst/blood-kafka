@@ -3,6 +3,7 @@ namespace avro
 
 priv struct Uses {
     field_schema: std.meta.Def
+    logical_field_schema: std.meta.Def
     record_schema: std.meta.Def
     field_value: std.meta.Def
     record_value: std.meta.Def
@@ -16,6 +17,7 @@ priv struct Uses {
 priv fn uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
     Uses {
         field_schema: std.meta.declared_use(s, "avro.internal.field_schema")?
+        logical_field_schema: std.meta.declared_use(s, "avro.internal.logical_field_schema")?
         record_schema: std.meta.declared_use(s, "avro.internal.record_schema")?
         field_value: std.meta.declared_use(s, "avro.internal.field_value")?
         record_value: std.meta.declared_use(s, "avro.internal.record_value")?
@@ -27,10 +29,11 @@ priv fn uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
     }
 }
 
-/// The `name` attribute, or `fallback`; only `name` is accepted.
-priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str) -> str fails { std.meta.Refused } {
+/// The `name` attribute, or `fallback`. Only fields may also set `precision`, `scale` and `unit`.
+priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str, field: bool) -> str fails { std.meta.Refused } {
     for a in attrs {
-        if a.key != "name" {
+        let logical = a.key == "precision" || a.key == "scale" || a.key == "unit"
+        if a.key != "name" && !(field && logical) {
             fail std.meta.Refused { field: what.clone(), reason: "unknown @avro.Avro attribute `${a.key}`" }
         }
     }
@@ -74,7 +77,7 @@ priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<s
     let x = std.meta.param(mut b, 0u32)
     let names: Vec<str> = []
     for f in fields {
-        let name = name_attr(f.attrs, f.name, f.name)?
+        let name = name_attr(f.attrs, f.name, f.name, true)?
         check_avro_name(name, f.name)?
         for n in names {
             if n == name {
@@ -83,7 +86,7 @@ priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<s
         }
         names.push(name.clone())
         let fname: str = f.name.clone()
-        schemas.push(quote { $(u.field_schema)::<$(f.ty)>($name) })
+        schemas.push(field_schema(s, u, mut b, f, name)?)
         values.push(quote { $(u.field_value)::<$(f.ty)>($name, $x.$fname) })
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(u.take_field)::<$(f.ty)>($x, $name)? } })
     }
@@ -107,7 +110,7 @@ priv fn derive_enum(s: std.meta.Schema, u: Uses, type_name: str, variants: Vec<s
         if v.fields.len() != 0 {
             fail std.meta.Refused { field: v.name.clone(), reason: "an Avro enum's variants can't carry fields" }
         }
-        let symbol = name_attr(v.attrs, v.name, v.name)?
+        let symbol = name_attr(v.attrs, v.name, v.name, false)?
         check_avro_name(symbol, v.name)?
         symbols.push(quote { $symbol })
         let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", none)
@@ -138,7 +141,7 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
     if std.meta.recursive(s) {
         fail std.meta.Refused { field: "", reason: "avro.Avro can't be derived for a type that contains itself" }
     }
-    let type_name = name_attr(std.meta.def_attrs(s, s.target), "", info.path)?
+    let type_name = name_attr(std.meta.def_attrs(s, s.target), "", info.path, false)?
     check_avro_name(type_name, "")?
     let u = uses(s)?
     match info.shape {
@@ -154,4 +157,51 @@ pub fn derive_avro(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { plan(s)? } catch {
         std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
     }
+}
+
+/// Whether type `t` is or contains the type at `path` (`avro.Decimal` in `Option<Vec<avro.Decimal>>`).
+priv fn mentions(s: std.meta.Schema, t: std.meta.Ty, path: str, depth: u64) -> bool {
+    if depth > 32 || t.id >= s.types.len() { return false }
+    match s.types[t.id] {
+        std.meta.TyNode.Named { def, args } => {
+            if std.meta.def_info(s, def).path == path { return true }
+            for a in args {
+                if mentions(s, a, path, depth + 1) { return true }
+            }
+            false
+        }
+        std.meta.TyNode.Slice { elem } | std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Buf { elem } => mentions(s, elem, path, depth + 1)
+        _ => false
+    }
+}
+
+/// The schema expression for one field, with its logical-type attributes applied and checked:
+/// a decimal must say its precision and scale, and nothing else may.
+priv fn field_schema(s: std.meta.Schema, u: Uses, mut b: std.meta.Builder, f: std.meta.Field, name: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let precision = std.meta.attr_int(f.attrs, "precision", 0)?
+    let scale = std.meta.attr_int(f.attrs, "scale", 0)?
+    let unit = std.meta.attr_str(f.attrs, "unit", "")?
+    let decimal = mentions(s, f.ty, "avro.Decimal", 0)
+    let timed = mentions(s, f.ty, "std.time.Timestamp", 0) || mentions(s, f.ty, "std.time.TimeOfDay", 0) || mentions(s, f.ty, "std.time.DateTime", 0)
+    if decimal && precision == 0 {
+        fail std.meta.Refused { field: f.name.clone(), reason: "an avro.Decimal field needs @avro.Avro(precision: .., scale: ..)" }
+    }
+    if !decimal && (precision != 0 || scale != 0) {
+        fail std.meta.Refused { field: f.name.clone(), reason: "precision and scale are for avro.Decimal fields" }
+    }
+    if precision < 0 || precision > 38 || scale < 0 || scale > precision {
+        fail std.meta.Refused { field: f.name.clone(), reason: "a decimal needs 1 <= precision <= 38 and 0 <= scale <= precision" }
+    }
+    if unit != "" && unit != "millis" && unit != "micros" && unit != "nanos" {
+        fail std.meta.Refused { field: f.name.clone(), reason: "unit is \"millis\", \"micros\" or \"nanos\", not \"$unit\"" }
+    }
+    if unit != "" && !timed {
+        fail std.meta.Refused { field: f.name.clone(), reason: "unit is for timestamp and time of day fields" }
+    }
+    if precision == 0 && unit == "" {
+        return quote { $(u.field_schema)::<$(f.ty)>($name) }
+    }
+    let p = std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value: precision })
+    let sc = std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value: scale })
+    quote { $(u.logical_field_schema)::<$(f.ty)>($name, $p, $sc, $unit) }
 }

@@ -38,6 +38,7 @@ priv fn kind_of(n: Node) -> str {
         .Array { .. } => "array"
         .Map { .. } => "map"
         .Union { .. } => "union"
+        .Logical { kind, .. } => kind.name()
     }
 }
 
@@ -63,6 +64,17 @@ priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>,
         fail AvroError { reason: "${where_(path)}: no branch of the reader's union reads the writer's ${kind_of(wn)}" }
     }
     match (rn, wn) {
+        (.Logical { kind: rk, .. }, .Logical { kind: wk, .. }) => {
+            let same = match (rk, wk) {
+                (.Date, .Date) | (.Time { .. }, .Time { .. }) | (.Uuid, .Uuid) | (.Decimal { .. }, .Decimal { .. }) => true
+                (.Timestamp { local: a, .. }, .Timestamp { local: b, .. }) => a == b
+                _ => false
+            }
+            if !same { fail AvroError { reason: "${where_(path)}: the writer's ${wk.name()} doesn't read as the reader's ${rk.name()}" } }
+            // Units, scales and bases (int or long, string or fixed) may differ: reading converts.
+        }
+        (.Logical { kind, .. }, other) => fail AvroError { reason: "${where_(path)}: the writer's ${kind_of(other)} doesn't read as the reader's ${kind.name()}" }
+        (other, .Logical { kind, .. }) => fail AvroError { reason: "${where_(path)}: the writer's ${kind.name()} doesn't read as the reader's ${kind_of(other)}" }
         (.Record { fields: rf, .. }, .Record { fields: wf, .. }) => {
             for f in rf {
                 let inner = if path == "" { f.name.clone() } else { "$path.${f.name}" }

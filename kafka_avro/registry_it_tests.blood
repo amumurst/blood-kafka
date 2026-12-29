@@ -89,3 +89,39 @@ test "registry: produce with the old schema and the new, consume as the new, thr
         }
     }
 }
+
+@tag("it", "registry")
+test "registry: Avro keys and logical types through a real registry and broker" {
+    provide { std.sys.Host, kafka.Network.Live } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let servers = it_var("KAFKA_IT_BOOTSTRAP")?
+        let topic = "it-avro-keys-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            defer c.close()
+            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
+            let invoices: AvroKeyTopic<InvoiceKey, Invoice> = AvroKeyTopic { name: topic.clone() }
+            let w = invoices.writer()?
+            let issued = std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
+            let _ = c.produce(kafka.ProduceConfig {}, [w.record(invoice_key(), Invoice { issued, total: avro.Decimal { unscaled: 129900, scale: 2 } })?])?
+            let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+            consumer.assign(mut c, topic, .Some([0]), .Earliest)?
+            let seen: Vec<str> = []
+            let tries: u64 = 0
+            while seen.len() < 1 && tries < 20 {
+                for r in consumer.poll(mut c)? {
+                    match invoices.decode(r)? {
+                        .Ok(t) => if t.key is .Some(k) && t.value is .Some(v) {
+                            seen.push("${k.country}-${k.number}: ${v.issued == issued} ${v.total.unscaled}/${v.total.scale}")
+                        }
+                        .Err(bad) => seen.push(bad.show())
+                    }
+                }
+                tries += 1
+            }
+            let want: Vec<str> = ["no-42: true 129900/2"]
+            assert seen == want
+        }
+    }
+}

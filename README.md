@@ -27,8 +27,8 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: logical types
-(timestamps, decimals, UUIDs), Avro keys, aliases, and field defaults other than `null`.
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: aliases, field
+defaults other than `null`, and `.avsc` files (see "To look into" below).
 
 ## Consuming in a group
 
@@ -143,11 +143,60 @@ What the types and services enforce:
   registry for tests. Like a real one, it shares ids across subjects and refuses a version that isn't backward
   compatible with the subject's latest.
 
-`avro` also works on its own: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
+### Types
+
+| Blood | Avro |
+|---|---|
+| `bool`, `i32`, `i64`, `f32`, `f64`, `str` | `boolean`, `int`, `long`, `float`, `double`, `string` |
+| `avro.Bytes` | `bytes` (a `Vec<u8>` is an `array`, like any other `Vec`) |
+| `Option<T>` | `["null", T]`, default `null` |
+| `Vec<T>` | `array` |
+| a struct or payload-free enum with `@derive(avro.Avro)` | `record`, `enum` |
+| `std.time.Date` | `date` |
+| `std.time.Timestamp` | `timestamp-millis`; `@avro.Avro(unit: "micros")` or `"nanos"` for others |
+| `std.time.DateTime` | `local-timestamp-millis` (no time zone); `unit` as above |
+| `std.time.TimeOfDay` | `time-millis`; `unit: "micros"` for `time-micros` |
+| `std.Uuid` | `uuid` on a `string` (a `fixed` of 16 reads too) |
+| `avro.Decimal` | `decimal` on `bytes` (a `fixed` reads too); the field must say `@avro.Avro(precision: 10, scale: 2)` |
+
+The derive checks the attributes at compile time: a decimal field without a precision, a `unit` on a field that
+isn't a time, or an unknown unit is a compile error.
+
+Unlike plain Avro, units are converted when reading. Data written as `timestamp-micros` and read by a
+`timestamp-millis` field gives the right instant, not a time 1000 times too far away. A decimal written at
+another scale keeps its value, and writing rescales to the schema's scale but refuses to round. A plain `long` and a
+timestamp don't read as each other, and `check_reads` says so. `avro.Decimal` holds an `i64` unscaled value, so 18
+digits at most.
+
+### Avro keys
+
+`AvroKeyTopic<K, V>` makes keys Avro too, registered under `<topic>-key`:
+
+```blood
+let invoices: kafka.avro.AvroKeyTopic<InvoiceKey, Invoice> = kafka.avro.AvroKeyTopic { name: "invoices" }
+let w = invoices.writer()?                        // registers invoices-key and invoices-value
+```
+
+A framed key holds its schema id, and Kafka partitions and compacts by the key's bytes. So a new version of the key
+schema sends the same key to another partition, and compaction no longer sees old and new records as the same key.
+Change a key schema only together with a new topic. Plain keys (`str` and the other `kafka.format` types) stay
+with `AvroTopic<K, V>`.
+
+### On its own
+
+`avro` also works without Kafka: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
 `Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, and `avro.Value`
-for data without a Blood type. Types map as `bool`, `i32`/`i64`, `f32`/`f64`, `str`, `avro.Bytes` (`bytes`),
-`Option<T>`, `Vec<T>` (`array`), records and enums. Values go through `avro.Value` on the way to bytes, which costs an
-allocation per field. Writing straight from the type would be faster.
+for data without a Blood type. Values go through `avro.Value` on the way to bytes, which costs an allocation per
+field. Writing straight from the type would be faster.
+
+### To look into
+
+- **Generating to and from `.avsc` files.** Out: write `T.avro_schema().json()` for every derived type into
+  `.avsc` files at build time, so other teams and tools get the schema without running the code. In: generate Blood
+  types from `.avsc` files. That would be a generator written in Blood, or a deriver that reads a schema file. That
+  way a schema owned elsewhere (a shared repo, the registry) becomes a type here, and a mismatch shows up at compile
+  time.
+- Aliases (renaming a field or type across versions) and field defaults other than `null`.
 
 ## Transactions
 
@@ -329,6 +378,7 @@ checked against what Java actually writes. The scripts in `tools/java-reference/
 scala tools/java-reference/records.scala    # murmur2 and record batches for every codec
 scala tools/java-reference/messages.scala   # protocol requests and responses
 scala tools/java-reference/avro.scala       # Avro binary and canonical form (Apache Avro 1.12)
+scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
 ```
 
 `read-ours.scala` goes the other way: it decodes batches this library wrote (`ours.txt`, one `BATCH <codec> <hex>` per

@@ -153,3 +153,49 @@ test "end to end: a producer on the old schema, a group consumer on the new one,
         assert committed == .Committed
     }
 }
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.InvoiceKey")
+pub struct InvoiceKey {
+    pub country: str
+    pub number: i64
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Invoice")
+pub struct Invoice {
+    pub issued: std.time.Timestamp
+    @avro.Avro(precision: 10, scale: 2)
+    pub total: avro.Decimal
+}
+
+priv fn invoice_key() -> InvoiceKey {
+    InvoiceKey { country: "no", number: 42 }
+}
+
+test "avro keys: both parts register and are framed; keys decode back, tombstones too" {
+    provide { Registry.Memory } {
+        let invoices: AvroKeyTopic<InvoiceKey, Invoice> = AvroKeyTopic { name: "invoices" }
+        let w = invoices.writer()?
+        assert w.key_schema_id() != w.value_schema_id()
+        let r = w.record(invoice_key(), Invoice { issued: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, total: avro.Decimal { unscaled: 129900, scale: 2 } })?
+        let key_bytes = r.key ?? []
+        assert frame_id(key_bytes)? == w.key_schema_id()
+        let got = invoices.decode(consumed("invoices", r.key, r.value))?
+        let .Ok(t) = got else { assert false; return }
+        let .Some(k) = t.key else { assert false; return }
+        assert k.country == "no" && k.number == 42
+        let .Some(v) = t.value else { assert false; return }
+        assert v.issued.ns == 1_700_000_000_000_000_000 && v.total == avro.Decimal { unscaled: 129900, scale: 2 }
+
+        let gone = w.tombstone(invoice_key())?
+        assert gone.key == r.key && gone.value == .None
+        let dead = invoices.decode(consumed("invoices", gone.key, gone.value))?
+        assert dead is .Ok
+
+        // A plain string key, as a StringSerializer would write it, isn't a registry frame.
+        let raw = invoices.decode(consumed("invoices", .Some(std.bytes.of_str("no-42")), r.value))?
+        let .Err(bad) = raw else { assert false; return }
+        assert bad.part == .Key && bad.error.reason == "not schema registry framed: the first byte is 110, not 0"
+    }
+}
