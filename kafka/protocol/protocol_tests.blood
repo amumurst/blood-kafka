@@ -14,7 +14,7 @@ test "ApiVersions v3 response decodes" {
     assert r.apis.len() == 2
     assert r.range(3) == .Some(ApiVersionRange { key: 3, min: 0, max: 12 })
     let agreed = r.negotiate()
-    assert agreed.get<MetadataApi>()?.number() == 9
+    assert agreed.get<MetadataApi>()?.number() == 10
     assert agreed.get<ProduceApi>()?.number() == 9
     assert (try agreed.get<FetchApi>()) is .Err(_)
 }

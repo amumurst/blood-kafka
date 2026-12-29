@@ -83,6 +83,12 @@ fn corpus_seeds() -> Vec<CorpusSeeds> {
         CorpusSeeds { api: INCREMENTAL_ALTER_CONFIGS, request: false, first: 0, vectors: java_incremental_alter_configs_resp() },
         CorpusSeeds { api: OFFSET_DELETE, request: true, first: 0, vectors: java_offset_delete_req() },
         CorpusSeeds { api: OFFSET_DELETE, request: false, first: 0, vectors: java_offset_delete_resp() },
+        CorpusSeeds { api: CONSUMER_GROUP_HEARTBEAT, request: true, first: 1, vectors: java_consumer_group_heartbeat_req() },
+        CorpusSeeds { api: CONSUMER_GROUP_HEARTBEAT, request: true, first: 1, vectors: java_consumer_group_heartbeat_join_req() },
+        CorpusSeeds { api: CONSUMER_GROUP_HEARTBEAT, request: false, first: 1, vectors: java_consumer_group_heartbeat_resp() },
+        CorpusSeeds { api: CONSUMER_GROUP_HEARTBEAT, request: false, first: 1, vectors: java_consumer_group_heartbeat_fenced_resp() },
+        CorpusSeeds { api: CONSUMER_GROUP_DESCRIBE, request: true, first: 0, vectors: java_consumer_group_describe_req() },
+        CorpusSeeds { api: CONSUMER_GROUP_DESCRIBE, request: false, first: 0, vectors: java_consumer_group_describe_resp() },
     ]
 }
 
@@ -318,6 +324,15 @@ fn request_holds(key: i16, n: i16, body: [u8]) -> bool {
         let d2 = kafka.wire.Decoder.new(b1)
         let again = try decode_txn_offset_commit_request(mut d2, ver(n))
         return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_txn_offset_commit_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == CONSUMER_GROUP_DESCRIBE.key {
+        let _ = try decode_consumer_group_describe_request(mut d, ver(n))
+    } else if key == CONSUMER_GROUP_HEARTBEAT.key {
+        let r = try decode_consumer_group_heartbeat_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_consumer_group_heartbeat_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_consumer_group_heartbeat_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_consumer_group_heartbeat_request(hdr(n, 7), r2))), .Err(_) => .None })
     } else if key == CREATE_TOPICS.key {
         let r = try decode_create_topics_request(mut d, ver(n))
         let .Ok(req) = r else { return true }
@@ -349,6 +364,24 @@ fn response_holds(key: i16, n: i16, body: [u8]) -> bool {
         let d2 = kafka.wire.Decoder.new(b1)
         let again = try decode_api_versions_response(mut d2, v)
         return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_api_versions_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == CONSUMER_GROUP_HEARTBEAT.key {
+        let v = ver<ConsumerGroupHeartbeatApi>(n)
+        let r = try decode_consumer_group_heartbeat_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_consumer_group_heartbeat_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_consumer_group_heartbeat_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_consumer_group_heartbeat_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == CONSUMER_GROUP_DESCRIBE.key {
+        let v = ver<ConsumerGroupDescribeApi>(n)
+        let r = try decode_consumer_group_describe_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_consumer_group_describe_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_consumer_group_describe_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_consumer_group_describe_response(v, 7, y), v)), .Err(_) => .None })
     }
     if key == METADATA.key {
         let v = ver<MetadataApi>(n)

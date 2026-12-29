@@ -58,19 +58,19 @@ test "server: ApiVersions response round trip" {
 
 test "server: Metadata request decodes" {
     let topics: Vec<str> = ["orders", "users"]
-    let body = frame_body(encode_metadata_request(hdr(9, 8), .Some(topics), true))?
+    let body = frame_body(encode_metadata_request(hdr(10, 8), .Some(topics), true))?
     let d = kafka.wire.Decoder.new(body)
     assert check_header(decode_request_header(mut d)?, METADATA, 8)
-    let r = decode_metadata_request(mut d, ver(9))?
+    let r = decode_metadata_request(mut d, ver(10))?
     assert d.is_empty()
     assert r.allow_auto_topic_creation
     let want: Vec<str> = ["orders", "users"]
     assert r.topics == .Some(want)
 
-    let all = frame_body(encode_metadata_request(hdr(9, 9), .None, false))?
+    let all = frame_body(encode_metadata_request(hdr(10, 9), .None, false))?
     let d2 = kafka.wire.Decoder.new(all)
     let _ = decode_request_header(mut d2)?
-    let r2 = decode_metadata_request(mut d2, ver(9))?
+    let r2 = decode_metadata_request(mut d2, ver(10))?
     assert d2.is_empty()
     assert r2.topics.is_none()
     assert !r2.allow_auto_topic_creation
@@ -251,10 +251,10 @@ test "server: OffsetCommit round trip" {
     ]
     let topics: Vec<OffsetCommitTopic> = [OffsetCommitTopic { topic: "orders", partitions: parts }]
     let creq = OffsetCommitRequest { group_id: "my-group", generation_id: 3, member_id: "m-1", group_instance_id: .Some("i-1"), topics }
-    let body = frame_body(encode_offset_commit_request(hdr(8, 17), creq))?
+    let body = frame_body(encode_offset_commit_request(hdr(9, 17), creq))?
     let d = kafka.wire.Decoder.new(body)
     assert check_header(decode_request_header(mut d)?, OFFSET_COMMIT, 17)
-    let req = decode_offset_commit_request(mut d, ver(8))?
+    let req = decode_offset_commit_request(mut d, ver(9))?
     assert d.is_empty()
     assert req.group_id == "my-group"
     assert req.generation_id == 3

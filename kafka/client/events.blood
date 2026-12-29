@@ -304,6 +304,9 @@ pub layer Kafka.Observed: Kafka needs { Kafka, Events } {
     fn take_events() -> Vec<Event> {
         Kafka.take_events()
     }
+    fn random() -> u64 {
+        Kafka.random()
+    }
     fn event(e: Event) {
         Events.emit(e)
     }

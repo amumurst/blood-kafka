@@ -1,4 +1,4 @@
-/// Committed group offsets: OffsetCommit v6 to v8 and OffsetFetch v5 to v6.
+/// Committed group offsets: OffsetCommit v6 to v9 (v9 is v8 again, the first a consumer-protocol member may use) and OffsetFetch v5 to v6.
 namespace kafka.protocol
 
 pub struct OffsetCommitPartition {

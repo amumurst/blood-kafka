@@ -1381,6 +1381,10 @@ priv fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err:
     let topics: Vec<kafka.protocol.TopicMetadata> = []
     for name in names {
         let parts: Vec<kafka.protocol.PartitionMetadata> = []
+        let topic_id: [u8; 16] = match s.topic_view(name) {
+            .Some(t) if err.is_none() => t.id
+            _ => kafka.protocol.NO_TOPIC_ID
+        }
         let code: Option<kafka.protocol.ErrorCode> = match s.topic_view(name) {
             .Some(_) if err.is_some() => err
             .Some(t) => {
@@ -1393,7 +1397,7 @@ priv fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err:
             }
             .None => .Some(.UnknownTopicOrPartition)
         }
-        topics.push(kafka.protocol.TopicMetadata { error: code, name: name.clone(), is_internal: name == "__consumer_offsets" || name == "__transaction_state", partitions: parts })
+        topics.push(kafka.protocol.TopicMetadata { error: code, name: name.clone(), topic_id, is_internal: name == "__consumer_offsets" || name == "__transaction_state", partitions: parts })
     }
     let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: n, host: MEMORY_HOST, port: memory_port(n).to_i32(), rack: s.racks.lookup(n) } for n in s.nodes]
     kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }

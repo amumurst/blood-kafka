@@ -1,4 +1,4 @@
-/// Metadata (key 3), v7 to v9: brokers, and the partitions and leaders of topics.
+/// Metadata (key 3), v7 to v10: brokers, and the partitions, leaders and ids of topics.
 namespace kafka.protocol
 
 /// A broker node id, as metadata and FindCoordinator name brokers. Its own type, so that it can't be
@@ -49,6 +49,8 @@ pub struct PartitionMetadata {
 pub struct TopicMetadata {
     pub error: Option<ErrorCode>
     pub name: str
+    /// The topic id (KIP-516), from v10 on; all zeros before.
+    pub topic_id: [u8; 16] = NO_TOPIC_ID
     pub is_internal: bool
     pub partitions: Vec<PartitionMetadata>
 }
@@ -69,6 +71,9 @@ pub fn encode_metadata_request(h: Header<MetadataApi>, topics: Option<Vec<str>>,
         .Some(names) => {
             e.count(names.len())
             for n in names {
+                if v >= 10 {
+                    e.uuid(NO_TOPIC_ID)
+                }
                 e.str(n)
                 e.tags()
             }
@@ -111,6 +116,7 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
     for _ in 0..(d.count()? ?? 0) {
         let error = read_error(mut d)?
         let name = d.str()?
+        let topic_id: [u8; 16] = if v.number >= 10 { d.uuid()? } else { NO_TOPIC_ID }
         let is_internal = d.bool()?
         let partitions: Vec<PartitionMetadata> = []
         for _ in 0..(d.count()? ?? 0) {
@@ -128,7 +134,7 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
             let _topic_authorized_operations = d.i32()?
         }
         d.tags()?
-        topics.push(TopicMetadata { error, name, is_internal, partitions })
+        topics.push(TopicMetadata { error, name, topic_id, is_internal, partitions })
     }
     if v.number >= 8 {
         let _cluster_authorized_operations = d.i32()?
@@ -136,3 +142,6 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
     d.tags()?
     MetadataResponse { throttle_time_ms, brokers, cluster_id, controller_id, topics }
 }
+
+/// The null topic id: a topic id field that names no topic (before Metadata v10, or a lookup by name).
+pub const NO_TOPIC_ID: [u8; 16] = [0; 16]

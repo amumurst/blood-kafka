@@ -25,8 +25,8 @@ pub const NEVER_FLEXIBLE: i16 = std.i16.MAX
 pub const PRODUCE: Api = Api { key: 0, min: 7, max: 9, first_flexible: 9 }
 pub const FETCH: Api = Api { key: 1, min: 10, max: 12, first_flexible: 12 }
 pub const LIST_OFFSETS: Api = Api { key: 2, min: 4, max: 6, first_flexible: 6 }
-pub const METADATA: Api = Api { key: 3, min: 7, max: 9, first_flexible: 9 }
-pub const OFFSET_COMMIT: Api = Api { key: 8, min: 6, max: 8, first_flexible: 8 }
+pub const METADATA: Api = Api { key: 3, min: 7, max: 10, first_flexible: 9 }
+pub const OFFSET_COMMIT: Api = Api { key: 8, min: 6, max: 9, first_flexible: 8 }
 pub const OFFSET_FETCH: Api = Api { key: 9, min: 5, max: 6, first_flexible: 6 }
 pub const FIND_COORDINATOR: Api = Api { key: 10, min: 2, max: 3, first_flexible: 3 }
 pub const JOIN_GROUP: Api = Api { key: 11, min: 3, max: 6, first_flexible: 6 }
@@ -55,6 +55,10 @@ pub const DELETE_GROUPS: Api = Api { key: 42, min: 1, max: 2, first_flexible: 2 
 pub const INCREMENTAL_ALTER_CONFIGS: Api = Api { key: 44, min: 0, max: 1, first_flexible: 1 }
 /// Kafka 2.4 and newer; older brokers don't offer it at all.
 pub const OFFSET_DELETE: Api = Api { key: 47, min: 0, max: 0, first_flexible: NEVER_FLEXIBLE }
+// The consumer group protocol (KIP-848) is new in Kafka 4.0: these two exist only on 4.0 and newer.
+// ConsumerGroupHeartbeat v0 (the 3.x preview) had the coordinator pick member ids; v1 is the GA version.
+pub const CONSUMER_GROUP_HEARTBEAT: Api = Api { key: 68, min: 1, max: 1, first_flexible: 0 }
+pub const CONSUMER_GROUP_DESCRIBE: Api = Api { key: 69, min: 0, max: 1, first_flexible: 0 }
 
 /// One row of the API table: an API this client speaks and its name in the Kafka protocol guide.
 pub struct ApiRow {
@@ -63,7 +67,7 @@ pub struct ApiRow {
 }
 
 /// Every API this client speaks, in key order.
-pub const CLIENT_APIS: [ApiRow; 31] = [
+pub const CLIENT_APIS: [ApiRow; 33] = [
     ApiRow { api: PRODUCE, name: "Produce" },
     ApiRow { api: FETCH, name: "Fetch" },
     ApiRow { api: LIST_OFFSETS, name: "ListOffsets" },
@@ -95,6 +99,8 @@ pub const CLIENT_APIS: [ApiRow; 31] = [
     ApiRow { api: DELETE_GROUPS, name: "DeleteGroups" },
     ApiRow { api: INCREMENTAL_ALTER_CONFIGS, name: "IncrementalAlterConfigs" },
     ApiRow { api: OFFSET_DELETE, name: "OffsetDelete" },
+    ApiRow { api: CONSUMER_GROUP_HEARTBEAT, name: "ConsumerGroupHeartbeat" },
+    ApiRow { api: CONSUMER_GROUP_DESCRIBE, name: "ConsumerGroupDescribe" },
 ]
 
 /// The API with this key, if the client speaks it.
@@ -191,6 +197,9 @@ pub struct DeleteGroupsApi {}
 pub struct IncrementalAlterConfigsApi {}
 @derive(Copy)
 pub struct OffsetDeleteApi {}
+pub struct ConsumerGroupHeartbeatApi {}
+@derive(Copy)
+pub struct ConsumerGroupDescribeApi {}
 
 impl ApiKind for ProduceApi { fn api() -> Api { PRODUCE } }
 impl ApiKind for FetchApi { fn api() -> Api { FETCH } }
@@ -223,6 +232,8 @@ impl ApiKind for CreatePartitionsApi { fn api() -> Api { CREATE_PARTITIONS } }
 impl ApiKind for DeleteGroupsApi { fn api() -> Api { DELETE_GROUPS } }
 impl ApiKind for IncrementalAlterConfigsApi { fn api() -> Api { INCREMENTAL_ALTER_CONFIGS } }
 impl ApiKind for OffsetDeleteApi { fn api() -> Api { OFFSET_DELETE } }
+impl ApiKind for ConsumerGroupHeartbeatApi { fn api() -> Api { CONSUMER_GROUP_HEARTBEAT } }
+impl ApiKind for ConsumerGroupDescribeApi { fn api() -> Api { CONSUMER_GROUP_DESCRIBE } }
 
 /// A version of API `A` that both ends of a connection speak. Other packages can't build one: it
 /// comes from `Versions.get` (the client's side of a handshake), `RequestHeader.version` (the broker's

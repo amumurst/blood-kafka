@@ -1,0 +1,81 @@
+namespace kafka.protocol
+
+// The consumer group protocol's messages (KIP-848) against the Java client's vectors.
+
+/// The topic id the Java vectors use: bytes 1 to 16.
+fn java_topic_id() -> [u8; 16] {
+    let id: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        id[i] = (i + 1).to_u8()
+    }
+    id
+}
+
+test "ConsumerGroupHeartbeat v1 matches the Java client" {
+    let n = CONSUMER_GROUP_HEARTBEAT.max
+    let owned: Vec<TopicIdPartitions> = [TopicIdPartitions { topic_id: java_topic_id(), partitions: [0, 2] }]
+    let req = ConsumerGroupHeartbeatRequest {
+        group_id: "my-group", member_id: "m-1", member_epoch: 4, instance_id: .Some("i-1"), rack_id: .Some("rack-a"),
+        rebalance_timeout_ms: 300_000, subscribed_topic_names: .Some(["orders"]), subscribed_topic_regex: .Some("ord.*"),
+        server_assignor: .Some("uniform"), topic_partitions: .Some(owned),
+    }
+    let frame = encode_consumer_group_heartbeat_request(hdr(n, 7), req)
+    assert frame == java_at(java_consumer_group_heartbeat_req(), CONSUMER_GROUP_HEARTBEAT, n)
+    let d = request_body(frame, CONSUMER_GROUP_HEARTBEAT, n)?
+    let back = decode_consumer_group_heartbeat_request(mut d, ver(n))?
+    assert d.is_empty()
+    assert back.member_epoch == 4
+    assert back.subscribed_topic_regex == .Some("ord.*")
+    let parts = back.topic_partitions ?? []
+    assert parts.len() == 1 && parts[0].topic_id == java_topic_id() && parts[0].partitions == [0, 2]
+
+    // A join: everything that didn't change left null, owned partitions empty but present.
+    let join = ConsumerGroupHeartbeatRequest { group_id: "my-group", member_id: "m-1", member_epoch: JOIN_EPOCH, rebalance_timeout_ms: 300_000, subscribed_topic_names: .Some(["orders"]), topic_partitions: .Some([]) }
+    assert encode_consumer_group_heartbeat_request(hdr(n, 7), join) == java_at(java_consumer_group_heartbeat_join_req(), CONSUMER_GROUP_HEARTBEAT, n)
+
+    let body = java_at(java_consumer_group_heartbeat_resp(), CONSUMER_GROUP_HEARTBEAT, n)
+    let rd = kafka.wire.Decoder.new(body)
+    let r = decode_consumer_group_heartbeat_response(mut rd, ver(n))?
+    assert rd.is_empty()
+    assert r.error.is_none()
+    assert r.member_id == .Some("m-1")
+    assert r.member_epoch == 5
+    assert r.heartbeat_interval_ms == 5000
+    let a = r.assignment ?? []
+    assert a.len() == 1 && a[0].partitions == [1, 3]
+    assert response_body(encode_consumer_group_heartbeat_response(ver(n), 7, r), ver<ConsumerGroupHeartbeatApi>(n))? == body
+
+    let fenced = java_at(java_consumer_group_heartbeat_fenced_resp(), CONSUMER_GROUP_HEARTBEAT, n)
+    let fd = kafka.wire.Decoder.new(fenced)
+    let f = decode_consumer_group_heartbeat_response(mut fd, ver(n))?
+    assert fd.is_empty()
+    assert f.error == .Some(.FencedMemberEpoch)
+    assert f.error_message == .Some("fenced")
+    assert f.assignment.is_none()
+    assert response_body(encode_consumer_group_heartbeat_response(ver(n), 7, f), ver<ConsumerGroupHeartbeatApi>(n))? == fenced
+}
+
+test "ConsumerGroupDescribe v0 to v1 match the Java client" {
+    for n in CONSUMER_GROUP_DESCRIBE.min..=CONSUMER_GROUP_DESCRIBE.max {
+        let frame = encode_consumer_group_describe_request(hdr(n, 7), ["my-group"], false)
+        assert frame == java_at(java_consumer_group_describe_req(), CONSUMER_GROUP_DESCRIBE, n)
+        let d = request_body(frame, CONSUMER_GROUP_DESCRIBE, n)?
+        let back = decode_consumer_group_describe_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.group_ids == ["my-group"]
+
+        let body = java_at(java_consumer_group_describe_resp(), CONSUMER_GROUP_DESCRIBE, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let groups = decode_consumer_group_describe_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert groups.len() == 1
+        assert groups[0].group_state == "Reconciling"
+        assert groups[0].assignor_name == "uniform"
+        let m = groups[0].members[0]
+        assert m.rack_id == .Some("rack-a")
+        assert m.assignment[0].topic == "orders" && m.assignment[0].partitions == [0, 1]
+        assert m.target_assignment[0].partitions == [1]
+        assert m.member_type == (if n >= 1 { 1 } else { -1 })
+        assert response_body(encode_consumer_group_describe_response(ver(n), 7, groups), ver<ConsumerGroupDescribeApi>(n))? == body
+    }
+}

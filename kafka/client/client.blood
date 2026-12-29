@@ -83,6 +83,8 @@ pub struct PartitionInfo {
 /// A topic in the cluster metadata, with its partitions, as `Kafka.topic` and `list_topics` give it.
 pub struct TopicInfo {
     pub name: str
+    /// The topic id (KIP-516): all zeros from brokers older than Kafka 2.8, which don't send it.
+    pub topic_id: [u8; 16] = kafka.protocol.NO_TOPIC_ID
     /// Sorted by partition number; index `i` is partition `i`.
     pub partitions: Vec<PartitionInfo>
 }
@@ -168,6 +170,9 @@ pub service Kafka {
     /// An event of the library code above the cluster (a rebalance, a transaction): `Kafka.Live` drops
     /// it, `Kafka.Observed` emits it.
     priv fn event(e: Event);
+    /// 64 random bits from the cluster's generator (seeded from `Network.entropy`), for ids the client
+    /// makes up itself, such as a consumer-protocol member id.
+    priv fn random() -> u64;
 }
 
 /// Where a request goes: a broker by node id, or one of the bootstrap servers (by position), which
@@ -377,6 +382,9 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
     }
     fn take_events() -> Vec<Event> {
         cell.with_mutex { c => std.mem.take(mut c.events) }
+    }
+    fn random() -> u64 {
+        cell.with_mutex { c => c.rng.next() }
     }
     fn event(e: Event) {
         let _ = e
@@ -864,7 +872,7 @@ priv fn Cluster.load_metadata(mut c: Cluster, move names: Option<Vec<str>>) -> V
             parts.push(PartitionInfo { partition: p.partition, leader: node_or_none(p.leader_id), leader_epoch: p.leader_epoch })
         }
         parts.sort_by { a, b => a.partition.cmp(b.partition) }
-        c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })
+        c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), topic_id: t.topic_id, partitions: parts })
     }
     if covers {
         c.refreshed_at = std.sys.Clock.now()

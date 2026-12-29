@@ -133,6 +133,9 @@ pub fn decode_metadata_request(mut d: kafka.wire.Decoder, v: Version<MetadataApi
     if d.count()? is .Some(n) {
         let names: Vec<str> = []
         for _ in 0..n {
+            if v.number >= 10 {
+                let _topic_id = d.uuid()?
+            }
             names.push(d.str()?)
             d.tags()?
         }
@@ -171,6 +174,9 @@ pub fn encode_metadata_response(v: Version<MetadataApi>, correlation_id: i32, r:
     for t in r.topics {
         write_error(mut e, t.error)
         e.str(t.name)
+        if v.number >= 10 {
+            e.uuid(t.topic_id)
+        }
         e.bool(t.is_internal)
         e.count(t.partitions.len())
         for p in t.partitions {
