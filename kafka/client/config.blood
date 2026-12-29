@@ -55,6 +55,18 @@ pub enum Sasl {
     Plain { username: str, password: std.Redacted<str> }
     /// SCRAM-SHA-256 or SCRAM-SHA-512; the broker's signature is checked too.
     Scram { mechanism: ScramMechanism, username: str, password: std.Redacted<str> }
+    /// `OAUTHBEARER` (KIP-255): a bearer token from `TokenSource`, which `Network.Tokens` hands to
+    /// each connection, sent with `extensions` (KIP-342; `[]` for none).
+    OAuthBearer { extensions: Vec<SaslExtension> }
+}
+
+/// The SASL mechanism name sent in SaslHandshake.
+pub fn Sasl.mechanism(s: Sasl) -> str {
+    match s {
+        .Plain { .. } => "PLAIN"
+        .Scram { mechanism, .. } => mechanism.name()
+        .OAuthBearer { .. } => "OAUTHBEARER"
+    }
 }
 
 /// How to reach one cluster: the bootstrap servers, timeouts, TLS and SASL, and retries. Give it to
@@ -98,8 +110,9 @@ pub struct ClientConfig {
 /// | `<prefix>_BOOTSTRAP_SERVERS` | `bootstrap` (required) |
 /// | `<prefix>_CLIENT_ID` | `client_id` |
 /// | `<prefix>_SECURITY_PROTOCOL` | `PLAINTEXT` (default), `SSL`, `SASL_PLAINTEXT` or `SASL_SSL` |
-/// | `<prefix>_SASL_MECHANISM` | `PLAIN` (default), `SCRAM-SHA-256` or `SCRAM-SHA-512` |
-/// | `<prefix>_SASL_USERNAME`, `<prefix>_SASL_PASSWORD` | required with `SASL_*` |
+/// | `<prefix>_SASL_MECHANISM` | `PLAIN` (default), `SCRAM-SHA-256`, `SCRAM-SHA-512` or `OAUTHBEARER` |
+/// | `<prefix>_SASL_USERNAME`, `<prefix>_SASL_PASSWORD` | required with `SASL_*`, except for `OAUTHBEARER` |
+/// | `<prefix>_SASL_OAUTHBEARER_EXTENSIONS` | `key=value[,key=value...]`: SASL extensions sent with the token |
 /// | `<prefix>_SSL_CA_LOCATION` | a PEM file of trusted CAs; the system roots when unset |
 /// | `<prefix>_REQUEST_TIMEOUT_MS`, `<prefix>_CONNECT_TIMEOUT_MS` | timeouts in milliseconds |
 ///
@@ -135,9 +148,13 @@ pub fn ClientConfig.from_env(prefix: str) -> ClientConfig needs { std.sys.Env, s
         config.tls = .Some(TlsConfig { roots })
     }
     if use_sasl {
+        let mechanism = std.sys.Env.var_non_empty("${prefix}_SASL_MECHANISM") ?? "PLAIN"
+        if mechanism == "OAUTHBEARER" {
+            config.sasl = .Some(.OAuthBearer { extensions: env_extensions(prefix)? })
+            return config
+        }
         let username = required_env(prefix, "SASL_USERNAME")?
         let password = std.Redacted.new(required_env(prefix, "SASL_PASSWORD")?)
-        let mechanism = std.sys.Env.var_non_empty("${prefix}_SASL_MECHANISM") ?? "PLAIN"
         let sasl: Sasl = if mechanism == "PLAIN" {
             .Plain { username, password }
         } else if mechanism == "SCRAM-SHA-256" {
@@ -145,11 +162,28 @@ pub fn ClientConfig.from_env(prefix: str) -> ClientConfig needs { std.sys.Env, s
         } else if mechanism == "SCRAM-SHA-512" {
             .Scram { mechanism: .Sha512, username, password }
         } else {
-            fail ConfigError { reason: "${prefix}_SASL_MECHANISM is `$mechanism`; use PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512." }
+            fail ConfigError { reason: "${prefix}_SASL_MECHANISM is `$mechanism`; use PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER." }
         }
         config.sasl = .Some(sasl)
     }
     config
+}
+
+/// `<prefix>_SASL_OAUTHBEARER_EXTENSIONS` as SASL extensions: `key=value[,key=value...]`, as in
+/// librdkafka's `sasl.oauthbearer.extensions`. Unset: none.
+priv fn env_extensions(prefix: str) -> Vec<SaslExtension> needs { std.sys.Env } fails { ConfigError } {
+    let out: Vec<SaslExtension> = []
+    let .Some(v) = std.sys.Env.var_non_empty("${prefix}_SASL_OAUTHBEARER_EXTENSIONS") else { return out }
+    for part in v.split(",") {
+        let s = part.trim()
+        let eq = s.find("=") ?? s.len()
+        if eq == s.len() {
+            fail ConfigError { reason: "${prefix}_SASL_OAUTHBEARER_EXTENSIONS has `$s`, not key=value." }
+        }
+        out.push(SaslExtension { key: s[0..eq].clone(), value: s[eq + 1..s.len()].clone() })
+    }
+    check_extensions(out)?
+    out
 }
 
 priv fn required_env(prefix: str, name: str) -> str needs { std.sys.Env } fails { ConfigError } {

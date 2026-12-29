@@ -24,6 +24,10 @@ pub enum ClientError {
     /// SASL failed: the broker refused the mechanism or the credentials, or the SCRAM server signature
     /// didn't check out.
     Auth { reason: str }
+    /// SASL/OAUTHBEARER: the broker refused the token (RFC 7628 §3.2.2). `status` says why
+    /// (`invalid_token`, `insufficient_scope`, ...), `scope` what the broker requires, and
+    /// `openid_configuration` where the provider's configuration is, when the broker says.
+    TokenRejected { status: str, scope: Option<str>, openid_configuration: Option<str> }
     /// A record that can never be sent: as a batch of one it is `size` bytes, more than `limit`, the
     /// producer's `max_request_size`.
     RecordTooLarge { size: u64, limit: u64 }
@@ -43,6 +47,11 @@ pub fn ClientError.show(e: ClientError) -> str {
         .UnknownTopic { topic } => "unknown topic $topic"
         .Unsupported { error } => error.show()
         .Auth { reason } => "authentication failed: $reason"
+        .TokenRejected { status, scope, openid_configuration } => {
+            let needs = if scope is .Some(s) { ", the broker requires scope `$s`" } else { "" }
+            let config = if openid_configuration is .Some(u) { " (provider configuration: $u)" } else { "" }
+            "the broker refused the OAUTHBEARER token: $status$needs$config"
+        }
         .RecordTooLarge { size, limit } => "a record of $size bytes (as a batch of one) is larger than the producer's max_request_size of $limit bytes"
     }
 }
@@ -53,7 +62,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
         .Connection { .. } => true
         .Broker { error, .. } => error.is_retriable()
         .UnknownTopic { .. } => true
-        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } | .RecordTooLarge { .. } => false
+        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } | .TokenRejected { .. } | .RecordTooLarge { .. } => false
     }
 }
 
@@ -361,6 +370,9 @@ priv fn sleep_until(wait: u64, deadline: u64) needs { std.sys.Clock } {
 /// Connects to the first reachable bootstrap server and loads the broker list.
 priv fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network, std.sys.Clock } fails { ClientError } {
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
+    if config.sasl is .Some(Sasl.OAuthBearer { extensions }) {
+        try { check_extensions(extensions)? } catch { e => fail ClientError.Config { error: e } }
+    }
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
     let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new(), refreshed_at: 0, reconnects: Map.new(), observed: false, events: [] }
@@ -774,8 +786,46 @@ priv fn Cluster.drop_connections_to_removed_brokers(mut c: Cluster) needs { Netw
     }
 }
 
-/// Takes the connection for `target` out of the pool, opening one if there is none.
+/// Takes the connection for `target` out of the pool, opening one if there is none, and authenticates
+/// it again first if its SASL session is about to end (see `Cluster.reauthenticate_if_due`).
 priv fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
+    let conn = c.take_pooled(target)?
+    c.reauthenticate_if_due(move conn)?
+}
+
+/// The `Clock.now` reading at which a connection whose broker gave it a session of `session_ms`
+/// (KIP-368) authenticates again: after 85% of the session, as early as the Java client does; 0 (never)
+/// for a session without an end.
+priv fn reauth_deadline(now: u64, session_ms: i64) -> u64 {
+    if session_ms <= 0 {
+        return 0
+    }
+    now + session_ms.to_u64() * 850_000
+}
+
+/// Runs SASL again on `conn` (KIP-368) once its re-authentication deadline has passed, with a fresh
+/// token for OAUTHBEARER, so the broker doesn't close it when the session ends. A connection that fails
+/// to re-authenticate is closed, and the failure goes to the caller.
+priv fn Cluster.reauthenticate_if_due(mut c: Cluster, move conn: Link) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
+    if conn.reauth_at == 0 || std.sys.Clock.now() < conn.reauth_at {
+        return conn
+    }
+    conn.reauth_at = 0
+    if c.config.sasl is .Some(sasl) {
+        let r = try c.authenticate(mut conn, sasl)
+        if r is .Err(e) {
+            c.note_failure(conn.host, conn.port)
+            c.note_closed(conn, true)
+            Network.close(conn)
+            fail e
+        }
+        conn.reauth_at = reauth_deadline(std.sys.Clock.now(), conn.session_ms)
+    }
+    conn
+}
+
+/// Takes the connection for `target` out of the pool, opening one if there is none.
+priv fn Cluster.take_pooled(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
     match target {
         .Node(node) => {
             for i in 0..c.conns.len_linear() {
@@ -828,6 +878,7 @@ priv fn Cluster.open(mut c: Cluster, host: str, port: u16, node: Option<kafka.pr
         .Ok(_) => {
             let _ = c.reconnects.remove("$host:$port")
             c.note(.ConnectionOpened { broker: node, address: "$host:$port" })
+            conn.reauth_at = reauth_deadline(std.sys.Clock.now(), conn.session_ms)
             conn
         }
         .Err(e) => {
@@ -877,9 +928,11 @@ priv fn Cluster.ask_versions(mut c: Cluster, mut conn: Link, v: kafka.protocol.V
 }
 
 priv fn Cluster.authenticate(mut c: Cluster, mut conn: Link, sasl: Sasl) needs { Network } fails { ClientError } {
-    let mechanism = match sasl {
-        .Plain { .. } => "PLAIN"
-        .Scram { mechanism, .. } => mechanism.name()
+    let mechanism = sasl.mechanism()
+    // The token first: without one there is nothing to send, so the broker isn't asked.
+    let token: Option<std.Redacted<str>> = match sasl {
+        .OAuthBearer { .. } => .Some(supplied_token()?)
+        .Plain { .. } | .Scram { .. } => .None
     }
     let v = version_on<kafka.protocol.SaslHandshakeApi>(conn, .None)?
     let reply = try { c.exchange_on(mut conn, v) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
@@ -909,10 +962,34 @@ priv fn Cluster.authenticate(mut c: Cluster, mut conn: Link, sasl: Sasl) needs {
             let server_final = c.sasl_text(mut conn, std.bytes.of_str(last))?
             try { scram_verify_server_final(scram, server_final)? } catch { e => fail ClientError.Auth { reason: e.reason } }
         }
+        .OAuthBearer { extensions } => {
+            if token is .Some(t) {
+                c.oauth_bearer(mut conn, t.expose(), extensions)?
+            }
+        }
     }
 }
 
-/// One SaslAuthenticate round trip; the broker's reply bytes.
+/// SASL/OAUTHBEARER after the handshake: `token` in the initial response. A broker that refuses it
+/// answers with a JSON error instead of an empty reply; the client acknowledges it with %x01
+/// (RFC 7628 §3.2.3), the broker then fails the exchange, and the JSON becomes
+/// `ClientError.TokenRejected`.
+priv fn Cluster.oauth_bearer(mut c: Cluster, mut conn: Link, token: str, extensions: [SaslExtension]) needs { Network } fails { ClientError } {
+    let challenge = c.sasl_step(mut conn, oauth_initial_response(token, extensions).view_of())?
+    if challenge.is_empty() {
+        return
+    }
+    let refusal = oauth_refusal(challenge)
+    // The broker answers the %x01 with SASL_AUTHENTICATION_FAILED and the same JSON, already parsed.
+    let ack = try c.sasl_step(mut conn, [1u8])
+    match ack {
+        .Ok(_) => fail ClientError.Auth { reason: "the broker refused the token (${refusal.show()}) but then accepted the exchange" }
+        .Err(_) => fail refusal
+    }
+}
+
+/// One SaslAuthenticate round trip; the broker's reply bytes. The session lifetime it gives (KIP-368)
+/// is kept on `conn`, for `Cluster.open` and `Cluster.reauthenticate_if_due`.
 priv fn Cluster.sasl_step(mut c: Cluster, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
     let v = version_on<kafka.protocol.SaslAuthenticateApi>(conn, .None)?
     let reply = try { c.exchange_on(mut conn, v) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
@@ -922,6 +999,7 @@ priv fn Cluster.sasl_step(mut c: Cluster, mut conn: Link, auth_bytes: [u8]) -> V
     if r.error is .Some(error) {
         fail ClientError.Auth { reason: r.error_message ?? error.name() }
     }
+    conn.session_ms = r.session_lifetime_ms
     r.auth_bytes
 }
 

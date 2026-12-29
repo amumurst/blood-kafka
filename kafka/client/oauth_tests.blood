@@ -1,0 +1,142 @@
+namespace kafka
+
+// SASL/OAUTHBEARER: the initial response against Kafka's own (tools/java-reference/oauth.scala),
+// extension and token checks, the broker's JSON refusal, from_env, and wiring against the memory broker.
+
+const UNSIGNED_JWT: str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSJ9."
+
+/// The bytes spelled by the hex digits in `s`.
+fn oauth_hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+test "oauth: the initial response is Kafka's, without extensions" {
+    let none: Vec<SaslExtension> = []
+    let ours = oauth_initial_response(UNSIGNED_JWT, none).into_vec()
+    assert ours == oauth_hex("6e2c2c01617574683d4265617265722065794a68624763694f694a756232356c496e302e65794a7a645749694f694a6862476c6a5a534a392e0101")
+}
+
+test "oauth: the initial response is Kafka's, with extensions in the order given" {
+    let extensions = [SaslExtension { key: "identityPoolId", value: "pool-2" }, SaslExtension { key: "logicalCluster", value: "lkc-1" }]
+    let ours = oauth_initial_response(UNSIGNED_JWT, extensions).into_vec()
+    assert ours == oauth_hex("6e2c2c01617574683d4265617265722065794a68624763694f694a756232356c496e302e65794a7a645749694f694a6862476c6a5a534a392e016964656e74697479506f6f6c49643d706f6f6c2d32016c6f676963616c436c75737465723d6c6b632d310101")
+}
+
+test "oauth: the initial response spelled out (RFC 7628 §3.1 with Kafka's empty authzid)" {
+    let ours = oauth_initial_response("t0k", [SaslExtension { key: "a", value: "b c" }])
+    assert std.text.from_utf8_lossy(ours.view_of()) == "n,,\u{1}auth=Bearer t0k\u{1}a=b c\u{1}\u{1}"
+}
+
+/// The reason of a failed extension check, or "" if it passed.
+fn extension_reason(extensions: [SaslExtension]) -> str {
+    let r = try check_extensions(extensions)
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.reason.clone()
+    }
+}
+
+test "oauth: extension keys are letters only and not auth; values are what Kafka accepts" {
+    assert extension_reason([SaslExtension { key: "logicalCluster", value: "lkc-1 x\t" }]) == ""
+    assert extension_reason([SaslExtension { key: "auth", value: "x" }]).contains("not `auth`")
+    assert extension_reason([SaslExtension { key: "pool_id", value: "x" }]).contains("letters only")
+    assert extension_reason([SaslExtension { key: "", value: "x" }]).contains("letters only")
+    assert extension_reason([SaslExtension { key: "k", value: "" }]).contains("characters Kafka refuses")
+    assert extension_reason([SaslExtension { key: "k", value: "a\u{1}b" }]).contains("characters Kafka refuses")
+    assert extension_reason([SaslExtension { key: "k", value: "blåbær" }]).contains("characters Kafka refuses")
+}
+
+test "oauth: a token must be a bearer token" {
+    assert (try check_token(UNSIGNED_JWT)).is_ok()
+    assert (try check_token("abc-._~+/==")).is_ok()
+    assert (try check_token("")) is .Err(ClientError.Auth { .. })
+    assert (try check_token("two words")) is .Err(ClientError.Auth { .. })
+    assert (try check_token("a\u{1}auth=Bearer b")) is .Err(ClientError.Auth { .. })
+}
+
+test "oauth: the broker's JSON refusal becomes TokenRejected" {
+    let full = oauth_refusal(std.bytes.of_str("{\"status\":\"insufficient_scope\", \"scope\":\"kafka\", \"openid-configuration\":\"https://idp.example/.well-known/openid-configuration\"}"))
+    assert full is ClientError.TokenRejected { status, scope, openid_configuration } && status == "insufficient_scope" && scope == .Some("kafka") && openid_configuration == .Some("https://idp.example/.well-known/openid-configuration")
+    assert full.show() == "the broker refused the OAUTHBEARER token: insufficient_scope, the broker requires scope `kafka` (provider configuration: https://idp.example/.well-known/openid-configuration)"
+    assert !full.is_retriable()
+    let bare = oauth_refusal(std.bytes.of_str("{\"status\":\"invalid_token\"}"))
+    assert bare is ClientError.TokenRejected { status, scope, openid_configuration } && status == "invalid_token" && scope.is_none() && openid_configuration.is_none()
+    assert bare.show() == "the broker refused the OAUTHBEARER token: invalid_token"
+    let text = oauth_refusal(std.bytes.of_str("go away"))
+    assert text is ClientError.Auth { reason } && reason == "the broker refused the token: go away"
+}
+
+test "oauth: re-authentication is due after 85% of the session, never without one" {
+    assert reauth_deadline(1_000, 0) == 0
+    assert reauth_deadline(1_000, -1) == 0
+    assert reauth_deadline(1_000, 10_000) == 1_000 + 8_500_000_000
+}
+
+test "config: from_env reads OAUTHBEARER without a user or password, and its extensions" {
+    let env = std.sys.EnvMap.from([
+        ("APP_BOOTSTRAP_SERVERS", "h:9093"),
+        ("APP_SECURITY_PROTOCOL", "SASL_PLAINTEXT"),
+        ("APP_SASL_MECHANISM", "OAUTHBEARER"),
+        ("APP_SASL_OAUTHBEARER_EXTENSIONS", "logicalCluster=lkc-1, identityPoolId=pool-2"),
+    ])?
+    provide { std.sys.Env.Fixed(env), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let config = ClientConfig.from_env("APP")?
+        let want = [SaslExtension { key: "logicalCluster", value: "lkc-1" }, SaslExtension { key: "identityPoolId", value: "pool-2" }]
+        assert config.sasl is .Some(Sasl.OAuthBearer { extensions }) && extensions == want
+    }
+    let bad = std.sys.EnvMap.from([
+        ("APP_BOOTSTRAP_SERVERS", "h:9093"),
+        ("APP_SECURITY_PROTOCOL", "SASL_PLAINTEXT"),
+        ("APP_SASL_MECHANISM", "OAUTHBEARER"),
+        ("APP_SASL_OAUTHBEARER_EXTENSIONS", "auth=x"),
+    ])?
+    provide { std.sys.Env.Fixed(bad), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let r = try ClientConfig.from_env("APP")
+        assert r is .Err(ConfigError { reason }) && reason.contains("not `auth`")
+    }
+}
+
+fn oauth_memory_config(move extensions: Vec<SaslExtension>) -> ClientConfig {
+    ClientConfig { bootstrap: memory_bootstrap(), sasl: .Some(.OAuthBearer { extensions }) }
+}
+
+test "memory: OAUTHBEARER without Network.Tokens fails to start with a configuration error" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        let r = connect_with(oauth_memory_config([]))
+        assert config_reason(r).contains("kafka.Network.Tokens")
+    }
+}
+
+test "memory: bad extensions fail Kafka.Live with a configuration error before connecting" {
+    provide { std.sys.Clock.Test, Network.Memory, TokenSource.Static(std.Redacted.new(UNSIGNED_JWT.clone())), Network.Tokens } {
+        let r = connect_with(oauth_memory_config([SaslExtension { key: "auth", value: "x" }]))
+        assert config_reason(r).contains("not `auth`")
+    }
+}
+
+/// A token source that never has a token, as one whose identity provider is down.
+layer TokenSource.Down: TokenSource {
+    fn token() -> std.Redacted<str> fails { TokenError } {
+        fail TokenError { reason: "the identity provider did not answer" }
+    }
+}
+
+test "memory: a TokenSource without a token, or with one that can't be sent, fails with Auth" {
+    provide { std.sys.Clock.Test, Network.Memory, TokenSource.Down, Network.Tokens } {
+        let r = connect_with(oauth_memory_config([]))
+        assert r is .Err(ClientError.Auth { reason }) && reason == "the TokenSource has no token: the identity provider did not answer"
+    }
+    provide { std.sys.Clock.Test, Network.Memory, TokenSource.Static(std.Redacted.new("not a token")), Network.Tokens } {
+        let r = connect_with(oauth_memory_config([]))
+        assert r is .Err(ClientError.Auth { reason }) && reason.contains("characters a bearer token can't have")
+    }
+}
+
+test "memory: Network.Tokens leaves connections without SASL alone" {
+    provide { std.sys.Clock.Test, Network.Memory, TokenSource.Down, Network.Tokens } {
+        let r = connect_with(ClientConfig { bootstrap: memory_bootstrap() })
+        assert r is .Ok(ids) && ids.len() >= 1
+    }
+}

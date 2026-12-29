@@ -19,6 +19,12 @@ pub linear struct Link {
     /// What the client and this broker agreed on in the handshake. Empty until then, so nothing but
     /// ApiVersions can be encoded for a link that hasn't been through it.
     priv versions: kafka.protocol.Versions = kafka.protocol.Versions.none()
+    /// The session lifetime the broker gave in the last SaslAuthenticate reply (KIP-368), in
+    /// milliseconds; 0 for none.
+    priv session_ms: i64 = 0
+    /// The `Clock.now` reading at which the client authenticates this connection again, before the
+    /// broker's session ends; 0 for never.
+    priv reauth_at: u64 = 0
 }
 
 /// How the client reaches brokers. Provide `Network.Live` for real brokers or `Network.Memory` for the
@@ -34,6 +40,11 @@ pub service Network {
     /// `n` unpredictable bytes, for SCRAM nonces and retry jitter. `Network.Live` reads the system's
     /// randomness; `Network.Memory` is deterministic.
     fn entropy(n: u64) -> Vec<u8> fails { ConnectionError };
+    /// The SASL/OAUTHBEARER token to authenticate a new connection, or to re-authenticate one, with.
+    /// `Network.Live` and `Network.Memory` have none; `Network.Tokens` takes it from a `TokenSource`.
+    priv fn oauth_token() -> Option<std.Redacted<str>> fails { TokenError } {
+        .None
+    }
 }
 
 /// The live connections of one `Network.Live`, by link id. A closed link leaves an empty slot that the

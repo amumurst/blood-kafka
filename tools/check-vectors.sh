@@ -8,7 +8,7 @@
 # - versions.scala and records.scala write their target files: the fresh files must equal the repo's.
 # - api-ranges.sh writes kafka/memory/kafka_versions.blood (the Kafka 2.1, 2.8, 3.9 and 4.0 profiles): likewise.
 # - avsc-pretty.scala prints avro_avsc/testdata/java/layout.txt: the output must equal it.
-# - messages.scala, avro.scala, avro-logical.scala and avro-resolve.scala print `name value` lines whose
+# - messages.scala, avro.scala, avro-logical.scala, avro-resolve.scala and oauth.scala print `name value` lines whose
 #   values were pasted into hand-written tests: every hex value must still appear in some test file.
 #   Other values (JSON, verdicts) are listed but not checked.
 set -uo pipefail
@@ -97,7 +97,7 @@ fi
 for main in msgs messages2 messages3 admin producerId txn; do
     run "messages-$main" messages.scala --main-class "$main" && check_printed "messages-$main"
 done
-for script in avro avro-logical avro-resolve; do
+for script in avro avro-logical avro-resolve oauth; do
     run "$script" "$script.scala" && check_printed "$script"
 done
 

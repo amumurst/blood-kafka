@@ -1,0 +1,134 @@
+/// SASL/OAUTHBEARER (KIP-255, RFC 7628): the client's initial response, SASL extensions (KIP-342),
+/// the broker's JSON error, and where tokens come from (`TokenSource`).
+namespace kafka
+
+/// A SASL extension (KIP-342) sent with the token, such as a logical cluster id a managed service
+/// wants: Java's `sasl.oauthbearer.extensions` callback, or librdkafka's `sasl.oauthbearer.extensions`.
+/// `key` is letters only (and not `auth`); `value` printable ASCII, spaces, tabs or line breaks.
+/// `Kafka.Live` checks both when it starts and fails with `ClientError.Config` otherwise.
+@derive(Eq)
+pub struct SaslExtension {
+    pub key: str
+    pub value: str
+}
+
+/// Why a `TokenSource` has no token, in a sentence. It reaches the caller as `ClientError.Auth`.
+pub struct TokenError {
+    pub reason: str
+}
+
+/// Where SASL/OAUTHBEARER tokens come from. The client asks for one for every new connection and
+/// every re-authentication (when the broker limits the session's lifetime, KIP-368), so a layer that
+/// fetches tokens should cache one until shortly before it expires. `TokenSource.Static` hands out a
+/// fixed token; write a layer of your own to fetch or refresh one (`docs/connecting.md` has one that
+/// reads a file a sidecar keeps fresh). Provide it with `Network.Tokens`, which hands the tokens to the connections.
+pub service TokenSource {
+    /// The token (a compact JWT, or whatever the broker's validator takes) to authenticate with now.
+    fn token() -> std.Redacted<str> fails { TokenError };
+}
+
+/// A fixed token, for tests, short-lived jobs and unsecured brokers. A connection opened or
+/// re-authenticated after it expired is refused by the broker (`ClientError.TokenRejected`).
+pub layer TokenSource.Static(move token: std.Redacted<str>): TokenSource {
+    fn token() -> std.Redacted<str> fails { TokenError } {
+        std.Redacted.new(token.expose().to_owned())
+    }
+}
+
+/// The network, handing new connections their SASL/OAUTHBEARER token from `TokenSource`. Provide it
+/// next to `Network.Live` (or `Network.Memory`) when `ClientConfig.sasl` is `Sasl.OAuthBearer`:
+/// `provide { std.sys.Host, kafka.Network.Live, kafka.TokenSource.Static(token), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
+/// Without it, `Kafka.Live` fails to start with `ClientError.Config`.
+pub layer Network.Tokens: Network needs { Network, TokenSource } {
+    fn oauth_token() -> Option<std.Redacted<str>> fails { TokenError } {
+        .Some(TokenSource.token()?)
+    }
+    ..
+}
+
+/// The broker's refusal of a token (RFC 7628 §3.2.2): what was wrong with it (`invalid_token`,
+/// `insufficient_scope`, ...), the scope it needs, and where to find the provider's configuration.
+@derive(std.Json)
+priv struct OAuthFailure {
+    status: str
+    scope: Option<str> = .None
+    @std.Json(rename: "openid-configuration") openid_configuration: Option<str> = .None
+}
+
+/// Whether `b` is an ASCII letter.
+priv fn is_letter(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Fails unless every extension has a key of letters only, other than `auth`, and a value Kafka's
+/// broker accepts (`[\x21-\x7E \t\r\n]+`).
+priv fn check_extensions(extensions: [SaslExtension]) fails { ConfigError } {
+    for x in extensions {
+        let key = std.bytes.of_str(x.key)
+        let letters = key.all { b => is_letter(b) }
+        if key.is_empty() || x.key == "auth" || !letters {
+            fail ConfigError { reason: "SASL extension key `${x.key}` must be letters only, and not `auth`." }
+        }
+        let value = std.bytes.of_str(x.value)
+        let printable = value.all { b => (b >= 0x21 && b <= 0x7e) || b == 32 || b == 9 || b == 13 || b == 10 }
+        if value.is_empty() || !printable {
+            fail ConfigError { reason: "SASL extension `${x.key}` has a value with characters Kafka refuses (or none)." }
+        }
+    }
+}
+
+/// The client's initial response (RFC 7628 §3.1) as Kafka writes it: the GS2 header `n,,`, then
+/// `auth=Bearer <token>` and each extension as `key=value`, each followed by %x01, and a final %x01.
+priv fn oauth_initial_response(token: str, extensions: [SaslExtension]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("n,,")
+    out.push_byte(1)
+    out.push_str("auth=Bearer ")
+    out.push_str(token)
+    for x in extensions {
+        out.push_byte(1)
+        out.push_str(x.key)
+        out.push_str("=")
+        out.push_str(x.value)
+    }
+    out.push_byte(1)
+    out.push_byte(1)
+    out
+}
+
+/// Fails unless `token` can go into the initial response: not empty, and only the characters of a
+/// bearer token (RFC 6750 §2.1, as Kafka's broker checks: letters, digits, `-._~+/`, trailing `=`).
+priv fn check_token(token: str) fails { ClientError } {
+    let bytes = std.bytes.of_str(token)
+    let allowed = bytes.all { b => is_letter(b) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 || b == 43 || b == 47 || b == 61 }
+    if bytes.is_empty() || !allowed {
+        fail ClientError.Auth { reason: "the TokenSource gave a token that is empty or has characters a bearer token can't have" }
+    }
+}
+
+/// The token for the connection being authenticated, from `Network.oauth_token`: `ClientError.Config`
+/// when no `Network.Tokens` is provided, `Auth` when the `TokenSource` has none or gives one that
+/// can't be sent.
+priv fn supplied_token() -> std.Redacted<str> needs { Network } fails { ClientError } {
+    let supplied = try { Network.oauth_token()? } catch {
+        e => fail ClientError.Auth { reason: "the TokenSource has no token: ${e.reason}" }
+    }
+    let .Some(token) = supplied else {
+        fail config_error("SASL/OAUTHBEARER takes its tokens from a kafka.TokenSource: provide one, and kafka.Network.Tokens next to the network layer.")
+    }
+    check_token(token.expose())?
+    token
+}
+
+/// The broker's challenge after a refused token, as a `ClientError`: `TokenRejected` with the
+/// fields of its JSON, or `Auth` with the text if it isn't that JSON.
+priv fn oauth_refusal(challenge: [u8]) -> ClientError {
+    let parsed = try std.json.decode_bytes<OAuthFailure>(challenge)
+    match move parsed {
+        .Ok(f) => ClientError.TokenRejected { status: f.status, scope: f.scope, openid_configuration: f.openid_configuration }
+        .Err(_) => {
+            let text = std.text.from_utf8_lossy(challenge)
+            ClientError.Auth { reason: "the broker refused the token: $text" }
+        }
+    }
+}
