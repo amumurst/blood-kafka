@@ -76,6 +76,15 @@ pub struct ClientConfig {
     pub retry_backoff: std.time.Duration = std.time.millis(100)
     /// `retry.backoff.max.ms`: each retry doubles the wait up to this, with jitter.
     pub retry_backoff_max: std.time.Duration = std.time.seconds(1)
+    /// `metadata.max.age.ms`: cached metadata older than this is loaded again before it is used, so new
+    /// partitions and moved leaders show up even when no error points at them.
+    pub metadata_max_age: std.time.Duration = std.time.seconds(300)
+    /// `reconnect.backoff.ms`: the wait before connecting again to a broker whose connection failed or
+    /// broke.
+    pub reconnect_backoff: std.time.Duration = std.time.millis(50)
+    /// `reconnect.backoff.max.ms`: each failure in a row doubles that wait up to this, moved up or down by
+    /// as much as a fifth at random. A successful connection starts it over.
+    pub reconnect_backoff_max: std.time.Duration = std.time.seconds(1)
 }
 
 /// A client configuration from environment variables named `<prefix>_<NAME>`:

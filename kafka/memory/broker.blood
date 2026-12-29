@@ -140,6 +140,12 @@ pub service MemoryControl {
     /// Sets the broker's `message.max.bytes` (default 1048588, as on Kafka): a batch bigger than `bytes`,
     /// its 12-byte log header included, is refused with MESSAGE_TOO_LARGE.
     fn max_message_bytes(bytes: u64);
+    /// Stops `node`: its open connections break, and new ones are refused until `start_node`.
+    fn stop_node(node: kafka.protocol.NodeId);
+    /// Starts a node `stop_node` stopped.
+    fn start_node(node: kafka.protocol.NodeId);
+    /// How many times a client tried to connect to `node`, refused attempts included.
+    fn connection_attempts(node: kafka.protocol.NodeId) -> u64;
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -330,6 +336,10 @@ priv struct MemState {
     muted: Map<u64, u64> = Map.new()
     /// Requests that arrived on a held link.
     early: u64 = 0
+    /// Nodes stopped with `MemoryControl.stop_node`: they refuse connections.
+    down: Vec<kafka.protocol.NodeId> = []
+    /// Connection attempts per node, refused ones included.
+    dials: Map<kafka.protocol.NodeId, u64> = Map.new()
 }
 
 /// The seed of the next `Network.entropy` draw.
@@ -640,6 +650,31 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
     fn max_message_bytes(bytes: u64) {
         state.with_mutex { s => s.max_message_bytes = bytes }
     }
+
+    fn stop_node(node: kafka.protocol.NodeId) {
+        state.with_mutex { s =>
+            if !s.down.contains(node) {
+                s.down.push(node)
+            }
+            let broken: Vec<u64> = []
+            for link in s.links.keys_view() {
+                if s.links.lookup(link) == .Some(node) {
+                    broken.push(link)
+                }
+            }
+            for link in broken {
+                s.closed.push(link)
+            }
+        }
+    }
+
+    fn start_node(node: kafka.protocol.NodeId) {
+        state.with_mutex { s => s.down.retain { n => n != node } }
+    }
+
+    fn connection_attempts(node: kafka.protocol.NodeId) -> u64 {
+        state.with_mutex { s => s.dials.lookup(node) ?? 0 }
+    }
 }
 
 /// Milliseconds as an `i64` for `std.time.millis`, saturating.
@@ -658,6 +693,10 @@ priv fn MemState.open_link(mut s: MemState, host: str, port: u16) -> Option<u64>
         }
     } else { .None }
     let .Some(node) = found else { return .None }
+    s.dials.insert(node, (s.dials.lookup(node) ?? 0) + 1)
+    if s.down.contains(node) {
+        return .None
+    }
     let id = s.next_link
     s.next_link += 1
     s.links.insert(id, node)
@@ -1161,7 +1200,7 @@ priv fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err:
             }
             .None => .Some(.UnknownTopicOrPartition)
         }
-        topics.push(kafka.protocol.TopicMetadata { error: code, name: name.clone(), is_internal: false, partitions: parts })
+        topics.push(kafka.protocol.TopicMetadata { error: code, name: name.clone(), is_internal: name == "__consumer_offsets" || name == "__transaction_state", partitions: parts })
     }
     let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: n, host: MEMORY_HOST, port: memory_port(n).to_i32(), rack: .None } for n in s.nodes]
     kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }

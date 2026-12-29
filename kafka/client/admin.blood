@@ -131,3 +131,12 @@ pub fn delete_topics(names: [str], timeout: std.time.Duration) needs { Kafka } f
         return
     }
 }
+
+/// Every topic in the cluster but the internal ones (`__consumer_offsets`, `__transaction_state`),
+/// sorted by name, with its partitions and their leaders: Java's `Admin.listTopics` followed by
+/// `describeTopics`. One Metadata request for all topics, whose answer also fills the metadata cache.
+pub fn list_topics() -> Vec<TopicInfo> needs { Kafka } fails { ClientError } {
+    let topics = Kafka.all_topics()?
+    topics.sort_by { a, b => a.name.cmp(b.name) }
+    topics
+}

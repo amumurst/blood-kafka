@@ -77,7 +77,8 @@ pub struct TopicInfo {
 /// it later would apply only to connections opened afterwards. A nested `provide` of another
 /// `Kafka.Live` talks to another cluster for the length of its block.
 pub service Kafka {
-    /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
+    /// Reloads metadata for `topics`, keeping brokers and leaders current. With no topics it reloads only
+    /// the brokers and the controller; `list_topics` loads every topic.
     fn refresh_metadata(topics: [str]) fails { ClientError };
     /// Makes sure metadata for every topic in `topics` is cached, loading what's missing. A topic that
     /// may still appear fails with `UnknownTopic`; one the broker refuses for good with its error.
@@ -114,6 +115,8 @@ pub service Kafka {
     priv fn forget_topics(topics: [str]);
     /// Records a broker address learned outside metadata (such as a group coordinator).
     priv fn remember_broker(node: kafka.protocol.NodeId, host: str, port: u16);
+    /// Loads metadata for every topic in the cluster and returns those that aren't internal.
+    priv fn all_topics() -> Vec<TopicInfo> fails { ClientError };
     /// The settings requests and retries follow.
     priv fn settings() -> Settings;
     /// The client's clock (`std.sys.Clock.now`): deadlines and heartbeats are measured on it.
@@ -180,6 +183,18 @@ priv linear struct Cluster {
     /// Brokers that asked for a pause (KIP-219), with the `Clock.now` reading it ends at: no request goes
     /// to them before then.
     throttled: Map<kafka.protocol.NodeId, u64>
+    /// When metadata covering every cached topic last arrived (a `Clock.now` reading).
+    refreshed_at: u64
+    /// Servers whose last connection failed or broke, by `host:port`: how often in a row, and when the next
+    /// attempt may start.
+    reconnects: Map<str, Reconnect>
+}
+
+/// A server's failed connections in a row, and the `Clock.now` reading before which it isn't dialled again.
+@derive(Copy)
+priv struct Reconnect {
+    failures: u32
+    until: u64
 }
 
 
@@ -201,10 +216,16 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
         cell.with_mutex { c => c.refresh_metadata(topics)? }
     }
     fn ensure_topics(topics: [str]) fails { ClientError } {
-        cell.with_mutex { c => c.ensure_topics(topics)? }
+        cell.with_mutex { c =>
+            c.refresh_if_stale()
+            c.ensure_topics(topics)?
+        }
     }
     fn topic(topic: str) -> Option<TopicInfo> {
-        cell.with_mutex { c => c.topics.lookup(topic) }
+        cell.with_mutex { c =>
+            c.refresh_if_stale()
+            c.topics.lookup(topic)
+        }
     }
     fn broker_ids() -> Vec<kafka.protocol.NodeId> {
         cell.with_mutex { c => c.broker_ids() }
@@ -228,10 +249,16 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
         cell.with_mutex { c => c.topic_errors.lookup(topic) }
     }
     fn partition_count(topic: str) -> Option<u64> {
-        cell.with_mutex { c => c.partition_count(topic) }
+        cell.with_mutex { c =>
+            c.refresh_if_stale()
+            c.partition_count(topic)
+        }
     }
     fn leader_of(topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
-        cell.with_mutex { c => c.leader_of(topic, partition) }
+        cell.with_mutex { c =>
+            c.refresh_if_stale()
+            c.leader_of(topic, partition)
+        }
     }
     fn controller() -> Option<kafka.protocol.NodeId> {
         cell.with_mutex { c => c.controller }
@@ -244,6 +271,18 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
     }
     fn remember_broker(node: kafka.protocol.NodeId, host: str, port: u16) {
         cell.with_mutex { c => c.remember_broker(node, host, port) }
+    }
+    fn all_topics() -> Vec<TopicInfo> fails { ClientError } {
+        cell.with_mutex { c =>
+            let names = c.load_metadata(.None)?
+            let out: Vec<TopicInfo> = []
+            for n in names {
+                if c.topics.lookup(n) is .Some(info) {
+                    out.push(info)
+                }
+            }
+            out
+        }
     }
     fn settings() -> Settings {
         cell.with_mutex { c => Settings { request_timeout: c.config.request_timeout, retries: c.config.retries } }
@@ -288,7 +327,7 @@ priv fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network, s
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
-    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new() }
+    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new(), refreshed_at: 0, reconnects: Map.new() }
     errdefer c.close()
     let empty: Vec<str> = []
     c.refresh_metadata(empty)?
@@ -434,8 +473,10 @@ priv fn Cluster.call_any<A: kafka.protocol.ApiKind>(mut c: Cluster, encode: kafk
     }
 }
 
-/// Brokers with a connection first, then the other known brokers, then the bootstrap servers.
-priv fn Cluster.targets(c: Cluster) -> Vec<Target> {
+/// Brokers with a connection first, then the other known brokers, then the bootstrap servers. Those
+/// waiting out a reconnect backoff go last, the soonest ready first, so a broker that is down isn't
+/// dialled while another may answer.
+priv fn Cluster.targets(c: Cluster) -> Vec<Target> needs { std.sys.Clock } {
     let nodes: Vec<kafka.protocol.NodeId> = []
     for i in 0..c.conns.len_linear() {
         if c.conns.view_linear()[i].node is .Some(node) && !nodes.contains(node) {
@@ -451,11 +492,26 @@ priv fn Cluster.targets(c: Cluster) -> Vec<Target> {
     for i in 0..c.bootstrap.len() {
         out.push(.Bootstrap(i))
     }
-    out
+    let now = std.sys.Clock.now()
+    let ready: Vec<Target> = []
+    let waiting: Vec<(u64, Target)> = []
+    for t in out {
+        let until = c.reconnect_at(t)
+        if until > now {
+            waiting.push((until, t))
+        } else {
+            ready.push(t)
+        }
+    }
+    waiting.sort_by { a, b => a.0.cmp(b.0) }
+    for w in waiting {
+        ready.push(w.1)
+    }
+    ready
 }
 
 /// The connection for `target` taken out of the pool (opened if there is none), its versions put back.
-priv fn Cluster.prepare(mut c: Cluster, target: Target) -> Prepared needs { Network } fails { ClientError } {
+priv fn Cluster.prepare(mut c: Cluster, target: Target) -> Prepared needs { Network, std.sys.Clock } fails { ClientError } {
     let conn = c.take_connection(target)?
     let versions = conn.versions.clone()
     c.conns.push_linear(move conn)
@@ -494,6 +550,7 @@ priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]
             body
         }
         .Err(e) => {
+            c.note_failure(conn.host, conn.port)
             Network.close(conn)
             fail conn_error(move e)
         }
@@ -508,6 +565,7 @@ priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8
     match move result {
         .Ok(_) => c.release(target, move conn)
         .Err(e) => {
+            c.note_failure(conn.host, conn.port)
             Network.close(conn)
             fail conn_error(move e)
         }
@@ -523,9 +581,18 @@ priv fn Cluster.exchange_on<A: kafka.protocol.ApiKind>(mut c: Cluster, mut conn:
     Reply { body, version }
 }
 
-/// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
+/// Reloads metadata for `topics` (only brokers and the controller if empty).
 priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network, std.sys.Clock } fails { ClientError } {
-    let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
+    let _ = c.load_metadata(.Some(topics.to_vec()))?
+}
+
+/// Loads metadata for `names` (`.None`: every topic in the cluster) into the cache, with the brokers and
+/// the controller. Returns the topics it listed that aren't internal, in the broker's order.
+priv fn Cluster.load_metadata(mut c: Cluster, move names: Option<Vec<str>>) -> Vec<str> needs { Network, std.sys.Clock } fails { ClientError } {
+    let covers = match names {
+        .Some(ns) => c.topics.keys_view().all { t => ns.contains(t) }
+        .None => true
+    }
     let reply = c.call_any { h => kafka.protocol.encode_metadata_request(h, names, false) }?
     let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("metadata response", move e)
@@ -537,11 +604,15 @@ priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network,
     c.brokers = brokers
     c.controller = node_or_none(r.controller_id)
     c.drop_connections_to_removed_brokers()
+    let listed: Vec<str> = []
     for t in r.topics {
         if t.error is .Some(error) {
             let _ = c.topics.remove(t.name)
             c.topic_errors.insert(t.name.clone(), error)
             continue
+        }
+        if !t.is_internal {
+            listed.push(t.name.clone())
         }
         let _ = c.topic_errors.remove(t.name)
         let parts: Vec<PartitionInfo> = []
@@ -551,6 +622,10 @@ priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network,
         parts.sort_by { a, b => a.partition.cmp(b.partition) }
         c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })
     }
+    if covers {
+        c.refreshed_at = std.sys.Clock.now()
+    }
+    listed
 }
 
 /// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
@@ -644,7 +719,7 @@ priv fn Cluster.drop_connections_to_removed_brokers(mut c: Cluster) needs { Netw
 }
 
 /// Takes the connection for `target` out of the pool, opening one if there is none.
-priv fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { Network } fails { ClientError } {
+priv fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
     match target {
         .Node(node) => {
             for i in 0..c.conns.len_linear() {
@@ -674,18 +749,36 @@ priv fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { 
     }
 }
 
-/// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-priv fn Cluster.open(mut c: Cluster, host: str, port: u16, node: Option<kafka.protocol.NodeId>) -> Link needs { Network } fails { ClientError } {
+/// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured. A
+/// server whose last connection failed is dialled once its reconnect backoff has passed.
+priv fn Cluster.open(mut c: Cluster, host: str, port: u16, node: Option<kafka.protocol.NodeId>) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
+    c.await_reconnect(host, port)
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout: c.config.connect_timeout,
         request_timeout: c.config.request_timeout,
         tls: c.config.tls.clone(),
     }
-    let conn = try { Network.open(host, port, node, options)? } catch { e => fail conn_error(move e) }
-    errdefer Network.close(conn)
-    c.handshake(mut conn)?
-    conn
+    let opened = try Network.open(host, port, node, options)
+    let conn = match move opened {
+        .Ok(l) => l
+        .Err(e) => {
+            c.note_failure(host, port)
+            fail conn_error(move e)
+        }
+    }
+    let shook = try c.handshake(mut conn)
+    match move shook {
+        .Ok(_) => {
+            let _ = c.reconnects.remove("$host:$port")
+            conn
+        }
+        .Err(e) => {
+            c.note_failure(host, port)
+            Network.close(conn)
+            fail e
+        }
+    }
 }
 
 /// The APIs every connection must agree on: without them the client can't do anything useful.
@@ -785,8 +878,12 @@ priv fn Cluster.sasl_text(mut c: Cluster, mut conn: Link, auth_bytes: [u8]) -> s
 /// retry up to `retry_backoff_max`, then moved up or down by as much as a fifth at random (from `rng`)
 /// so that clients don't retry in step. The same formula as the Java client (KIP-580).
 priv fn backoff_ns(config: ClientConfig, attempt: u32, mut rng: std.rand.Rng) -> u64 {
-    let cap = duration_ns(config.retry_backoff_max)
-    let first = duration_ns(config.retry_backoff)
+    jittered_backoff_ns(duration_ns(config.retry_backoff), duration_ns(config.retry_backoff_max), attempt, mut rng)
+}
+
+/// `first` nanoseconds, doubled for each `attempt` after the first up to `cap`, then moved up or down by
+/// as much as a fifth at random.
+priv fn jittered_backoff_ns(first: u64, cap: u64, attempt: u32, mut rng: std.rand.Rng) -> u64 {
     let base = if first > cap { cap } else { first }
     let term = base
     for _ in 1..attempt.to_u64() {
@@ -832,5 +929,58 @@ priv fn Cluster.note_throttle(mut c: Cluster, target: Target, sent: Sent, body: 
     let ms = kafka.protocol.throttle_time_ms(sent.key, sent.version, body)
     if ms > 0 {
         c.throttled.insert(node, std.sys.Clock.now() + ms * 1_000_000)
+    }
+}
+
+/// The `Clock.now` reading before which `target` isn't dialled again (0 if it may be now).
+priv fn Cluster.reconnect_at(c: Cluster, target: Target) -> u64 {
+    let address = match target {
+        .Node(node) => match c.brokers.get_view(node) {
+            .Some(a) => a.show()
+            .None => return 0
+        }
+        .Bootstrap(i) => match c.bootstrap.get_view(i) {
+            .Some(a) => a.show()
+            .None => return 0
+        }
+    }
+    match c.reconnects.lookup(address) {
+        .Some(r) => r.until
+        .None => 0
+    }
+}
+
+/// Waits until `host:port` may be dialled again after a failed connection.
+priv fn Cluster.await_reconnect(c: Cluster, host: str, port: u16) needs { std.sys.Clock } {
+    let .Some(r) = c.reconnects.lookup("$host:$port") else { return }
+    let now = std.sys.Clock.now()
+    if r.until > now {
+        std.sys.Clock.sleep(std.time.nanos(r.until - now))
+    }
+}
+
+/// A connection to `host:port` failed or broke: the next one waits `reconnect_backoff`, doubled for each
+/// failure in a row up to `reconnect_backoff_max`, with jitter (Java's `reconnect.backoff.ms`).
+priv fn Cluster.note_failure(mut c: Cluster, host: str, port: u16) needs { std.sys.Clock } {
+    let key = "$host:$port"
+    let failures = (match c.reconnects.lookup(key) { .Some(r) => r.failures, .None => 0 }) + 1
+    let wait = jittered_backoff_ns(duration_ns(c.config.reconnect_backoff), duration_ns(c.config.reconnect_backoff_max), failures, mut c.rng)
+    c.reconnects.insert(key, Reconnect { failures, until: std.sys.Clock.now() + wait })
+}
+
+/// Loads metadata again for every cached topic once it is older than `metadata_max_age`
+/// (`metadata.max.age.ms`). If that fails, the cache stays as it is and the next try waits
+/// `retry_backoff`.
+priv fn Cluster.refresh_if_stale(mut c: Cluster) needs { Network, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let age = duration_ns(c.config.metadata_max_age)
+    if now < c.refreshed_at || now - c.refreshed_at < age {
+        return
+    }
+    let names = c.topics.keys_view().to_vec()
+    let refreshed = try c.refresh_metadata(names)
+    if refreshed.is_err() {
+        let retry = std.num.min(duration_ns(c.config.retry_backoff), age)
+        c.refreshed_at = now - age + retry
     }
 }

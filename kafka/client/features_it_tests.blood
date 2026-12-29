@@ -81,3 +81,30 @@ test "broker: offsets by time, log starts and ends, a consumer starting from a t
         }
     }
 }
+
+@tag("it", "broker")
+test "broker: list_topics lists a new topic with its partitions, and no internal topic" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let topic = it_topic("it-list")
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(2) }], std.time.seconds(10), .CreateIfMissing)?
+            let until = deadline_in(30)
+            let found: Option<TopicInfo> = .None
+            while found.is_none() && std.sys.Clock.now() < until {
+                for t in list_topics()? {
+                    if t.name == topic {
+                        found = .Some(t.clone())
+                    }
+                }
+                pause_if_idle(found.is_none())
+            }
+            std.test.assert_msg(found is .Some(t) && t.partitions.len() == 2, "list_topics lists $topic with 2 partitions")
+            let names = [t.name.clone() for t in list_topics()?]
+            assert !names.contains("__consumer_offsets")
+            let sorted = names.clone()
+            sorted.sort()
+            assert names == sorted
+        }
+    }
+}

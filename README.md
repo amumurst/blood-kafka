@@ -28,7 +28,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   serializers; records that don't decode come back as values, ready for a dead-letter topic (see below).
 - Avro values with a Confluent-compatible schema registry: schemas derived from Blood types, schema evolution on
   read, the same bytes as Confluent's serializers (see below).
-- Admin: create, validate and delete topics.
+- Admin: create, validate, delete and list topics.
 - The connection to a cluster is a service, `kafka.Kafka`, provided by a layer that owns the connections, so
   no connection handle is passed around or left open (see "Connecting").
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
@@ -138,6 +138,26 @@ empty `group_id`, `transactional_id` or static `instance_id`.
 
 `ConsumerConfig.reset` defaults to `.Earliest`, unlike Java's `latest`: a new group then reads what was written
 before it started instead of silently skipping it. Set `.Latest` for Java's behaviour.
+
+### Metadata and reconnects
+
+The layer caches metadata (brokers, controller, topics and their leaders) and loads it again when an error says
+it is stale, and also once it is older than `metadata_max_age`, so new partitions and moved leaders show up
+even when nothing fails. A broker whose connection failed or broke isn't dialled again at once: the next
+attempt waits `reconnect_backoff`, doubled for each failure in a row up to `reconnect_backoff_max` and moved up
+or down by as much as a fifth at random, and a connection that works starts it over. A request that may go to
+any broker (metadata, a coordinator lookup) tries the brokers in backoff last. All of it runs on the layer's
+clock, so `std.sys.Clock.Test` drives it in tests.
+
+| Setting | Default | Java |
+|---|---|---|
+| `ClientConfig.metadata_max_age` | 5 min | `metadata.max.age.ms` |
+| `ClientConfig.reconnect_backoff` | 50 ms | `reconnect.backoff.ms` |
+| `ClientConfig.reconnect_backoff_max` | 1 s | `reconnect.backoff.max.ms` |
+
+`kafka.list_topics()` loads metadata for every topic in the cluster (a Metadata request without a topic list,
+which `Kafka.refresh_metadata` never sends) and returns them sorted by name with their partitions, leaving out
+`__consumer_offsets` and `__transaction_state`, as Java's `Admin.listTopics` does.
 
 ## Producing
 
@@ -1111,6 +1131,8 @@ versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as th
 - `add_node()` adds a node (node `n` listens on `memory_port(n)`); `move_leader(topic, partition, node)` and
   `move_coordinator(group_or_transactional_id, node)` move work to it. Metadata and FindCoordinator show the
   moves, and the old node answers `NOT_LEADER_OR_FOLLOWER` or `NOT_COORDINATOR`, as a real cluster does.
+- `stop_node(node)` breaks a node's connections and refuses new ones until `start_node(node)`;
+  `connection_attempts(node)` counts the dials, refused ones included.
 - `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
   `remove_member` takes a member out again, `commit_as` commits as a member (a ghost committing its own
   partitions), and `assignment_of` says what the last SyncGroup gave a member.

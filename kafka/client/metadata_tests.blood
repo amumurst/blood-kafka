@@ -1,0 +1,108 @@
+namespace kafka
+
+// Metadata against the memory broker: listing every topic, refreshing what is older than
+// metadata_max_age, and the reconnect backoff for a broker that is down, all on the test clock.
+
+test "memory: list_topics lists every topic but the internal ones, sorted, and caches them" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("orders", 3)
+        MemoryControl.create_topic("audit", 1)
+        MemoryControl.create_topic("__consumer_offsets", 1)
+        provide { Kafka.Live(memory_config()) } {
+            assert Kafka.topic("orders").is_none()
+            let before = MemoryControl.requests(kafka.protocol.METADATA.key)
+            let topics = list_topics()?
+            assert [t.name.clone() for t in topics] == ["audit", "orders"]
+            assert topics[1].partitions.len() == 3 && topics[1].partitions[2].leader == .Some(MEMORY_NODE)
+            assert MemoryControl.requests(kafka.protocol.METADATA.key) == before + 1
+            assert Kafka.topic("orders") is .Some(info) && info.partitions.len() == 3
+        }
+    }
+}
+
+test "memory: metadata older than metadata_max_age is loaded again before use, so a moved leader is found without an error" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let other = MemoryControl.add_node()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            // Within the age, a move is found the hard way: NOT_LEADER_OR_FOLLOWER, a refresh, a retry.
+            MemoryControl.move_leader("t", 0, other)
+            let produced = MemoryControl.requests(kafka.protocol.PRODUCE.key)
+            let _ = send_plain([memory_record(0, "b")])?
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == produced + 2
+            // Past the age (5 minutes), the cache is reloaded first and the request goes straight there.
+            MemoryControl.move_leader("t", 0, MEMORY_NODE)
+            std.sys.Clock.Test.advance(std.time.seconds(301))
+            let loaded = MemoryControl.requests(kafka.protocol.METADATA.key)
+            let _ = send_plain([memory_record(0, "c")])?
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == produced + 3
+            assert MemoryControl.requests(kafka.protocol.METADATA.key) == loaded + 1
+            // Fresh again: no more loading until the age passes once more.
+            let _ = send_plain([memory_record(0, "d")])?
+            assert MemoryControl.requests(kafka.protocol.METADATA.key) == loaded + 1
+        }
+    }
+}
+
+test "memory: metadata_max_age is configurable" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(ClientConfig { bootstrap: memory_bootstrap(), metadata_max_age: std.time.seconds(10) }) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let loaded = MemoryControl.requests(kafka.protocol.METADATA.key)
+            std.sys.Clock.Test.advance(std.time.seconds(9))
+            let _ = send_plain([memory_record(0, "b")])?
+            assert MemoryControl.requests(kafka.protocol.METADATA.key) == loaded
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            let _ = send_plain([memory_record(0, "c")])?
+            assert MemoryControl.requests(kafka.protocol.METADATA.key) == loaded + 1
+        }
+    }
+}
+
+test "memory: a broker that is down is dialled again only after a backoff that doubles, with jitter, and starts over once it answers" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            MemoryControl.stop_node(MEMORY_NODE)
+            let started = std.sys.Clock.now()
+            let none: Vec<str> = []
+            // Each refresh dials the broker by id and as the bootstrap server: two attempts, the waits
+            // between them 50, 100, 200, 400 and 800 ms, each give or take a fifth.
+            for _ in 0..3 {
+                let r = try Kafka.refresh_metadata(none)
+                assert r.is_err()
+            }
+            let waited = std.sys.Clock.now() - started
+            assert MemoryControl.connection_attempts(MEMORY_NODE) == 7
+            assert waited >= 1_240_000_000 && waited <= 1_860_000_000
+            MemoryControl.start_node(MEMORY_NODE)
+            Kafka.refresh_metadata(none)?
+            // It answered: the next failure waits the first backoff again.
+            MemoryControl.stop_node(MEMORY_NODE)
+            let again = std.sys.Clock.now()
+            let r = try Kafka.refresh_metadata(none)
+            assert r.is_err()
+            let short = std.sys.Clock.now() - again
+            assert short >= 40_000_000 && short <= 60_000_000
+        }
+    }
+}
+
+test "memory: a broker in reconnect backoff is tried after the others" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let other = MemoryControl.add_node()
+        MemoryControl.stop_node(MEMORY_NODE)
+        let bootstrap = "${memory_bootstrap()},$MEMORY_HOST:${memory_port(other)}"
+        provide { Kafka.Live(ClientConfig { bootstrap }) } {
+            assert MemoryControl.connection_attempts(MEMORY_NODE) == 1
+            let started = std.sys.Clock.now()
+            let none: Vec<str> = []
+            Kafka.refresh_metadata(none)?
+            assert std.sys.Clock.now() == started
+            assert MemoryControl.connection_attempts(MEMORY_NODE) == 1
+        }
+    }
+}
