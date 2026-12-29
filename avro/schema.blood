@@ -1,0 +1,249 @@
+/// Avro schemas. A `Schema` is a flat list of nodes that refer to each other by index, so a named
+/// type used twice, or a record that contains itself, is one node referred to from several places.
+namespace avro
+
+pub struct Schema {
+    priv nodes: Vec<Node>
+    priv root: u64
+}
+
+pub enum Node {
+    Null
+    Boolean
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    String
+    /// `name` is the full name, with its namespace: `shop.Order`.
+    Record { name: str, fields: Vec<FieldDef> }
+    Enum { name: str, symbols: Vec<str> }
+    Array { items: u64 }
+    Map { values: u64 }
+    Union { branches: Vec<u64> }
+    Fixed { name: str, size: u64 }
+}
+
+pub struct FieldDef {
+    pub name: str
+    /// Index of the field's schema node.
+    pub node: u64
+    /// The field's default, as JSON text, if it has one.
+    pub default: Option<str> = .None
+}
+
+/// A schema made of other schemas: a record's field, an array's items.
+pub struct NamedSchema {
+    pub name: str
+    pub schema: Schema
+    pub default: Option<str> = .None
+}
+
+pub fn Schema.primitive(move node: Node) -> Schema {
+    Schema { nodes: [node], root: 0 }
+}
+
+pub fn Schema.null() -> Schema { Schema.primitive(.Null) }
+pub fn Schema.boolean() -> Schema { Schema.primitive(.Boolean) }
+pub fn Schema.int() -> Schema { Schema.primitive(.Int) }
+pub fn Schema.long() -> Schema { Schema.primitive(.Long) }
+pub fn Schema.float() -> Schema { Schema.primitive(.Float) }
+pub fn Schema.double() -> Schema { Schema.primitive(.Double) }
+pub fn Schema.bytes() -> Schema { Schema.primitive(.Bytes) }
+pub fn Schema.string() -> Schema { Schema.primitive(.String) }
+
+pub fn Schema.enumeration(name: str, symbols: Vec<str>) -> Schema {
+    Schema.primitive(.Enum { name: name.clone(), symbols: symbols.clone() })
+}
+
+pub fn Schema.fixed(name: str, size: u64) -> Schema {
+    Schema.primitive(.Fixed { name: name.clone(), size })
+}
+
+pub fn Schema.array(items: Schema) -> Schema {
+    let nodes: Vec<Node> = []
+    let at = append(mut nodes, items)
+    nodes.push(.Array { items: at })
+    Schema { nodes, root: nodes.len() - 1 }
+}
+
+pub fn Schema.map(values: Schema) -> Schema {
+    let nodes: Vec<Node> = []
+    let at = append(mut nodes, values)
+    nodes.push(.Map { values: at })
+    Schema { nodes, root: nodes.len() - 1 }
+}
+
+pub fn Schema.union(branches: Vec<Schema>) -> Schema {
+    let nodes: Vec<Node> = []
+    let at: Vec<u64> = []
+    for b in branches {
+        at.push(append(mut nodes, b))
+    }
+    nodes.push(.Union { branches: at })
+    Schema { nodes, root: nodes.len() - 1 }
+}
+
+pub fn Schema.record(name: str, fields: Vec<NamedSchema>) -> Schema {
+    let nodes: Vec<Node> = []
+    let defs: Vec<FieldDef> = []
+    for f in fields {
+        let at = append(mut nodes, f.schema)
+        defs.push(FieldDef { name: f.name.clone(), node: at, default: f.default.clone() })
+    }
+    nodes.push(.Record { name: name.clone(), fields: defs })
+    Schema { nodes, root: nodes.len() - 1 }
+}
+
+/// Copies `s`'s nodes onto the end of `nodes` and returns where its root went.
+priv fn append(mut nodes: Vec<Node>, s: Schema) -> u64 {
+    let offset = nodes.len()
+    for n in s.nodes {
+        nodes.push(shifted(n, offset))
+    }
+    s.root + offset
+}
+
+priv fn shifted(n: Node, by: u64) -> Node {
+    match n {
+        .Array { items } => .Array { items: items + by }
+        .Map { values } => .Map { values: values + by }
+        .Union { branches } => {
+            let moved: Vec<u64> = []
+            for b in branches { moved.push(b + by) }
+            .Union { branches: moved }
+        }
+        .Record { name, fields } => {
+            let moved: Vec<FieldDef> = []
+            for f in fields {
+                moved.push(FieldDef { name: f.name.clone(), node: f.node + by, default: f.default.clone() })
+            }
+            .Record { name: name.clone(), fields: moved }
+        }
+        other => other.clone()
+    }
+}
+
+pub fn Schema.root(s: Schema) -> u64 {
+    s.root
+}
+
+pub fn Schema.node(s: Schema, at: u64) -> Node {
+    s.nodes[at].clone()
+}
+
+/// The schema rooted at node `at` of `s`, sharing its nodes.
+pub fn Schema.at(s: Schema, at: u64) -> Schema {
+    Schema { nodes: s.nodes.clone(), root: at }
+}
+
+/// The schema as JSON, with defaults: what a schema registry is given.
+pub fn Schema.json(s: Schema) -> str {
+    let out = std.text.Builder.new()
+    let named: Vec<str> = []
+    write_json(s, s.root, mut out, mut named, false)
+    out.to_str()
+}
+
+/// Avro's Parsing Canonical Form: full names, no defaults or docs, fixed key order and no spaces.
+/// Two schemas that read and write the same bytes have the same canonical form.
+pub fn Schema.canonical(s: Schema) -> str {
+    let out = std.text.Builder.new()
+    let named: Vec<str> = []
+    write_json(s, s.root, mut out, mut named, true)
+    out.to_str()
+}
+
+priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec<str>, canonical: bool) {
+    match s.nodes[at] {
+        .Null => out.push_str("\"null\"")
+        .Boolean => out.push_str("\"boolean\"")
+        .Int => out.push_str("\"int\"")
+        .Long => out.push_str("\"long\"")
+        .Float => out.push_str("\"float\"")
+        .Double => out.push_str("\"double\"")
+        .Bytes => out.push_str("\"bytes\"")
+        .String => out.push_str("\"string\"")
+        .Record { name, fields } => {
+            if seen(mut named, name) {
+                quoted(mut out, name)
+                return
+            }
+            out.push_str("{\"name\":")
+            quoted(mut out, name)
+            out.push_str(",\"type\":\"record\",\"fields\":[")
+            for i in 0u64..fields.len() {
+                if i > 0 { out.push_str(",") }
+                let f = fields[i].clone()
+                out.push_str("{\"name\":")
+                quoted(mut out, f.name)
+                out.push_str(",\"type\":")
+                write_json(s, f.node, mut out, mut named, canonical)
+                if !canonical {
+                    if f.default is .Some { value: d } {
+                        out.push_str(",\"default\":")
+                        out.push_str(d)
+                    }
+                }
+                out.push_str("}")
+            }
+            out.push_str("]}")
+        }
+        .Enum { name, symbols } => {
+            if seen(mut named, name) {
+                quoted(mut out, name)
+                return
+            }
+            out.push_str("{\"name\":")
+            quoted(mut out, name)
+            out.push_str(",\"type\":\"enum\",\"symbols\":[")
+            for i in 0u64..symbols.len() {
+                if i > 0 { out.push_str(",") }
+                quoted(mut out, symbols[i])
+            }
+            out.push_str("]}")
+        }
+        .Fixed { name, size } => {
+            if seen(mut named, name) {
+                quoted(mut out, name)
+                return
+            }
+            out.push_str("{\"name\":")
+            quoted(mut out, name)
+            out.push_str(",\"type\":\"fixed\",\"size\":$size}")
+        }
+        .Array { items } => {
+            out.push_str("{\"type\":\"array\",\"items\":")
+            write_json(s, items, mut out, mut named, canonical)
+            out.push_str("}")
+        }
+        .Map { values } => {
+            out.push_str("{\"type\":\"map\",\"values\":")
+            write_json(s, values, mut out, mut named, canonical)
+            out.push_str("}")
+        }
+        .Union { branches } => {
+            out.push_str("[")
+            for i in 0u64..branches.len() {
+                if i > 0 { out.push_str(",") }
+                write_json(s, branches[i], mut out, mut named, canonical)
+            }
+            out.push_str("]")
+        }
+    }
+}
+
+/// Whether `name` was already written; records it if not. A named type is defined once and
+/// referred to by name after that.
+priv fn seen(mut named: Vec<str>, name: str) -> bool {
+    for n in named {
+        if n == name { return true }
+    }
+    named.push(name.clone())
+    false
+}
+
+priv fn quoted(mut out: std.text.Builder, text: str) {
+    out.push_str(std.json.encode(text.clone()))
+}

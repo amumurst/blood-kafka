@@ -1,0 +1,43 @@
+namespace avro
+
+// Records and schemas come from other services and registries: any input must give a value or an
+// error, never a trap or a huge allocation.
+
+fn read_everything(s: Schema, bytes: [u8]) -> bool {
+    let _ = try read(s, bytes)
+    let _ = try decode<Order>(s, bytes)
+    true
+}
+
+test "reading survives random bytes, with flat, nested and recursive schemas" {
+    let schemas: Vec<Schema> = [Order.avro_schema(), Schema.parse(MESSY) ?? Schema.null(), Schema.array(Schema.map(Schema.long()))]
+    verify.property(verify.TrialOptions { seed: 4242, trials: 3000 }) { mut t =>
+        let bytes = t.bytes(128)
+        read_everything(schemas[t.pick(schemas.len())], bytes)
+    }
+}
+
+test "reading survives corrupted valid records" {
+    let s = Schema.parse(MESSY) ?? Schema.null()
+    let good = unhex(MESSY_JAVA)
+    verify.property(verify.TrialOptions { seed: 99, trials: 3000 }) { mut t =>
+        let b = good.clone()
+        for _ in 0..t.uint_span(1, 3) {
+            b.items.set(t.uint_span(0, b.len() - 1), t.draw<u8>())
+        }
+        read_everything(s, b)
+    }
+}
+
+test "schema parsing survives corrupted schemas" {
+    let src: [u8] = MESSY
+    verify.property(verify.TrialOptions { seed: 7, trials: 2000 }) { mut t =>
+        let b = src.to_vec()
+        for _ in 0..t.uint_span(1, 3) {
+            b.items.set(t.uint_span(0, b.len() - 1), t.draw<u8>())
+        }
+        let text = std.bytes.to_str(b) ?? ""
+        let _ = try Schema.parse(text)
+        true
+    }
+}

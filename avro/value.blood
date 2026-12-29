@@ -1,0 +1,65 @@
+/// Avro data without a Blood type: what the binary decoder produces from a writer's schema, and what
+/// the encoder writes. A union has no value of its own: it holds whichever branch's value it holds.
+namespace avro
+
+@derive(Eq)
+pub enum Value {
+    Null
+    Boolean { value: bool }
+    Int { value: i32 }
+    Long { value: i64 }
+    Float { value: f32 }
+    Double { value: f64 }
+    Bytes { value: Vec<u8> }
+    String { value: str }
+    /// Fields in the order of the schema they were written or read with.
+    Record { name: str, fields: Vec<FieldValue> }
+    Enum { symbol: str }
+    Array { items: Vec<Value> }
+    Map { entries: Vec<MapEntry> }
+    Fixed { value: Vec<u8> }
+}
+
+@derive(Eq)
+pub struct FieldValue {
+    pub name: str
+    pub value: Value
+}
+
+@derive(Eq)
+pub struct MapEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// What kind of value this is, as an Avro type name: `long`, `record`.
+pub fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Boolean { .. } => "boolean"
+        .Int { .. } => "int"
+        .Long { .. } => "long"
+        .Float { .. } => "float"
+        .Double { .. } => "double"
+        .Bytes { .. } => "bytes"
+        .String { .. } => "string"
+        .Record { .. } => "record"
+        .Enum { .. } => "enum"
+        .Array { .. } => "array"
+        .Map { .. } => "map"
+        .Fixed { .. } => "fixed"
+    }
+}
+
+/// The field called `name`, if the record has one.
+pub fn Value.field(v: Value, name: str) -> Option<Value> {
+    match v {
+        .Record { fields, .. } => {
+            for f in fields {
+                if f.name == name { return .Some(f.value.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}

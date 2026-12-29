@@ -1,0 +1,120 @@
+// Byte vectors from Apache Avro 1.12.0 (Java: GenericDatumWriter, SchemaNormalization.toParsingForm).
+namespace avro
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let digits: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < digits.len() {
+        out.push(nibble(digits[i]) * 16 + nibble(digits[i + 1]))
+        i += 2
+    }
+    out
+}
+
+priv fn nibble(c: u8) -> u8 {
+    let zero: u8 = '0'
+    let a: u8 = 'a'
+    if c >= a { c - a + 10 } else { c - zero }
+}
+
+priv const ORDER_JAVA: str = "0e06632d3102020261040000"
+priv const ORDER2_JAVA: str = "d70406632d31020202610400020e66726167696c65"
+
+test "binary: a derived record encodes byte for byte as Java does" {
+    let o = Order { id: 7, customer: "c-1", status: .Shipped, lines: [Line { sku: "a", quantity: 2 }], note: .None }
+    assert encode(o)? == unhex(ORDER_JAVA)
+    let o2 = Order { id: -300, customer: "c-1", status: .Shipped, lines: [Line { sku: "a", quantity: 2 }], note: .Some("fragile") }
+    assert encode(o2)? == unhex(ORDER2_JAVA)
+}
+
+test "binary: Java's bytes decode into the derived type" {
+    let o = decode<Order>(Order.avro_schema(), unhex(ORDER2_JAVA))?
+    assert o.id == -300 && o.customer == "c-1" && o.status == .Shipped && o.note == .Some("fragile")
+    assert o.lines.len() == 1 && o.lines[0].quantity == 2
+}
+
+priv const MESSY: str = "{\"type\":\"record\",\"name\":\"Order\",\"namespace\":\"shop\",\"doc\":\"an order\",\"fields\":[{\"name\":\"id\",\"type\":{\"type\":\"long\"},\"doc\":\"x\"},{\"name\":\"next\",\"type\":[\"null\",\"Order\"],\"default\":null},{\"name\":\"tags\",\"type\":{\"type\":\"map\",\"values\":\"string\"}},{\"name\":\"h\",\"type\":{\"type\":\"fixed\",\"name\":\"Hash\",\"size\":2}},{\"name\":\"price\",\"type\":\"double\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"ok\",\"type\":\"boolean\"},{\"name\":\"raw\",\"type\":\"bytes\"}]}"
+priv const MESSY_CANONICAL: str = "{\"name\":\"shop.Order\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"next\",\"type\":[\"null\",\"shop.Order\"]},{\"name\":\"tags\",\"type\":{\"type\":\"map\",\"values\":\"string\"}},{\"name\":\"h\",\"type\":{\"name\":\"shop.Hash\",\"type\":\"fixed\",\"size\":2}},{\"name\":\"price\",\"type\":\"double\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"ok\",\"type\":\"boolean\"},{\"name\":\"raw\",\"type\":\"bytes\"}]}"
+priv const MESSY_JAVA: str = "020002026b0276000102000000000000f83f00001040010209"
+
+test "parse: namespaces, a recursive reference, docs and attributes; canonical form matches Java" {
+    let s = Schema.parse(MESSY)?
+    assert s.canonical() == MESSY_CANONICAL
+    assert Order.avro_schema().canonical() == Schema.parse(Order.avro_schema().json())?.canonical()
+}
+
+test "binary: every primitive, a map, a fixed and a recursive union read and write as Java does" {
+    let s = Schema.parse(MESSY)?
+    let v = read(s, unhex(MESSY_JAVA))?
+    assert v.field("id") == .Some(.Long { value: 1 })
+    assert v.field("next") == .Some(.Null)
+    assert v.field("tags") == .Some(.Map { entries: [MapEntry { key: "k", value: .String { value: "v" } }] })
+    assert v.field("h") == .Some(.Fixed { value: [1, 2] })
+    assert v.field("price") == .Some(.Double { value: 1.5 })
+    assert v.field("w") == .Some(.Float { value: 2.25 })
+    assert v.field("ok") == .Some(.Boolean { value: true })
+    assert v.field("raw") == .Some(.Bytes { value: [9] })
+    assert write(s, v)? == unhex(MESSY_JAVA)
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Order")
+pub struct OrderV1 {
+    pub id: i32
+    pub customer_id: str
+    pub status: Status
+    pub lines: Vec<Line>
+    pub legacy: str
+}
+
+@derive(avro.Avro)
+pub struct NeedsNote {
+    pub note: str
+}
+
+test "resolution: an older writer's data reads as the newer type" {
+    let old = OrderV1 { id: 5, customer_id: "c", status: .Placed, lines: [], legacy: "dropped" }
+    let bytes = encode(old)?
+    // `id` was an int, `legacy` is gone and `note` didn't exist yet.
+    let o = decode<Order>(OrderV1.avro_schema(), bytes)?
+    assert o.id == 5 && o.customer == "c" && o.status == .Placed && o.note == .None
+}
+
+test "resolution: a field the writer lacked and the reader can't default is an error naming it" {
+    let bytes = encode(Line { sku: "x", quantity: 1 })?
+    let got = try { let _ = decode<NeedsNote>(Line.avro_schema(), bytes)?; "" } catch { e => e.reason }
+    assert got == "note: missing, and it has no default"
+}
+
+test "binary: truncated, oversized and trailing input fail without panicking" {
+    let good = unhex(ORDER2_JAVA)
+    let s = Order.avro_schema()
+    for n in 0u64..good.len() {
+        let r = try { read(s, good[0..n])? ; "" } catch { e => e.reason }
+        assert r != ""
+    }
+    let extra = good.clone()
+    extra.push(0)
+    let r = try { read(s, extra)? ; "" } catch { e => e.reason }
+    assert r == "1 bytes left over after the value"
+    // A string length far past the end.
+    let r2 = try { read(Schema.string(), [0xfe, 0xff, 0xff, 0x0f])? ; "" } catch { e => e.reason }
+    assert r2 != ""
+}
+
+test "binary: a value that doesn't fit the schema names where" {
+    let v: Value = .Record { name: "avro.Line", fields: [FieldValue { name: "sku", value: .Int { value: 1 } }] }
+    let r = try { write(Line.avro_schema(), v)? ; "" } catch { e => e.reason }
+    assert r == "sku: expected string, got int"
+}
+
+test "compatibility: adding an optional field reads old data; dropping a default or narrowing a type doesn't" {
+    check_reads(Order.avro_schema(), OrderV1.avro_schema())?
+    let back = try { check_reads(OrderV1.avro_schema(), Order.avro_schema())?; "" } catch { e => e.reason }
+    assert back == "id: the writer's long doesn't read as the reader's int"
+    let note = try { check_reads(NeedsNote.avro_schema(), Line.avro_schema())?; "" } catch { e => e.reason }
+    assert note == "note: the writer doesn't have it and it has no default"
+    let recursive = Schema.parse(MESSY)?
+    check_reads(recursive, recursive)?
+}

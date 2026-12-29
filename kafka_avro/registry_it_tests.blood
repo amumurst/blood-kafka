@@ -1,0 +1,91 @@
+// Against a real Confluent Schema Registry and broker: KAFKA_IT_REGISTRY=http://localhost:8081 and
+// KAFKA_IT_BOOTSTRAP=localhost:9092, tag `registry` (see README).
+namespace kafka.avro
+
+fn it_var(name: str) -> str needs { std.sys.Env } fails { RegistryError } {
+    let .Some(v) = std.sys.Env.var(name) else {
+        let reason = "$name is not set (unit tests only: blood test --skip-tag it)"
+        let _ = dbg(reason.clone())
+        fail RegistryError.Unreachable { reason }
+    }
+    v
+}
+
+/// A registry over plain HTTP on localhost, which `http.Client.Live` refuses by design.
+fn local_http() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+@tag("it", "registry")
+test "registry: versions register with Confluent's ids, an incompatible one is refused, schemas come back by id" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let run = std.sys.Clock.now()
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let old: AvroTopic<str, OrderV1> = AvroTopic { name: "it-orders-$run" }
+            let v1 = old.writer()?.schema_id()
+            let orders: AvroTopic<str, Order> = AvroTopic { name: "it-orders-$run" }
+            let v2 = orders.writer()?.schema_id()
+            assert v1 != v2
+            assert orders.writer()?.schema_id() == v2
+
+            let v3: AvroTopic<str, OrderV3> = AvroTopic { name: "it-orders-$run" }
+            let refused = try { let _ = v3.writer()?; "" } catch {
+                RegistryError.Rejected { status, code, .. } => "$status/$code"
+                other => other.show()
+            }
+            assert refused == "409/409"
+
+            // What the registry hands back is the schema we registered, defaults and all.
+            let back = Registry.schema(v2)?
+            assert back.canonical() == Order.avro_schema().canonical()
+            assert back.json() == Order.avro_schema().json()
+            let missing = try { let _ = Registry.schema(2_000_000_000)?; "" } catch {
+                RegistryError.NotFound { what } => what
+                other => other.show()
+            }
+            assert missing == "schema with id 2000000000"
+        }
+    }
+}
+
+@tag("it", "registry")
+test "registry: produce with the old schema and the new, consume as the new, through a real broker" {
+    provide { std.sys.Host, kafka.Network.Live } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let servers = it_var("KAFKA_IT_BOOTSTRAP")?
+        let run = std.sys.Clock.now()
+        let topic = "it-avro-$run"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            defer c.close()
+            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
+            let old: AvroTopic<str, OrderV1> = AvroTopic { name: topic.clone() }
+            let orders: AvroTopic<str, Order> = AvroTopic { name: topic.clone() }
+            let w1 = old.writer()?
+            let w2 = orders.writer()?
+            let _ = c.produce(kafka.ProduceConfig {}, [
+                w1.record("o-1", OrderV1 { id: 1, item: "lamp" })?,
+                w2.record("o-2", Order { id: 2, item: "desk", status: .Some(.Shipped) })?,
+            ])?
+            let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+            consumer.assign(mut c, topic, .Some([0]), .Earliest)?
+            let seen: Vec<str> = []
+            let tries: u64 = 0
+            while seen.len() < 2 && tries < 20 {
+                for r in consumer.poll(mut c)? {
+                    match orders.decode(r)? {
+                        .Ok(t) => if t.value is .Some(o) {
+                            seen.push("${t.key ?? "-"}=${o.item}/${o.id}/${o.status == .Some(.Shipped)}")
+                        }
+                        .Err(bad) => seen.push(bad.show())
+                    }
+                }
+                tries += 1
+            }
+            let want: Vec<str> = ["o-1=lamp/1/false", "o-2=desk/2/true"]
+            assert seen == want
+        }
+    }
+}

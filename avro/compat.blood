@@ -1,0 +1,96 @@
+/// Schema compatibility: whether data written with one schema can be read with another, checked from
+/// the schemas alone. A registry checks this before accepting a new version of a subject.
+namespace avro
+
+/// Fails, saying where, unless everything written with `writer` reads with `reader` under Avro's
+/// resolution rules. Record names aren't compared; aliases aren't supported.
+pub fn check_reads(reader: Schema, writer: Schema) fails { AvroError } {
+    let seen: Vec<(u64, u64)> = []
+    reads(reader, reader.root(), writer, writer.root(), mut seen, "")?
+}
+
+priv fn where_(path: str) -> str {
+    if path == "" { "the root" } else { path.clone() }
+}
+
+priv fn promotes(r: Node, w: Node) -> bool {
+    match (r, w) {
+        (.Null, .Null) | (.Boolean, .Boolean) | (.Int, .Int) | (.Long, .Long) | (.Float, .Float) | (.Double, .Double) => true
+        (.Bytes, .Bytes) | (.String, .String) | (.Bytes, .String) | (.String, .Bytes) => true
+        (.Long, .Int) | (.Float, .Int) | (.Float, .Long) | (.Double, .Int) | (.Double, .Long) | (.Double, .Float) => true
+        _ => false
+    }
+}
+
+priv fn kind_of(n: Node) -> str {
+    match n {
+        .Null => "null"
+        .Boolean => "boolean"
+        .Int => "int"
+        .Long => "long"
+        .Float => "float"
+        .Double => "double"
+        .Bytes => "bytes"
+        .String => "string"
+        .Record { name, .. } => "record $name"
+        .Enum { name, .. } => "enum $name"
+        .Fixed { name, .. } => "fixed $name"
+        .Array { .. } => "array"
+        .Map { .. } => "map"
+        .Union { .. } => "union"
+    }
+}
+
+priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>, path: str) fails { AvroError } {
+    // A pair already being checked further up is a recursive type: assume it reads.
+    for p in seen {
+        if p.0 == ra && p.1 == wa { return }
+    }
+    seen.push((ra, wa))
+    let rn = r.node(ra)
+    let wn = w.node(wa)
+    if wn is .Union { branches } {
+        for b in branches {
+            reads(r, ra, w, b, mut seen, path)?
+        }
+        return
+    }
+    if rn is .Union { branches } {
+        for b in branches {
+            let ok = try { reads(r, b, w, wa, mut seen, path)?; true } catch { AvroError { .. } => false }
+            if ok { return }
+        }
+        fail AvroError { reason: "${where_(path)}: no branch of the reader's union reads the writer's ${kind_of(wn)}" }
+    }
+    match (rn, wn) {
+        (.Record { fields: rf, .. }, .Record { fields: wf, .. }) => {
+            for f in rf {
+                let inner = if path == "" { f.name.clone() } else { "$path.${f.name}" }
+                let found = for g in wf {
+                    if g.name == f.name {
+                        reads(r, f.node, w, g.node, mut seen, inner)?
+                        break true
+                    }
+                } else { false }
+                if !found && f.default == .None {
+                    fail AvroError { reason: "$inner: the writer doesn't have it and it has no default" }
+                }
+            }
+        }
+        (.Enum { symbols: rs, .. }, .Enum { symbols: ws, name }) => {
+            for s in ws {
+                if !rs.contains(s) {
+                    fail AvroError { reason: "${where_(path)}: the reader's $name has no symbol $s" }
+                }
+            }
+        }
+        (.Fixed { size: rs, .. }, .Fixed { size: ws, .. }) => {
+            if rs != ws { fail AvroError { reason: "${where_(path)}: a fixed of $ws bytes doesn't read as $rs" } }
+        }
+        (.Array { items: ri }, .Array { items: wi }) => reads(r, ri, w, wi, mut seen, "$path[]")?
+        (.Map { values: rv }, .Map { values: wv }) => reads(r, rv, w, wv, mut seen, "$path[]")?
+        (a, b) => if !promotes(a, b) {
+            fail AvroError { reason: "${where_(path)}: the writer's ${kind_of(b)} doesn't read as the reader's ${kind_of(a)}" }
+        }
+    }
+}

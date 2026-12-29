@@ -1,0 +1,39 @@
+namespace avro
+
+@derive(avro.Avro, Copy, Eq)
+pub enum Status {
+    Placed
+    Shipped
+}
+
+@derive(avro.Avro)
+pub struct Line {
+    pub sku: str
+    pub quantity: i32
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Order")
+pub struct Order {
+    pub id: i64
+    @avro.Avro(name: "customer_id")
+    pub customer: str
+    pub status: Status
+    pub lines: Vec<Line>
+    pub note: Option<str>
+}
+
+priv fn order() -> Order {
+    Order { id: 7, customer: "c-1", status: .Shipped, lines: [Line { sku: "a", quantity: 2 }], note: .None }
+}
+
+test "derived schema: a record with the type's fields, renames applied, Option fields defaulting to null" {
+    assert Order.avro_schema().json() == "{\"name\":\"shop.Order\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"customer_id\",\"type\":\"string\"},{\"name\":\"status\",\"type\":{\"name\":\"avro.Status\",\"type\":\"enum\",\"symbols\":[\"Placed\",\"Shipped\"]}},{\"name\":\"lines\",\"type\":{\"type\":\"array\",\"items\":{\"name\":\"avro.Line\",\"type\":\"record\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"}]}}},{\"name\":\"note\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+}
+
+test "derived value round trip" {
+    let back = Order.from_avro(Order.to_avro(order()))?
+    assert back.id == 7 && back.customer == "c-1" && back.status == .Shipped
+    assert back.lines.len() == 1 && back.lines[0].sku == "a" && back.lines[0].quantity == 2
+    assert back.note == .None
+}

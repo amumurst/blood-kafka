@@ -1,0 +1,157 @@
+/// The compile-time `@derive(avro.Avro)`: a struct becomes a record and a payload-free enum an enum.
+namespace avro
+
+priv struct Uses {
+    field_schema: std.meta.Def
+    record_schema: std.meta.Def
+    field_value: std.meta.Def
+    record_value: std.meta.Def
+    take_field: std.meta.Def
+    enum_schema: std.meta.Def
+    symbol: std.meta.Def
+    symbol_of: std.meta.Def
+    unknown_symbol: std.meta.Def
+}
+
+priv fn uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
+    Uses {
+        field_schema: std.meta.declared_use(s, "avro.internal.field_schema")?
+        record_schema: std.meta.declared_use(s, "avro.internal.record_schema")?
+        field_value: std.meta.declared_use(s, "avro.internal.field_value")?
+        record_value: std.meta.declared_use(s, "avro.internal.record_value")?
+        take_field: std.meta.declared_use(s, "avro.internal.take_field")?
+        enum_schema: std.meta.declared_use(s, "avro.internal.enum_schema")?
+        symbol: std.meta.declared_use(s, "avro.internal.symbol")?
+        symbol_of: std.meta.declared_use(s, "avro.internal.symbol_of")?
+        unknown_symbol: std.meta.declared_use(s, "avro.internal.unknown_symbol")?
+    }
+}
+
+/// The `name` attribute, or `fallback`; only `name` is accepted.
+priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str) -> str fails { std.meta.Refused } {
+    for a in attrs {
+        if a.key != "name" {
+            fail std.meta.Refused { field: what.clone(), reason: "unknown @avro.Avro attribute `${a.key}`" }
+        }
+    }
+    let name = std.meta.attr_str(attrs, "name", "")?
+    if name == "" { fallback.clone() } else { name }
+}
+
+priv fn check_avro_name(name: str, what: str) fails { std.meta.Refused } {
+    let bytes: [u8] = name
+    let start = true
+    let dot: u8 = '.'
+    let under: u8 = '_'
+    let a: u8 = 'a'
+    let z: u8 = 'z'
+    let big_a: u8 = 'A'
+    let big_z: u8 = 'Z'
+    let zero: u8 = '0'
+    let nine: u8 = '9'
+    for b in bytes {
+        let letter = (b >= a && b <= z) || (b >= big_a && b <= big_z) || b == under
+        let digit = b >= zero && b <= nine
+        if b == dot && !start {
+            start = true
+            continue
+        }
+        if !(letter || (digit && !start)) {
+            fail std.meta.Refused { field: what.clone(), reason: "`$name` isn't a valid Avro name; set one with @avro.Avro(name: ..)" }
+        }
+        start = false
+    }
+    if start {
+        fail std.meta.Refused { field: what.clone(), reason: "`$name` isn't a valid Avro name; set one with @avro.Avro(name: ..)" }
+    }
+}
+
+priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let schemas: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let x = std.meta.param(mut b, 0u32)
+    let names: Vec<str> = []
+    for f in fields {
+        let name = name_attr(f.attrs, f.name, f.name)?
+        check_avro_name(name, f.name)?
+        for n in names {
+            if n == name {
+                fail std.meta.Refused { field: f.name.clone(), reason: "two fields are called `$name` in the schema" }
+            }
+        }
+        names.push(name.clone())
+        let fname: str = f.name.clone()
+        schemas.push(quote { $(u.field_schema)::<$(f.ty)>($name) })
+        values.push(quote { $(u.field_value)::<$(f.ty)>($name, $x.$fname) })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(u.take_field)::<$(f.ty)>($x, $name)? } })
+    }
+    let schema_body: std.meta.Expr = quote { $(u.record_schema)($type_name, [..$schemas]) }
+    let to_body: std.meta.Expr = quote { $(u.record_value)($type_name, [..$values]) }
+    let from_body: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "avro_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
+        std.meta.ImplFn { name: "to_avro", overflow: std.meta.OverflowMode.Default, body: to_body },
+        std.meta.ImplFn { name: "from_avro", overflow: std.meta.OverflowMode.Default, body: from_body },
+    ])
+}
+
+priv fn derive_enum(s: std.meta.Schema, u: Uses, type_name: str, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let symbols: Vec<std.meta.Expr> = []
+    let to_arms: Vec<std.meta.MatchArm> = []
+    let from_arms: Vec<std.meta.MatchArm> = []
+    let none: Vec<std.meta.Field> = []
+    for v in variants {
+        if v.fields.len() != 0 {
+            fail std.meta.Refused { field: v.name.clone(), reason: "an Avro enum's variants can't carry fields" }
+        }
+        let symbol = name_attr(v.attrs, v.name, v.name)?
+        check_avro_name(symbol, v.name)?
+        symbols.push(quote { $symbol })
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", none)
+        to_arms.push(std.meta.arm(mut b, pat, quote { $(u.symbol)($symbol) }))
+        let text_pat = std.meta.str_pat(mut b, symbol)
+        let unit = std.meta.enum_unit(mut b, s.target, v.name)
+        from_arms.push(std.meta.arm(mut b, text_pat, unit))
+    }
+    let x = std.meta.param(mut b, 0u32)
+    let other_pat = std.meta.bind_pat(mut b, "other_symbol")
+    let other = std.meta.local(mut b, "other_symbol")
+    from_arms.push(std.meta.arm(mut b, other_pat, quote { fail $(u.unknown_symbol)($other) }))
+    let schema_body: std.meta.Expr = quote { $(u.enum_schema)($type_name, [..$symbols]) }
+    let to_body: std.meta.Expr = quote { match $x { ..$to_arms } }
+    let from_body: std.meta.Expr = quote { match $(u.symbol_of)($x)? { ..$from_arms } }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "avro_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
+        std.meta.ImplFn { name: "to_avro", overflow: std.meta.OverflowMode.Default, body: to_body },
+        std.meta.ImplFn { name: "from_avro", overflow: std.meta.OverflowMode.Default, body: from_body },
+    ])
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 {
+        fail std.meta.Refused { field: "", reason: "avro.Avro can't be derived for a generic type" }
+    }
+    if std.meta.recursive(s) {
+        fail std.meta.Refused { field: "", reason: "avro.Avro can't be derived for a type that contains itself" }
+    }
+    let type_name = name_attr(std.meta.def_attrs(s, s.target), "", info.path)?
+    check_avro_name(type_name, "")?
+    let u = uses(s)?
+    match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => derive_record(s, u, type_name, fields)?
+        std.meta.DefShape.Enum { linear: false, variants } => derive_enum(s, u, type_name, variants)?
+        _ => fail std.meta.Refused { field: "", reason: "avro.Avro is derived for a struct or a payload-free enum" }
+    }
+}
+
+/// Deriver entry point referenced by `@deriver(avro.derive_avro, ...)` on `avro.Avro`.
+@budget(max_steps: 4000000)
+pub fn derive_avro(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}

@@ -1,0 +1,177 @@
+/// Reading a schema from its JSON, as a schema registry hands it out.
+namespace avro
+
+priv struct Parser {
+    nodes: Vec<Node> = []
+    /// Full names of the named types defined so far, with their nodes.
+    names: Vec<str> = []
+    named_at: Vec<u64> = []
+}
+
+/// The schema in `json`. Named types may be referred to by name once defined, including from
+/// inside themselves.
+pub fn Schema.parse(json: str) -> Schema fails { AvroError } {
+    let src: [u8] = json
+    let p = Parser {}
+    let root = try { parse_type(mut p, std.json.Cursor.new(src), "", 0)? } catch {
+        std.json.Bad { at, field, expected, found } => fail AvroError { reason: "schema JSON: ${std.json.Bad { at, field, expected, found }.format_in(src)}" }
+        AvroError { reason } => fail AvroError { reason: "schema: $reason" }
+    }
+    Schema { nodes: p.nodes, root }
+}
+
+priv fn primitive(name: str) -> Option<Node> {
+    match name {
+        "null" => .Some(.Null)
+        "boolean" => .Some(.Boolean)
+        "int" => .Some(.Int)
+        "long" => .Some(.Long)
+        "float" => .Some(.Float)
+        "double" => .Some(.Double)
+        "bytes" => .Some(.Bytes)
+        "string" => .Some(.String)
+        _ => .None
+    }
+}
+
+/// `name` qualified by `namespace` unless it already has one.
+priv fn full_name(name: str, ns: str) -> str {
+    if name.contains(".") || ns == "" { name.clone() } else { "$ns.$name" }
+}
+
+/// The namespace part of a full name: `shop` for `shop.Order`.
+priv fn namespace_of(full: str) -> str {
+    let i = try { full.rfind(".")? } catch { std.NotFound { .. } => return "" }
+    full[0..i].clone()
+}
+
+priv fn push(mut p: Parser, move n: Node) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+priv fn define(mut p: Parser, full: str, at: u64) fails { AvroError } {
+    for n in p.names {
+        if n == full { fail AvroError { reason: "$full is defined twice" } }
+    }
+    p.names.push(full.clone())
+    p.named_at.push(at)
+}
+
+priv fn named(p: Parser, name: str, ns: str) -> u64 fails { AvroError } {
+    let full = full_name(name, ns)
+    for i in 0u64..p.names.len() {
+        if p.names[i] == full || p.names[i] == name { return p.named_at[i] }
+    }
+    fail AvroError { reason: "unknown type $full" }
+}
+
+priv const MAX_SCHEMA_DEPTH: u64 = 128
+
+priv fn parse_type(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { AvroError, std.json.Bad } {
+    if depth > MAX_SCHEMA_DEPTH { fail AvroError { reason: "nested deeper than $MAX_SCHEMA_DEPTH" } }
+    match c.kind()? {
+        .Str => {
+            let name = c.as_str()?
+            match primitive(name) {
+                .Some(n) => push(mut p, n)
+                .None => named(p, name, ns)?
+            }
+        }
+        .Array => {
+            let branches: Vec<u64> = []
+            let items = c
+            loop {
+                let next = items.next_elem()?
+                let .Some(item) = next else { break }
+                branches.push(parse_type(mut p, item, ns, depth + 1)?)
+            }
+            push(mut p, .Union { branches })
+        }
+        .Object => parse_object(mut p, c, ns, depth)?
+        _ => fail AvroError { reason: "a type is a name, an object or a union, not ${c.raw()?.len()} bytes of something else" }
+    }
+}
+
+priv fn required_str(c: std.json.Cursor, key: str, what: str) -> str fails { AvroError, std.json.Bad } {
+    match c.opt_str(key)? {
+        .Some(s) => s
+        .None => fail AvroError { reason: "$what has no \"$key\"" }
+    }
+}
+
+priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { AvroError, std.json.Bad } {
+    let .Some(ty) = c.get_field("type")? else { fail AvroError { reason: "an object type has no \"type\"" } }
+    if !(ty.kind()? is .Str) {
+        return parse_type(mut p, ty, ns, depth + 1)?
+    }
+    let kind = ty.as_str()?
+    if primitive(kind) is .Some { value: n } {
+        // A primitive with attributes, such as a logical type: the attributes don't change the bytes.
+        return push(mut p, n)
+    }
+    match kind {
+        "record" | "error" => {
+            let name = required_str(c, "name", "a record")?
+            let full = full_name(name, c.str_or("namespace", ns)?)
+            let inner = namespace_of(full)
+            let at = push(mut p, .Record { name: full.clone(), fields: [] })
+            define(mut p, full, at)?
+            let .Some(list) = c.get_field("fields")? else { fail AvroError { reason: "record $full has no \"fields\"" } }
+            let fields: Vec<FieldDef> = []
+            let items = list
+            loop {
+                let next = items.next_elem()?
+                let .Some(f) = next else { break }
+                let fname = required_str(f, "name", "a field of $full")?
+                let .Some(fty) = f.get_field("type")? else { fail AvroError { reason: "field $full.$fname has no \"type\"" } }
+                let node = parse_type(mut p, fty, inner, depth + 1)?
+                let default: Option<str> = match f.get_field("default")? {
+                    .Some(d) => {
+                        let raw = d.raw()?
+                        let text = try { std.bytes.to_str(raw)? } catch {
+                            std.Malformed { .. } => fail AvroError { reason: "the default of $full.$fname isn't UTF-8" }
+                        }
+                        .Some(text)
+                    }
+                    .None => .None
+                }
+                fields.push(FieldDef { name: fname, node, default })
+            }
+            p.nodes[at] = .Record { name: full, fields }
+            at
+        }
+        "enum" => {
+            let name = required_str(c, "name", "an enum")?
+            let full = full_name(name, c.str_or("namespace", ns)?)
+            let symbols: Vec<str> = []
+            let .Some(list) = c.get_field("symbols")? else { fail AvroError { reason: "enum $full has no \"symbols\"" } }
+            let items = list
+            loop {
+                let next = items.next_elem()?
+                let .Some(s) = next else { break }
+                symbols.push(s.as_str()?)
+            }
+            let at = push(mut p, .Enum { name: full.clone(), symbols })
+            define(mut p, full, at)?
+            at
+        }
+        "fixed" => {
+            let name = required_str(c, "name", "a fixed")?
+            let full = full_name(name, c.str_or("namespace", ns)?)
+            let size = c.field("size")?.as_u64()?
+            let at = push(mut p, .Fixed { name: full.clone(), size })
+            define(mut p, full, at)?
+            at
+        }
+        "array" => {
+            let items = parse_type(mut p, c.field("items")?, ns, depth + 1)?
+            push(mut p, .Array { items })
+        }
+        "map" => {
+            let values = parse_type(mut p, c.field("values")?, ns, depth + 1)?
+            push(mut p, .Map { values })
+        }
+        other => named(p, other, ns)?
+    }
+}

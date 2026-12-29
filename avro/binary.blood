@@ -1,0 +1,342 @@
+/// Avro's binary encoding. Bytes carry no types or names, so they are always read with the schema
+/// they were written with (the writer's schema), and only then turned into a Blood type.
+namespace avro
+
+/// `x` as Avro binary, with `T`'s own schema.
+pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { AvroError } {
+    write(T.avro_schema(), T.to_avro(x))?
+}
+
+/// Bytes written with schema `writer`, read as a `T`.
+pub fn decode<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
+    T.from_avro(read(writer, bytes)?)?
+}
+
+/// `v` as Avro binary with schema `s`; fails if `v` doesn't fit `s`.
+pub fn write(s: Schema, v: Value) -> Vec<u8> fails { AvroError } {
+    let out = std.bytes.Bytes.new()
+    write_node(s, s.root(), v, mut out, "")?
+    out.into_vec()
+}
+
+/// One value of schema `s` from `bytes`, which must hold exactly that.
+pub fn read(s: Schema, bytes: [u8]) -> Value fails { AvroError } {
+    let at: u64 = 0
+    let v = read_node(s, s.root(), bytes, mut at, 0)?
+    if at != bytes.len() {
+        fail AvroError { reason: "${bytes.len() - at} bytes left over after the value" }
+    }
+    v
+}
+
+priv fn put_long(mut out: std.bytes.Bytes, n: i64) {
+    let z: u64 = (n.to_u64() << 1) ^ (n >> 63).to_u64()
+    while z >= 0x80 {
+        out.push_byte((z & 0x7f | 0x80).to_u8())
+        z = z >> 7
+    }
+    out.push_byte(z.to_u8())
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    put_long(mut out, b.len().to_i64())
+    out.push_bytes(b)
+}
+
+priv fn at_path(path: str, reason: str) -> AvroError {
+    if path == "" { AvroError { reason: reason.clone() } } else { AvroError { reason: "$path: $reason" } }
+}
+
+priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { AvroError } {
+    let node = s.node(at)
+    match node {
+        .Null => if !(v is .Null) { fail at_path(path, "expected null, got ${v.kind()}") }
+        .Boolean => match v {
+            .Boolean { value } => out.push_byte(if value { 1u8 } else { 0u8 })
+            other => fail at_path(path, "expected boolean, got ${other.kind()}")
+        }
+        .Int => match v {
+            .Int { value } => put_long(mut out, value.to_i64())
+            other => fail at_path(path, "expected int, got ${other.kind()}")
+        }
+        .Long => match v {
+            .Long { value } => put_long(mut out, value)
+            .Int { value } => put_long(mut out, value.to_i64())
+            other => fail at_path(path, "expected long, got ${other.kind()}")
+        }
+        .Float => match v {
+            .Float { value } => out.push_u32_le(std.f32.to_bits(value))
+            other => fail at_path(path, "expected float, got ${other.kind()}")
+        }
+        .Double => match v {
+            .Double { value } => out.push_u64_le(std.f64.to_bits(value))
+            .Float { value } => out.push_u64_le(std.f64.to_bits(value.to_f64()))
+            other => fail at_path(path, "expected double, got ${other.kind()}")
+        }
+        .Bytes => match v {
+            .Bytes { value } => put_bytes(mut out, value)
+            other => fail at_path(path, "expected bytes, got ${other.kind()}")
+        }
+        .String => match v {
+            .String { value } => put_bytes(mut out, std.bytes.of_str(value))
+            other => fail at_path(path, "expected string, got ${other.kind()}")
+        }
+        .Fixed { name, size } => match v {
+            .Fixed { value } => {
+                if value.len() != size { fail at_path(path, "$name is $size bytes, not ${value.len()}") }
+                out.push_bytes(value)
+            }
+            other => fail at_path(path, "expected fixed $name, got ${other.kind()}")
+        }
+        .Enum { name, symbols } => match v {
+            .Enum { symbol } => {
+                for i in 0u64..symbols.len() {
+                    if symbols[i] == symbol {
+                        put_long(mut out, i.to_i64())
+                        return
+                    }
+                }
+                fail at_path(path, "$symbol is not a symbol of $name")
+            }
+            other => fail at_path(path, "expected enum $name, got ${other.kind()}")
+        }
+        .Record { name, fields } => match v {
+            .Record { fields: values, .. } => {
+                for f in fields {
+                    let inner = if path == "" { f.name.clone() } else { "$path.${f.name}" }
+                    let found = for fv in values {
+                        if fv.name == f.name {
+                            write_node(s, f.node, fv.value, mut out, inner)?
+                            break true
+                        }
+                    } else { false }
+                    if !found { fail at_path(inner, "missing") }
+                }
+            }
+            other => fail at_path(path, "expected record $name, got ${other.kind()}")
+        }
+        .Array { items } => match v {
+            .Array { items: values } => {
+                if values.len() > 0 {
+                    put_long(mut out, values.len().to_i64())
+                    for i in 0u64..values.len() {
+                        write_node(s, items, values[i], mut out, "$path[$i]")?
+                    }
+                }
+                out.push_byte(0u8)
+            }
+            other => fail at_path(path, "expected array, got ${other.kind()}")
+        }
+        .Map { values } => match v {
+            .Map { entries } => {
+                if entries.len() > 0 {
+                    put_long(mut out, entries.len().to_i64())
+                    for e in entries {
+                        put_bytes(mut out, std.bytes.of_str(e.key))
+                        write_node(s, values, e.value, mut out, "$path[${e.key}]")?
+                    }
+                }
+                out.push_byte(0u8)
+            }
+            other => fail at_path(path, "expected map, got ${other.kind()}")
+        }
+        .Union { branches } => {
+            let branch = pick_branch(s, branches, v)
+            let .Some(i) = branch else { fail at_path(path, "no branch of the union takes a ${v.kind()}") }
+            put_long(mut out, i.to_i64())
+            write_node(s, branches[i], v, mut out, path)?
+        }
+    }
+}
+
+/// The union branch a value is written as: the first of its own kind (a record or enum of the same
+/// name), else the first it can be promoted to.
+priv fn pick_branch(s: Schema, branches: Vec<u64>, v: Value) -> Option<u64> {
+    for i in 0u64..branches.len() {
+        if exact(s.node(branches[i]), v) { return .Some(i) }
+    }
+    for i in 0u64..branches.len() {
+        let fits = match (s.node(branches[i]), v) {
+            (.Long, .Int { .. }) => true
+            (.Double, .Float { .. }) => true
+            _ => false
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exact(n: Node, v: Value) -> bool {
+    match (n, v) {
+        (.Null, .Null) => true
+        (.Boolean, .Boolean { .. }) => true
+        (.Int, .Int { .. }) => true
+        (.Long, .Long { .. }) => true
+        (.Float, .Float { .. }) => true
+        (.Double, .Double { .. }) => true
+        (.Bytes, .Bytes { .. }) => true
+        (.String, .String { .. }) => true
+        (.Array { .. }, .Array { .. }) => true
+        (.Map { .. }, .Map { .. }) => true
+        (.Record { name, .. }, .Record { name: other, .. }) => name == other
+        (.Enum { symbols, .. }, .Enum { symbol }) => symbols.contains(symbol)
+        (.Fixed { size, .. }, .Fixed { value }) => value.len() == size
+        _ => false
+    }
+}
+
+/// How deep a value may nest before reading refuses it (a recursive schema can nest without end).
+priv const MAX_DEPTH: u64 = 256
+
+priv fn truncated(what: str) -> AvroError {
+    AvroError { reason: "truncated: the bytes end inside $what" }
+}
+
+priv fn get_long(bytes: [u8], mut at: u64) -> i64 fails { AvroError } {
+    let z: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= bytes.len() { fail truncated("a number") }
+        if shift >= 64 { fail AvroError { reason: "a number is longer than 10 bytes" } }
+        let b = bytes[at]
+        at += 1
+        z = z | ((b & 0x7f).to_u64() << shift)
+        if b < 0x80 { break }
+        shift += 7
+    }
+    (z >> 1).to_i64() ^ (0 - (z & 1).to_i64())
+}
+
+priv fn get_int(bytes: [u8], mut at: u64) -> i32 fails { AvroError } {
+    let n = get_long(bytes, mut at)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+        fail AvroError { reason: "$n doesn't fit an int" }
+    }
+    n.to_i32()
+}
+
+priv fn get_len(bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+    let n = get_long(bytes, mut at)?
+    if n < 0 || n.to_u64() > bytes.len() - at {
+        fail AvroError { reason: "a length of $n doesn't fit the ${bytes.len() - at} bytes left" }
+    }
+    n.to_u64()
+}
+
+priv fn get_bytes(bytes: [u8], mut at: u64) -> Vec<u8> fails { AvroError } {
+    let n = get_len(bytes, mut at)?
+    let out = bytes[at..at + n].to_vec()
+    at += n
+    out
+}
+
+/// The item count of the next block of an array or map, 0 at the end.
+priv fn get_block(bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+    let n = get_long(bytes, mut at)?
+    if n == 0 { return 0 }
+    if n < 0 {
+        // A negative count is followed by the block's size in bytes, for skipping.
+        let _ = get_long(bytes, mut at)?
+        if n == std.i64.MIN { fail AvroError { reason: "a block count is out of range" } }
+        return (0 - n).to_u64()
+    }
+    n.to_u64()
+}
+
+priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { AvroError } {
+    if depth > MAX_DEPTH { fail AvroError { reason: "values nest deeper than $MAX_DEPTH" } }
+    match s.node(at_node) {
+        .Null => .Null
+        .Boolean => {
+            if at >= bytes.len() { fail truncated("a boolean") }
+            let b = bytes[at]
+            at += 1
+            match b {
+                0 => .Boolean { value: false }
+                1 => .Boolean { value: true }
+                _ => fail AvroError { reason: "a boolean is 0 or 1, not $b" }
+            }
+        }
+        .Int => .Int { value: get_int(bytes, mut at)? }
+        .Long => .Long { value: get_long(bytes, mut at)? }
+        .Float => {
+            if bytes.len() - at < 4 { fail truncated("a float") }
+            let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+            at += 4
+            .Float { value: v }
+        }
+        .Double => {
+            if bytes.len() - at < 8 { fail truncated("a double") }
+            let v = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+            at += 8
+            .Double { value: v }
+        }
+        .Bytes => .Bytes { value: get_bytes(bytes, mut at)? }
+        .String => {
+            let raw = get_bytes(bytes, mut at)?
+            let text = try { std.bytes.to_str(raw)? } catch {
+                std.Malformed { .. } => fail AvroError { reason: "a string isn't UTF-8" }
+            }
+            .String { value: text }
+        }
+        .Fixed { size, .. } => {
+            if bytes.len() - at < size { fail truncated("a fixed") }
+            let v = bytes[at..at + size].to_vec()
+            at += size
+            .Fixed { value: v }
+        }
+        .Enum { name, symbols } => {
+            let i = get_long(bytes, mut at)?
+            if i < 0 || i.to_u64() >= symbols.len() {
+                fail AvroError { reason: "$i is not a symbol index of $name" }
+            }
+            .Enum { symbol: symbols[i.to_u64()].clone() }
+        }
+        .Record { name, fields } => {
+            let values: Vec<FieldValue> = []
+            for f in fields {
+                let v = read_node(s, f.node, bytes, mut at, depth + 1)?
+                values.push(FieldValue { name: f.name.clone(), value: v })
+            }
+            .Record { name: name.clone(), fields: values }
+        }
+        .Array { items } => {
+            let out: Vec<Value> = []
+            loop {
+                let n = get_block(bytes, mut at)?
+                if n == 0 { break }
+                // Every item but a null or an empty record takes a byte, so a count beyond the bytes
+                // left is a lie; refuse it before allocating for it.
+                if n > bytes.len() - at + 1024 { fail AvroError { reason: "an array block of $n items doesn't fit the bytes left" } }
+                for _ in 0u64..n {
+                    out.push(read_node(s, items, bytes, mut at, depth + 1)?)
+                }
+            }
+            .Array { items: out }
+        }
+        .Map { values } => {
+            let out: Vec<MapEntry> = []
+            loop {
+                let n = get_block(bytes, mut at)?
+                if n == 0 { break }
+                if n > bytes.len() - at { fail AvroError { reason: "a map block of $n entries doesn't fit the bytes left" } }
+                for _ in 0u64..n {
+                    let raw = get_bytes(bytes, mut at)?
+                    let key = try { std.bytes.to_str(raw)? } catch {
+                        std.Malformed { .. } => fail AvroError { reason: "a map key isn't UTF-8" }
+                    }
+                    let v = read_node(s, values, bytes, mut at, depth + 1)?
+                    out.push(MapEntry { key, value: v })
+                }
+            }
+            .Map { entries: out }
+        }
+        .Union { branches } => {
+            let i = get_long(bytes, mut at)?
+            if i < 0 || i.to_u64() >= branches.len() {
+                fail AvroError { reason: "$i is not a branch of a union of ${branches.len()}" }
+            }
+            read_node(s, branches[i.to_u64()], bytes, mut at, depth + 1)?
+        }
+    }
+}

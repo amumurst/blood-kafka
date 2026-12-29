@@ -1,0 +1,237 @@
+/// Blood types as Avro. `@derive(avro.Avro)` on a struct makes it an Avro record, and on an enum
+/// without payloads an Avro enum; the schema is built from the type, so the two can't disagree.
+///
+/// | Blood | Avro |
+/// |---|---|
+/// | `bool` | `boolean` |
+/// | `i32` / `i64` | `int` / `long` |
+/// | `f32` / `f64` | `float` / `double` |
+/// | `str` | `string` |
+/// | `avro.Bytes` | `bytes` |
+/// | `Option<T>` | `["null", T]`, default `null` |
+/// | `Vec<T>` | `array` |
+/// | `std.Map<str, T>` | `map` |
+///
+/// Reading follows Avro's resolution rules, so data written with an older or newer version of a
+/// schema still reads: fields are matched by name, fields the reader doesn't know are skipped, a
+/// field the writer didn't have reads as its default (`Option` fields: `.None`), and an `int` reads
+/// as an `i64`, `f32` or `f64`, a `long` as an `f32` or `f64`, a `float` as an `f64`, and a `string`
+/// and `bytes` as each other.
+namespace avro
+
+/// Data that doesn't fit the type it's read as.
+pub struct AvroError {
+    pub reason: str
+}
+
+pub fn AvroError.show(e: AvroError) -> str {
+    e.reason.clone()
+}
+
+/// What `@avro.Avro(..)` may set. On a field: `name`, the field's name in the schema when it isn't
+/// the Blood name. On the type: `name`, the schema's full name when it isn't the Blood path.
+pub struct AvroAttrs {
+    pub name: str = ""
+}
+
+@deriver(avro.derive_avro, attrs: avro.AvroAttrs, uses: [avro.internal.field_schema, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol])
+pub trait Avro {
+    fn avro_schema() -> Schema;
+    fn to_avro(x: Self) -> Value;
+    fn from_avro(v: Value) -> Self from {} fails { AvroError };
+}
+
+/// `bytes`: a `Vec<u8>` is an `array` of ints, like any other `Vec`.
+pub struct Bytes {
+    pub data: Vec<u8>
+}
+
+priv fn mismatch(want: str, v: Value) -> AvroError {
+    AvroError { reason: "expected $want, got ${v.kind()}" }
+}
+
+impl Avro for bool {
+    fn avro_schema() -> Schema { Schema.boolean() }
+    fn to_avro(x: bool) -> Value { .Boolean { value: x } }
+    fn from_avro(v: Value) -> bool fails { AvroError } {
+        match v {
+            .Boolean { value } => value
+            other => fail mismatch("boolean", other)
+        }
+    }
+}
+
+impl Avro for i32 {
+    fn avro_schema() -> Schema { Schema.int() }
+    fn to_avro(x: i32) -> Value { .Int { value: x } }
+    fn from_avro(v: Value) -> i32 fails { AvroError } {
+        match v {
+            .Int { value } => value
+            other => fail mismatch("int", other)
+        }
+    }
+}
+
+impl Avro for i64 {
+    fn avro_schema() -> Schema { Schema.long() }
+    fn to_avro(x: i64) -> Value { .Long { value: x } }
+    fn from_avro(v: Value) -> i64 fails { AvroError } {
+        match v {
+            .Long { value } => value
+            .Int { value } => value.to_i64()
+            other => fail mismatch("long", other)
+        }
+    }
+}
+
+impl Avro for f32 {
+    fn avro_schema() -> Schema { Schema.float() }
+    fn to_avro(x: f32) -> Value { .Float { value: x } }
+    fn from_avro(v: Value) -> f32 fails { AvroError } {
+        match v {
+            .Float { value } => value
+            .Int { value } => value.to_f32()
+            .Long { value } => value.to_f32()
+            other => fail mismatch("float", other)
+        }
+    }
+}
+
+impl Avro for f64 {
+    fn avro_schema() -> Schema { Schema.double() }
+    fn to_avro(x: f64) -> Value { .Double { value: x } }
+    fn from_avro(v: Value) -> f64 fails { AvroError } {
+        match v {
+            .Double { value } => value
+            .Float { value } => value.to_f64()
+            .Int { value } => value.to_f64()
+            .Long { value } => value.to_f64()
+            other => fail mismatch("double", other)
+        }
+    }
+}
+
+impl Avro for str {
+    fn avro_schema() -> Schema { Schema.string() }
+    fn to_avro(x: str) -> Value { .String { value: x.clone() } }
+    fn from_avro(v: Value) -> str fails { AvroError } {
+        match v {
+            .String { value } => value.clone()
+            .Bytes { value } => try { std.bytes.to_str(value)? } catch {
+                std.Malformed { .. } => fail AvroError { reason: "bytes read as a string aren't UTF-8" }
+            }
+            other => fail mismatch("string", other)
+        }
+    }
+}
+
+impl Avro for Bytes {
+    fn avro_schema() -> Schema { Schema.bytes() }
+    fn to_avro(x: Bytes) -> Value { .Bytes { value: x.data.clone() } }
+    fn from_avro(v: Value) -> Bytes fails { AvroError } {
+        match v {
+            .Bytes { value } => Bytes { data: value.clone() }
+            .String { value } => Bytes { data: std.bytes.of_str(value) }
+            other => fail mismatch("bytes", other)
+        }
+    }
+}
+
+impl<T: Avro> Avro for Option<T> {
+    fn avro_schema() -> Schema { Schema.union([Schema.null(), T.avro_schema()]) }
+    fn to_avro(x: Option<T>) -> Value {
+        match x {
+            .Some(v) => T.to_avro(v)
+            .None => .Null
+        }
+    }
+    fn from_avro(v: Value) -> Option<T> fails { AvroError } {
+        match v {
+            .Null => .None
+            other => .Some(T.from_avro(other)?)
+        }
+    }
+}
+
+impl<T: Avro> Avro for Vec<T> {
+    fn avro_schema() -> Schema { Schema.array(T.avro_schema()) }
+    fn to_avro(x: Vec<T>) -> Value {
+        let items: Vec<Value> = []
+        for e in x { items.push(T.to_avro(e)) }
+        .Array { items }
+    }
+    fn from_avro(v: Value) -> Vec<T> fails { AvroError } {
+        match v {
+            .Array { items } => {
+                let out: Vec<T> = []
+                for i in 0u64..items.len() {
+                    let item = try { T.from_avro(items[i])? } catch {
+                        e => fail AvroError { reason: "[$i]: ${e.reason}" }
+                    }
+                    out.push(item)
+                }
+                out
+            }
+            other => fail mismatch("array", other)
+        }
+    }
+}
+
+/// A record field's schema; `Option` fields (unions starting with `null`) default to `null`.
+pub fn avro.internal.field_schema<T: Avro>(name: str) -> NamedSchema {
+    let schema = T.avro_schema()
+    let default: Option<str> = match schema.node(schema.root()) {
+        .Union { branches } => if branches.len() > 0 && schema.node(branches[0]) is .Null { .Some("null") } else { .None }
+        _ => .None
+    }
+    NamedSchema { name: name.clone(), schema, default }
+}
+
+pub fn avro.internal.record_schema(name: str, fields: Vec<NamedSchema>) -> Schema {
+    Schema.record(name, fields)
+}
+
+pub fn avro.internal.field_value<T: Avro>(name: str, x: T) -> FieldValue {
+    FieldValue { name: name.clone(), value: T.to_avro(x) }
+}
+
+pub fn avro.internal.record_value(name: str, fields: Vec<FieldValue>) -> Value {
+    .Record { name: name.clone(), fields: fields.clone() }
+}
+
+/// Field `name` of record `v` as a `T`. A field the writer didn't have reads as `T`'s value for
+/// `null`, so it works for `Option` fields and fails for others.
+pub fn avro.internal.take_field<T: Avro>(v: Value, name: str) -> T fails { AvroError } {
+    let .Record { fields, .. } = v else { fail mismatch("record", v) }
+    let found: Option<Value> = for f in fields {
+        if f.name == name { break .Some(f.value.clone()) }
+    } else { .None }
+    let present = found is .Some
+    try { T.from_avro(found ?? .Null)? } catch {
+        e => if present {
+            fail AvroError { reason: "$name: ${e.reason}" }
+        } else {
+            fail AvroError { reason: "$name: missing, and it has no default" }
+        }
+    }
+}
+
+pub fn avro.internal.enum_schema(name: str, symbols: Vec<str>) -> Schema {
+    Schema.enumeration(name, symbols)
+}
+
+pub fn avro.internal.symbol(name: str) -> Value {
+    .Enum { symbol: name.clone() }
+}
+
+pub fn avro.internal.symbol_of(v: Value) -> str fails { AvroError } {
+    match v {
+        .Enum { symbol } => symbol.clone()
+        .String { value } => value.clone()
+        other => fail mismatch("enum", other)
+    }
+}
+
+pub fn avro.internal.unknown_symbol(symbol: str) -> AvroError {
+    AvroError { reason: "unknown symbol $symbol" }
+}

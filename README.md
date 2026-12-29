@@ -22,10 +22,13 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - SASL/PLAIN and SASL/SCRAM-SHA-256 or -512 (the broker's signature is checked too).
 - Typed keys and values: `Topic<K, V>` with string, integer, float, byte and JSON formats laid out like the Java
   serializers; records that don't decode come back as values, ready for a dead-letter topic (see below).
+- Avro values with a Confluent-compatible schema registry: schemas derived from Blood types, schema evolution on
+  read, the same bytes as Confluent's serializers (see below).
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing, Avro and Schema Registry.
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: logical types
+(timestamps, decimals, UUIDs), Avro keys, aliases, and field defaults other than `null`.
 
 ## Consuming in a group
 
@@ -98,6 +101,53 @@ for i in 0..lease.len() {
     }
 }
 ```
+
+## Avro and a schema registry
+
+Two packages: `avro` is Avro itself and knows nothing about Kafka; `kafka.avro` adds the schema registry and
+Avro topics. `@derive(avro.Avro)` makes a struct a record and a payload-free enum an Avro enum. The schema is built
+from the type at compile time, so the schema you register can't drift from the code that writes it:
+
+```blood
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Order")        // the schema's full name; by default the Blood path
+struct Order {
+    id: i64
+    item: str
+    @avro.Avro(name: "status_code")   // a field's name in the schema
+    status: Option<Status>            // ["null", ...] with default null
+}
+
+let orders: kafka.avro.AvroTopic<str, Order> = kafka.avro.AvroTopic { name: "orders" }
+let w = orders.writer()?                          // needs { Registry }: registers "orders-value"
+p.send(mut c, [w.record("o-1", Order { id: 1, item: "lamp", status: .None })?])?
+
+match orders.decode(lease.records[i])? {          // needs { Registry }
+    .Ok(r) => handle(r.value)
+    .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+}
+```
+
+What the types and services enforce:
+- **Producing:** a record needs an `AvroWriter`, and the only way to get one is to register the schema. So no record
+  can carry a schema id the registry doesn't know. A schema the registry rejects as incompatible fails at `writer()`,
+  at startup, not in the middle of producing.
+- **Consuming:** decoding looks up the writer's schema by the id in the record (cached) and resolves it against your
+  type. Data written with an older or newer compatible version still reads: fields are matched by name, unknown ones
+  are skipped, missing `Option` fields read as `.None`, and numbers widen (`int` to `long`, and so on).
+- **Failures:** a record that isn't framed, has an id the registry doesn't know, or doesn't read as your type comes back
+  as `Undecodable`, for a dead-letter topic. A registry that can't be reached fails the call instead, because that's
+  not the record's fault: retry, don't park it.
+- **Wiring:** `Registry.Live(url)` needs `http.Client`, so TLS, auth headers (`http.Client.Bearer`,
+  `http.Client.DefaultHeader` for basic auth) and retries come from HTTP layers. `Registry.Memory` is an in-memory
+  registry for tests. Like a real one, it shares ids across subjects and refuses a version that isn't backward
+  compatible with the subject's latest.
+
+`avro` also works on its own: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
+`Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, and `avro.Value`
+for data without a Blood type. Types map as `bool`, `i32`/`i64`, `f32`/`f64`, `str`, `avro.Bytes` (`bytes`),
+`Option<T>`, `Vec<T>` (`array`), records and enums. Values go through `avro.Value` on the way to bytes, which costs an
+allocation per field. Writing straight from the type would be faster.
 
 ## Transactions
 
@@ -211,6 +261,8 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |
+| `avro/` | Package `avro`: schemas (parse, canonical form, compatibility), binary encoding, `@derive(avro.Avro)` |
+| `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), Confluent framing, `AvroTopic` |
 
 ## Tests
 
@@ -255,6 +307,16 @@ KAFKA_IT_TLS_CA=~/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood t
 
 On macOS, keep `DIR` under your home directory: the podman VM doesn't share `/tmp`.
 
+Schema registry: `tools/registry-broker.sh` starts a broker and a Confluent Schema Registry in one pod (stop the
+plain broker first; both use 9092). To check the result with Confluent's own Java deserializer, pass the topic the
+test made (`curl localhost:8081/subjects` lists it as `it-avro-<n>-value`):
+
+```sh
+tools/registry-broker.sh
+KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag registry
+scala tools/java-reference/avro-read-ours.scala -- it-avro-<n> localhost:9092 http://localhost:8081
+```
+
 The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.
 
 ### Reference vectors
@@ -266,6 +328,7 @@ checked against what Java actually writes. The scripts in `tools/java-reference/
 ```sh
 scala tools/java-reference/records.scala    # murmur2 and record batches for every codec
 scala tools/java-reference/messages.scala   # protocol requests and responses
+scala tools/java-reference/avro.scala       # Avro binary and canonical form (Apache Avro 1.12)
 ```
 
 `read-ours.scala` goes the other way: it decodes batches this library wrote (`ours.txt`, one `BATCH <codec> <hex>` per

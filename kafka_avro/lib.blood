@@ -1,0 +1,2 @@
+/// Avro on Kafka with a Confluent-compatible schema registry.
+namespace kafka.avro
