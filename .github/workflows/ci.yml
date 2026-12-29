@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the Blood toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          # The installer from the same tag, asked for that exact version; it checks the archive's SHA-256.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Put Blood on the PATH
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" -V
+
+      - name: Cache packages and the compiler store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood/pkgs
+            .blood/store-main
+          key: blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-${{ github.sha }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
+            blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: blood check
+        run: blood --frozen check
+
+      - name: blood lint
+        run: blood --frozen lint
+
+      - name: blood test
+        # Tests tagged `it` need a real broker.
+        run: blood --frozen test --skip-tag it
+
+      - name: Sealed fields don't compile from another package
+        run: tools/compile-fail/check.sh
