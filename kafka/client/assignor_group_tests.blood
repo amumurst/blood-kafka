@@ -1,0 +1,279 @@
+namespace kafka
+
+// Assignors and cooperative rebalancing in a group on the memory broker: two real members handing
+// partitions over, ghosts, the protocol vote, and subscribing by pattern.
+
+fn coop_config() -> GroupConfig {
+    GroupConfig { group_id: "coop", topics: ["t"], rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+}
+
+/// Partition numbers of `tps`, sorted.
+fn numbers(tps: [TopicPartition]) -> Vec<i32> {
+    let out = [tp.partition for tp in tps]
+    out.sort()
+    out
+}
+
+/// Polls `g`; returns the values it got and the rebalance it reported. `accept_only` records the
+/// progress without committing.
+fn poll_values(mut g: GroupConsumer, accept_only: bool) -> (Vec<str>, Option<Rebalance>) needs { Kafka } fails { ClientError } {
+    let lease = g.poll()?
+    let rebalance = lease.rebalance.clone()
+    let out = [text(lease.records[i].value) for i in 0..lease.len()]
+    if accept_only {
+        let _ = g.accept(lease.done())
+    } else {
+        let _ = g.commit(lease.done())?
+    }
+    (out, rebalance)
+}
+
+/// The partitions `rebalance` revoked and assigned, or empty lists without one.
+fn moved(r: Option<Rebalance>) -> (Vec<i32>, Vec<i32>) {
+    match r {
+        .Some(x) => (numbers(x.revoked), numbers(x.assigned))
+        .None => ([], [])
+    }
+}
+
+/// What the second member saw in `cooperative_hand_over`.
+struct HandOver {
+    /// The first member's first rejoin: what it gave up and got, what it owned after, and what it
+    /// had accepted (not committed) that is still there.
+    a_revoked: Vec<i32>
+    a_assigned: Vec<i32>
+    a_owns: Vec<i32>
+    a_kept_progress: Vec<i32>
+    /// The second member's rejoin in the second round.
+    b_assigned: Vec<i32>
+    b_values: Vec<str>
+    /// After both settle.
+    a_final: Vec<i32>
+    b_final: Vec<i32>
+    a_final_revoked: Vec<i32>
+    same_generation: bool
+}
+
+fn cooperative_hand_over(mut a: GroupConsumer) -> HandOver needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let b = GroupConsumer.new(coop_config())?
+    defer b.close()
+    let _ = poll_values(mut b, false)?                       // joins; no leader yet, so it owns nothing
+    std.sys.Clock.sleep(std.time.millis(3_001))
+    // A rejoins as leader: it keeps two partitions and gives two up, holding them back from B this round.
+    let (_, first) = poll_values(mut a, true)?
+    let (a_revoked, a_assigned) = moved(first)
+    let a_owns = numbers(owned_of(a))
+    let a_kept_progress = [o.partition for o in a.processed()]
+    a_kept_progress.sort()
+    // A rejoins at once (it gave partitions up); B rejoins on its next heartbeat and leads round two.
+    let _ = poll_values(mut a, false)?
+    std.sys.Clock.sleep(std.time.millis(3_001))
+    let (b_values, second) = poll_values(mut b, false)?
+    let (_, b_assigned) = moved(second)
+    std.sys.Clock.sleep(std.time.millis(3_001))
+    let (_, last) = poll_values(mut a, false)?
+    let (a_final_revoked, _) = moved(last)
+    HandOver { a_revoked, a_assigned, a_owns, a_kept_progress, b_assigned, b_values, a_final: numbers(owned_of(a)), b_final: numbers(owned_of(b)), a_final_revoked, same_generation: a.generation_id() == b.generation_id() }
+}
+
+test "cooperative: a joining member gets its share in a second round, and the first keeps its partitions and progress" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        provide { Kafka.Live(memory_config()) } {
+            for p in 0..4i32 {
+                let _ = send_plain([memory_record(p, "a$p")])?
+            }
+            let a = GroupConsumer.new(coop_config())?
+            defer a.close()
+            let (first, joined) = poll_values(mut a, true)?          // accepted, not committed
+            assert first.len() == 4
+            let all: Vec<i32> = [0, 1, 2, 3]
+            assert moved(joined).1 == all
+            assert a.assignor() == .Some(Assignor.CooperativeSticky)
+            for p in 0..4i32 {
+                let _ = send_plain([memory_record(p, "b$p")])?
+            }
+            let h = cooperative_hand_over(mut a)?
+            let kept: Vec<i32> = [0, 1]
+            let moving: Vec<i32> = [2, 3]
+            assert h.a_revoked == moving
+            assert h.a_assigned.is_empty()                         // nothing new for A, nothing lost
+            assert h.a_owns == kept
+            assert h.a_kept_progress == kept                       // the kept partitions' progress stays
+            // A committed what it had accepted of the revoked partitions before they moved, so B
+            // starts after them: b2 and b3 once, no a-records again.
+            for p in 0..4i32 {
+                assert MemoryControl.committed("coop", "t", p) >= 1
+            }
+            assert h.b_assigned == moving
+            let want_b: Vec<str> = ["b2", "b3"]
+            let got_b = h.b_values.clone()
+            got_b.sort()
+            assert got_b == want_b
+            assert h.a_final == kept
+            assert h.b_final == moving
+            assert h.a_final_revoked.is_empty()                    // A never gave up 0 and 1
+            assert h.same_generation
+        }
+    }
+}
+
+test "cooperative: a member that leaves hands its partitions to the one that stays, which gives up nothing" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(coop_config())?
+            defer a.close()
+            let _ = poll_values(mut a, false)?
+            MemoryControl.add_member("coop", "ghost", ["t"])
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            // Round one: A keeps two; the ghost gets nothing yet. A gives two up and rejoins: round two.
+            let (_, first) = poll_values(mut a, false)?
+            let moving: Vec<i32> = [2, 3]
+            assert moved(first).0 == moving
+            assert MemoryControl.assignment_of("coop", "ghost").is_empty()
+            let _ = poll_values(mut a, false)?
+            assert numbers(MemoryControl.assignment_of("coop", "ghost")) == moving
+            // The ghost leaves: A takes its partitions on, keeping its own.
+            MemoryControl.remove_member("coop", "ghost")
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let (_, back) = poll_values(mut a, false)?
+            assert moved(back).0.is_empty()
+            assert moved(back).1 == moving
+            let all: Vec<i32> = [0, 1, 2, 3]
+            assert numbers(owned_of(a)) == all
+        }
+    }
+}
+
+test "eager assignors in a group: sticky keeps partitions across a rebalance, round robin spreads two topics" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        MemoryControl.create_topic("u", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let s = GroupConsumer.new(GroupConfig { group_id: "sticky", topics: ["t"], rebalancing: .Eager { assignors: [.Sticky] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            defer s.close()
+            let _ = poll_values(mut s, false)?
+            MemoryControl.add_member("sticky", "a-ghost", ["t"])            // sorts first: range would move 0 and 1
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let (_, r) = poll_values(mut s, false)?
+            let all: Vec<i32> = [0, 1, 2, 3]
+            let kept: Vec<i32> = [0, 1]
+            assert moved(r).0 == all                                     // eager: everything revoked first
+            assert numbers(owned_of(s)) == kept                            // and its own given back
+            assert s.assignor() == .Some(Assignor.Sticky)
+            let rr = GroupConsumer.new(GroupConfig { group_id: "rr", topics: ["t", "u"], rebalancing: .Eager { assignors: [.RoundRobin] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            defer rr.close()
+            MemoryControl.add_member("rr", "z-ghost", ["t", "u"])
+            let _ = poll_values(mut rr, false)?
+            // Round robin over t-0..3, u-0..1 between the member and the ghost (which sorts after it).
+            let mine = owned_of(rr)
+            assert mine.len() == 3
+            assert mine.contains(TopicPartition { topic: "t", partition: 0 })
+            assert mine.contains(TopicPartition { topic: "t", partition: 2 })
+            assert mine.contains(TopicPartition { topic: "u", partition: 0 })
+        }
+    }
+}
+
+test "protocol vote: the group runs the assignor everyone offers, and refuses a member that shares none" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            // The first step of moving to cooperative: offer cooperative-sticky first, range after.
+            let upgrading = GroupConfig { group_id: "vote", topics: ["t"], rebalancing: .Eager { assignors: [.CooperativeSticky, .Range] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+            let a = GroupConsumer.new(upgrading.clone())?
+            defer a.close()
+            let _ = poll_values(mut a, false)?
+            assert a.assignor() == .Some(Assignor.CooperativeSticky)
+            let b = GroupConsumer.new(GroupConfig { group_id: "vote", topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            defer b.close()
+            let _ = poll_values(mut b, false)?
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let _ = poll_values(mut a, false)?
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let _ = poll_values(mut b, false)?
+            assert a.assignor() == .Some(Assignor.Range)                 // the only one both offer
+            assert b.assignor() == .Some(Assignor.Range)
+            let c = GroupConsumer.new(GroupConfig { group_id: "vote", topics: ["t"], rebalancing: .Eager { assignors: [.RoundRobin] } })?
+            let refused = try c.poll()
+            let code: Option<kafka.protocol.ErrorCode> = match move refused {
+                .Ok(l) => {
+                    let _ = c.accept(l.release())
+                    .None
+                }
+                .Err(ClientError.Broker { error, .. }) => .Some(error)
+                .Err(_) => .None
+            }
+            let _ = c.close()
+            assert code == .Some(kafka.protocol.ErrorCode.InconsistentGroupProtocol)
+        }
+    }
+}
+
+test "topic patterns: prefixes, globs, unions and exceptions" {
+    let eu = TopicPattern.Glob { glob: "orders.*" }
+    assert eu.matches("orders.eu")
+    assert eu.matches("orders.")
+    assert !eu.matches("orders")
+    assert !eu.matches("x.orders.eu")
+    let dlt = TopicPattern.Glob { glob: "*.dlt" }
+    assert dlt.matches("orders.dlt")
+    assert !dlt.matches("orders.dlt.old")
+    let one = TopicPattern.Glob { glob: "t?-*-?" }
+    assert one.matches("t1-a-b")
+    assert one.matches("tx--y")
+    assert !one.matches("t-a-b")
+    assert TopicPattern.Glob { glob: "**a*" }.matches("ba")
+    assert !TopicPattern.Glob { glob: "a" }.matches("ab")
+    assert TopicPattern.Prefix { prefix: "pay" }.matches("payments")
+    let either = TopicPattern.AnyOf { patterns: [.Prefix { prefix: "pay" }, .Glob { glob: "*.eu" }] }
+    assert either.matches("orders.eu")
+    assert !either.matches("orders.us")
+    let but = TopicPattern.Except { include: std.Box.new(TopicPattern.Glob { glob: "orders.*" }), exclude: std.Box.new(TopicPattern.Glob { glob: "*.dlt" }) }
+    assert but.matches("orders.eu")
+    assert !but.matches("orders.dlt")
+    let picked = eu.select(["orders.us", "payments", "orders.eu", "orders.us"])
+    let want: Vec<str> = ["orders.eu", "orders.us"]
+    assert picked == want
+}
+
+test "pattern subscription: matching topics join on the next metadata refresh, deleted ones leave" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("orders.eu", 2)
+        MemoryControl.create_topic("payments", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let g = GroupConsumer.new(GroupConfig { group_id: "pat", pattern: .Some(.Glob { glob: "orders.*" }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            defer g.close()
+            assert g.subscription().is_empty()
+            let _ = poll_values(mut g, false)?
+            let first: Vec<str> = ["orders.eu"]
+            assert g.subscription() == first
+            assert owned_of(g).len() == 2
+            MemoryControl.create_topic("orders.us", 3)
+            // Within metadata_max_age (5 minutes) nothing changes.
+            std.sys.Clock.sleep(std.time.seconds(60))
+            let (_, none) = poll_values(mut g, false)?
+            assert none.is_none()
+            assert g.subscription() == first
+            std.sys.Clock.sleep(std.time.seconds(250))
+            let (_, grew) = poll_values(mut g, false)?
+            let both: Vec<str> = ["orders.eu", "orders.us"]
+            assert g.subscription() == both
+            assert grew.is_some()
+            assert owned_of(g).len() == 5
+            delete_topics(["orders.eu"], std.time.seconds(5))?
+            std.sys.Clock.sleep(std.time.seconds(301))
+            let _ = poll_values(mut g, false)?
+            let last: Vec<str> = ["orders.us"]
+            assert g.subscription() == last
+            assert owned_of(g).len() == 3
+            assert owned_of(g).all { tp => tp.topic == "orders.us" }
+        }
+    }
+}
+
+/// The partitions `g` owns.
+fn owned_of(g: GroupConsumer) -> Vec<TopicPartition> {
+    [TopicPartition { topic: p.topic.clone(), partition: p.partition } for p in g.assignment()]
+}

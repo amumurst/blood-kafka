@@ -274,7 +274,7 @@ pub linear struct GroupConsumer {
     /// The generation of the assignment the consumer's positions came from, -1 before the first.
     priv assigned_generation: i32 = -1
     /// The assignor the group chose at the last join.
-    priv chosen: Assignor = .Range
+    priv chosen: Option<Assignor> = .None
 }
 
 /// A member of `group.group_id` for `group.topics`, not joined yet: the first `poll` joins. Fails if
@@ -291,6 +291,12 @@ pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { Clien
 /// matched when it last looked (empty before the first `poll`).
 pub fn GroupConsumer.subscription(g: GroupConsumer) -> Vec<str> {
     g.subscribed.clone()
+}
+
+/// The assignor the group runs, as of the last join: one of `GroupConfig.rebalancing`'s, the one every
+/// member offers that most of them prefer. `.None` before the first join.
+pub fn GroupConsumer.assignor(g: GroupConsumer) -> Option<Assignor> {
+    g.chosen
 }
 
 /// The id the group coordinator gave this member when it joined (the first `poll` joins). Empty while it
@@ -954,7 +960,7 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         let .Some(chosen) = chosen_assignor(join.protocol_name, g.group.rebalancing.assignors()) else {
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.ErrorCode.InconsistentGroupProtocol, message: .Some("group chose ${join.protocol_name}") }
         }
-        g.chosen = chosen
+        g.chosen = .Some(chosen)
         let member_id = join.member_id.clone()
         let generation = join.generation_id
         let lost = g.live.member.was_lost()
@@ -1050,7 +1056,7 @@ priv fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation
         member_id: member_id.clone(),
         group_instance_id: g.group.membership.instance_id(),
         protocol_type: .Some("consumer"),
-        protocol_name: .Some(g.chosen.name()),
+        protocol_name: if g.chosen is .Some(a) { Option<str>.Some(a.name()) } else { .None },
         assignments,
     }
     let reply = g.call_coordinator { h => kafka.protocol.encode_sync_group_request(h, req) }?
@@ -1061,6 +1067,7 @@ priv fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation
 
 /// As leader: decode every member's subscription and run the assignor the group chose.
 priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Kafka } fails { ClientError } {
+    let chosen = g.chosen ?? Assignor.Range
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
     for m in join.members {
@@ -1072,7 +1079,7 @@ priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGrou
                 all_topics.push(t.clone())
             }
         }
-        members.push(member_subscription(g.chosen, m.member_id, m.group_instance_id, s))
+        members.push(member_subscription(chosen, m.member_id, m.group_instance_id, s))
     }
     Kafka.refresh_metadata(all_topics)?
     let counts: Vec<TopicPartitionCount> = []
@@ -1082,7 +1089,7 @@ priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGrou
         }
     }
     let out: Vec<kafka.protocol.SyncGroupAssignment> = []
-    for a in assign(g.chosen, members, counts) {
+    for a in assign(chosen, members, counts) {
         let bytes = kafka.protocol.encode_assignment(kafka.protocol.Assignment { partitions: a.partitions.clone() })
         out.push(kafka.protocol.SyncGroupAssignment { member_id: a.member_id.clone(), assignment: bytes })
     }
