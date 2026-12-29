@@ -376,14 +376,27 @@ pub fn GroupConsumer.seek(mut g: GroupConsumer, topic: str, partition: i32, offs
     g.consumer.seek(topic, partition, offset)
 }
 
-/// Leaves the group so its partitions are reassigned right away instead of after the session timeout.
-/// Best effort: returns the error if leaving failed, and the session then times out instead. Commit
-/// first: accepted offsets aren't committed here.
+/// Commits the accepted progress that isn't committed yet, then leaves the group so its partitions are
+/// reassigned right away instead of after the session timeout.
+///
+/// By the time `close` can be called every lease has been handed back (a lease borrows the consumer, and
+/// `Processed` must go to `commit`, `accept` or `retry`), so the only progress left is what was accepted:
+/// records the caller said are done. Committing it here, as the Java consumer does on close with
+/// auto-commit, means a `defer g.close(mut c)` keeps that promise on every path, errors included.
+/// Progress the coordinator refuses for a rebalance is dropped, as with `commit_accepted`.
+///
+/// Best effort: returns the first error, from the commit or from leaving, and leaves even if the commit
+/// failed (the session then times out instead if leaving fails too). A `defer` drops that error; call
+/// `close` directly to see it.
 pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
+    let committed = try g.commit_accepted(mut c)
     let left = try g.leave(mut c)
     let GroupConsumer { group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted } = g
     let _ = (group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted)
-    left.err()
+    match move committed {
+        .Err(e) => .Some(e)
+        .Ok(_) => left.err()
+    }
 }
 
 /// The number of records lent.

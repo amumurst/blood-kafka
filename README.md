@@ -81,7 +81,7 @@ consumer's buffer without copying, and the compiler checks how you use it:
 
 ```blood
 let g = GroupConsumer.new(GroupConfig { group_id: "orders" }, ConsumerConfig {}, ["orders"])
-defer g.close(mut c)                        // GroupConsumer is linear too: leave the group or it won't compile
+defer g.close(mut c)                        // linear too: commits accepted progress and leaves, or it won't compile
 loop {
     let lease = g.poll(mut c)?
     if lease.rebalance is .Some(r) { log_assignment(r.assigned) }   // rebalances are values, not callbacks
@@ -109,7 +109,9 @@ loop {
 | Committing progress from an older lease or generation | Refused at runtime with `.Stale` or `.Rebalancing` |
 
 Other things to know:
-- **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`.
+- **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`;
+  `close` also commits whatever was accepted and not yet committed before it leaves the group, so `defer
+  g.close(mut c)` doesn't lose finished work.
   `retry` hands progress back as undone, and its records are fetched again. For transactions, see below.
 - **Long-running batches:** call `lease.keep_alive(mut c)` to heartbeat while processing. It returns `.Rebalancing`
   once the group starts moving: finish up and commit before `rebalance_timeout_ms`.
