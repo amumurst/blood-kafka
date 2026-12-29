@@ -5,18 +5,18 @@ test "sequences continue per partition and wrap after i32.MAX" {
         PartitionBatch { topic: "a", partition: 0, indices: [0, 1, 2] },
         PartitionBatch { topic: "a", partition: 1, indices: [3] },
     ]
-    let sequences: Map<str, i32> = Map.new()
+    let sequences: Map<TopicPartition, i32> = Map.new()
     assign_sequences(mut batches, mut sequences)
     assert batches[0].base_sequence == .Some(0)
     assert batches[1].base_sequence == .Some(0)
     let next: Vec<PartitionBatch> = [PartitionBatch { topic: "a", partition: 0, indices: [0, 1] }]
     assign_sequences(mut next, mut sequences)
     assert next[0].base_sequence == .Some(3)
-    sequences.insert(sequence_key("b", 0), std.i32.MAX - 1)
+    sequences.insert(topic_partition("b", 0), std.i32.MAX - 1)
     let wrapping: Vec<PartitionBatch> = [PartitionBatch { topic: "b", partition: 0, indices: [0, 1, 2] }]
     assign_sequences(mut wrapping, mut sequences)
     assert wrapping[0].base_sequence == .Some(std.i32.MAX - 1)
-    assert (sequences.get(sequence_key("b", 0)) ?? -1) == 1
+    assert (sequences.get(topic_partition("b", 0)) ?? -1) == 1
 }
 
 test "each delivery maps to its acks, and idempotence implies acks = all" {
@@ -25,4 +25,23 @@ test "each delivery maps to its acks, and idempotence implies acks = all" {
     assert acks_code(delivery_acks(.AllReplicas)) == -1
     assert acks_code(delivery_acks(.Idempotent)) == -1
     assert ProducerConfig {}.delivery == .Idempotent
+}
+
+test "group_by_topic lists each topic once, in first-seen order, with its items in order" {
+    let topics: Vec<str> = ["b", "a", "b", "c", "a"]
+    let items: Vec<i32> = [1, 2, 3, 4, 5]
+    let groups = group_by_topic(topics, items) { move topic, move partitions => kafka.protocol.TxnTopic { topic, partitions } }
+    assert groups.len() == 3
+    assert groups[0].topic == "b" && groups[0].partitions == [1, 3]
+    assert groups[1].topic == "a" && groups[1].partitions == [2, 5]
+    assert groups[2].topic == "c" && groups[2].partitions == [4]
+}
+
+test "TopicPartition keys a map by value" {
+    let m: Map<TopicPartition, i32> = Map.new()
+    m.insert(topic_partition("t", 0), 7)
+    m.insert(topic_partition("t", 1), 8)
+    m.insert(topic_partition("t", 0), 9)
+    assert m.len() == 2
+    assert (m.get(TopicPartition { topic: "t", partition: 0 }) ?? -1) == 9
 }

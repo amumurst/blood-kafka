@@ -117,7 +117,7 @@ pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions
         cons.unassign(topic, p)
         let offset: Option<i64> = match start {
             .Offset { offset } => .Some(offset)
-            _ => .None
+            .Earliest | .Latest => .None
         }
         cons.positions.push(Position { topic: topic.clone(), partition: p, offset, start })
     }
@@ -219,25 +219,17 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
 fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Network } fails { ClientError } {
-    let topics: Vec<kafka.protocol.FetchTopic> = []
+    let names: Vec<str> = []
+    let parts: Vec<kafka.protocol.FetchPartition> = []
     for p in cons.positions {
         if p.paused || c.leader_of(p.topic, p.partition) != .Some(node) {
             continue
         }
         let .Some(offset) = p.offset else { continue }
-        let fp = kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes.to_i32() }
-        let placed = for t in mut topics {
-            if t.topic == p.topic {
-                t.partitions.push(fp)
-                break true
-            }
-        } else {
-            false
-        }
-        if !placed {
-            topics.push(kafka.protocol.FetchTopic { topic: p.topic.clone(), partitions: [fp] })
-        }
+        names.push(p.topic.clone())
+        parts.push(kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes.to_i32() })
     }
+    let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.FetchTopic { topic, partitions } }
     let stale: Vec<str> = []
     if topics.is_empty() {
         return stale
@@ -365,28 +357,20 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
         }
     }
     for node in nodes {
-        let topics: Vec<kafka.protocol.ListOffsetsTopic> = []
+        let names: Vec<str> = []
+        let parts: Vec<kafka.protocol.ListOffsetsPartition> = []
         for p in cons.positions {
             if p.offset.is_some() || c.leader_of(p.topic, p.partition) != .Some(node) {
                 continue
             }
             let ts = match p.start {
                 .Latest => kafka.protocol.LATEST_TIMESTAMP
-                _ => kafka.protocol.EARLIEST_TIMESTAMP
+                .Earliest | .Offset { .. } => kafka.protocol.EARLIEST_TIMESTAMP
             }
-            let lp = kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: ts }
-            let placed = for t in mut topics {
-                if t.topic == p.topic {
-                    t.partitions.push(lp)
-                    break true
-                }
-            } else {
-                false
-            }
-            if !placed {
-                topics.push(kafka.protocol.ListOffsetsTopic { topic: p.topic.clone(), partitions: [lp] })
-            }
+            names.push(p.topic.clone())
+            parts.push(kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: ts })
         }
+        let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
         let isolation = cons.config.isolation.code()
         let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
         let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {

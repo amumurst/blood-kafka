@@ -64,18 +64,15 @@ fn fenced_outcome(mut c: Client, move p: TransactionalProducer, marker: str) -> 
             let _ = producer.close(mut c)
             "committed"
         }
-        .Aborted { producer, error } => {
-            let _ = (producer.close(mut c), error)
+        .Aborted { producer, .. } => {
+            let _ = producer.close(mut c)
             "aborted"
         }
-        .Unfinished { producer, error } => {
-            let _ = (producer.close(mut c), error)
+        .Unfinished { producer, .. } => {
+            let _ = producer.close(mut c)
             "unfinished"
         }
-        .Fenced { error } => {
-            let _ = error
-            "fenced"
-        }
+        .Fenced { .. } => "fenced"
     }
     match move newer {
         .Ok(n) => {

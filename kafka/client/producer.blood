@@ -260,39 +260,6 @@ fn instant_after(start: u64, d: std.time.Duration) -> u64 {
     if std.u64.MAX - start < ns { std.u64.MAX } else { start + ns }
 }
 
-/// How long to wait before retry number `attempt` (from 1): `retry_backoff`, doubled for each retry
-/// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
-/// don't retry in step. The same formula as the Java client (KIP-580).
-fn Client.retry_backoff_ns(mut c: Client, attempt: u32) -> u64 {
-    let cap = duration_ns(c.config.retry_backoff_max)
-    let first = duration_ns(c.config.retry_backoff)
-    let base = if first > cap { cap } else { first }
-    let term = base
-    for _ in 1..attempt.to_u64() {
-        if term >= cap / 2 {
-            term = cap
-            break
-        }
-        term *= 2
-    }
-    let spread = term / 5
-    if spread == 0 {
-        return term
-    }
-    let draw = c.rng.below(2 * spread + 1)
-    term - spread + draw
-}
-
-/// Sleeps the backoff before retry number `attempt`, but not past `deadline` (a `Clock.now` reading).
-fn Client.back_off(mut c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now >= deadline {
-        return
-    }
-    let wait = std.num.min(c.retry_backoff_ns(attempt), deadline - now)
-    std.sys.Clock.sleep(std.time.nanos(wait))
-}
-
 /// `ensure_topics`, waiting until `deadline` (a `Clock.now` reading) for topics that may still appear,
 /// such as one being created or electing its first leaders. A topic the broker refuses for good fails
 /// at once.
@@ -313,7 +280,7 @@ fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Netw
     }
 }
 
-fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock } {
+fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let out = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .None }
@@ -391,7 +358,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
 
 /// Moves the waiting records whose topics are known into batches, loading metadata for those that
 /// aren't. Records of a topic the broker refuses for good (not authorized, invalid name) are given up.
-fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock } {
+fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>) needs { Network, std.sys.Clock } {
     let missing: Vec<str> = []
     for i in waiting {
         let t = records[i].topic
@@ -447,9 +414,8 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
 }
 
 /// Records the fate of every batch given up on, and how sequences carry on.
-fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) {
-    let Attempts { retry, refused, fatal, last, resequence, abandoned } = a
-    let _ = retry
+fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>) {
+    let Attempts { refused, fatal, last, resequence, abandoned, .. } = a
     let gap = false
     for b in refused {
         for i in b.indices {
@@ -464,7 +430,7 @@ fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<Produce
     if identity.is_some() && out.resequence == .Keep {
         for b in refused {
             if b.base_sequence is .Some(sequence) {
-                sequences.insert(sequence_key(b.topic, b.partition), sequence)
+                sequences.insert(topic_partition(b.topic, b.partition), sequence)
             }
         }
     }
@@ -564,7 +530,8 @@ fn Client.produce_to(
     mut a: Attempts,
 ) needs { Network } {
     let mine: Vec<u64> = []
-    let topics: Vec<kafka.protocol.TopicProduceData> = []
+    let names: Vec<str> = []
+    let parts: Vec<kafka.protocol.PartitionProduceData> = []
     for bi in 0..batches.len() {
         let b = batches[bi]
         if c.leader_of(b.topic, b.partition) != .Some(node) {
@@ -584,22 +551,13 @@ fn Client.produce_to(
             }
         }
         mine.push(bi)
-        let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
-        let placed = for t in mut topics {
-            if t.topic == b.topic {
-                t.partitions.push(part.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !placed {
-            topics.push(kafka.protocol.TopicProduceData { topic: b.topic.clone(), partitions: [part] })
-        }
+        names.push(b.topic.clone())
+        parts.push(kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes })
     }
     if mine.is_empty() {
         return
     }
+    let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.TopicProduceData { topic, partitions } }
     let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: acks_code(config.acks), timeout_ms: wire_ms(config.ack_timeout), topics }
     if config.acks == .FireAndForget {
         let sent = try send_only(mut c, node) { h => kafka.protocol.encode_produce_request(h, req) }
@@ -713,14 +671,15 @@ fn find_partition_response(r: kafka.protocol.ProduceResponse, topic: str, partit
     .None
 }
 
-fn sequence_key(topic: str, partition: i32) -> str {
-    "$topic/$partition"
+/// The key for `partition` of `topic` in per-partition maps and sets.
+fn topic_partition(topic: str, partition: i32) -> TopicPartition {
+    TopicPartition { topic: topic.clone(), partition }
 }
 
 /// Gives each batch the next sequence of its partition. Sequences wrap from `i32.MAX` to 0.
-fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i32>) {
+fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<TopicPartition, i32>) {
     for b in mut batches {
-        let key = sequence_key(b.topic, b.partition)
+        let key = topic_partition(b.topic, b.partition)
         let next = sequences.get(key) ?? 0
         b.base_sequence = .Some(next)
         let after = next.to_i64() + b.indices.len().to_i64()
@@ -735,7 +694,7 @@ pub struct Producer {
     priv config: ProducerConfig
     /// `.None` until the first idempotent send, and after the broker forgets the id.
     priv identity: Option<ProducerIdentity>
-    priv sequences: Map<str, i32>
+    priv sequences: Map<TopicPartition, i32>
 }
 
 /// A producer for the cluster `c` talks to. Fails if `config.ack_timeout` isn't shorter than the
@@ -774,7 +733,7 @@ pub fn Producer.epoch(p: Producer) -> Option<i16> {
 /// at the next epoch, as the Java client does.
 pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { SendError } {
     if p.config.delivery != .Idempotent {
-        let none: Map<str, i32> = Map.new()
+        let none: Map<TopicPartition, i32> = Map.new()
         let done = c.produce_as(p.config.request(), records, .None, mut none, .None)
         return sent_or_handed_back(records, done)?
     }
@@ -816,8 +775,7 @@ fn Producer.resequence(mut p: Producer, r: Resequence) {
 
 /// The metadata of every record, or a `SendError` that hands back the records not written.
 fn sent_or_handed_back(move records: Vec<ProducerRecord>, move done: Produced) -> Vec<RecordMetadata> fails { SendError } {
-    let Produced { metadata, fates, cause, resequence } = done
-    let _ = resequence
+    let Produced { metadata, fates, cause, .. } = done
     let e = match move cause {
         .None => return metadata
         .Some(e) => e
@@ -858,7 +816,7 @@ fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, s
             fail ClientError.Broker { context: "init producer id", error, message: .None }
         }
         attempt += 1
-        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
+        c.retry_wait(attempt)
     }
 }
 

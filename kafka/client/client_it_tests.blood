@@ -429,7 +429,7 @@ test "broker: a resent idempotent batch is not written twice" {
         let identity = c.init_producer_id()?
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: t.produce.clone(), partition: .Some(1), value: bytes("once") }]
         // Both sends start from the same sequences, as a retry after a lost response does.
-        let sequences: Map<str, i32> = Map.new()
+        let sequences: Map<TopicPartition, i32> = Map.new()
         let again = sequences.clone()
         let first = c.produce_as(ProduceConfig {}, records, .Some(identity), mut sequences, .None).metadata
         let second = c.produce_as(ProduceConfig {}, records, .Some(identity), mut again, .None).metadata

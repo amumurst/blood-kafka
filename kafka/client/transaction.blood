@@ -41,6 +41,13 @@ pub struct PartitionOffset {
     pub offset: i64
 }
 
+/// `offsets` as an OffsetCommit or TxnOffsetCommit request's topics.
+priv fn commit_topics(offsets: [PartitionOffset]) -> Vec<kafka.protocol.OffsetCommitTopic> {
+    let names = [o.topic.clone() for o in offsets]
+    let parts = [kafka.protocol.OffsetCommitPartition { partition: o.partition, offset: o.offset } for o in offsets]
+    group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.OffsetCommitTopic { topic, partitions } }
+}
+
 /// Settings for a `TransactionalProducer`.
 pub struct TxnConfig {
     /// `transactional.id`: must not be empty. A newer producer with the same id fences older ones.
@@ -77,14 +84,14 @@ pub linear struct TransactionalProducer {
     priv transaction_timeout: std.time.Duration
     /// Set by `init`; `.None` only while `init` runs.
     priv identity: Option<ProducerIdentity> = .None
-    priv sequences: Map<str, i32> = Map.new()
+    priv sequences: Map<TopicPartition, i32> = Map.new()
     /// The transaction coordinator, once found. Forgotten when it moves or its connection fails.
     priv coordinator: Option<kafka.protocol.NodeId> = .None
     priv state: TxnPhase = .Ready
     /// Counts transactions, so a `Txn` can be matched with its producer and transaction.
     priv serial: u64 = 0
-    /// Partitions (by `sequence_key`) added to the current transaction.
-    priv partitions: Vec<str> = []
+    /// Partitions added to the current transaction.
+    priv partitions: Set<TopicPartition> = Set.new()
     /// Whether the coordinator knows about the current transaction (anything was added to it).
     priv started: bool = false
 }
@@ -98,11 +105,8 @@ pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> Tran
     let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block } = config
     let producer = ProducerConfig { delivery: .Idempotent, compression, ack_timeout, delivery_timeout, max_block }
     let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout }
-    let r = try p.init_producer_id(mut c)
-    if r is .Err(e) {
-        p.discard()
-        fail e
-    }
+    errdefer p.discard()
+    p.init_producer_id(mut c)?
     p
 }
 
@@ -137,7 +141,7 @@ pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) 
     }
     p.state = .InTransaction
     p.started = false
-    p.partitions = []
+    p.partitions = Set.new()
     p.serial += 1
     Txn { producer_id: identity_id(p.identity), serial: p.serial }
 }
@@ -222,8 +226,7 @@ pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client)
 }
 
 fn TransactionalProducer.discard(move p: TransactionalProducer) {
-    let TransactionalProducer { config, transactional_id, transaction_timeout, identity, sequences, coordinator, state, serial, partitions, started } = p
-    let _ = (config, transactional_id, transaction_timeout, identity, sequences, coordinator, state, serial, partitions, started)
+    let TransactionalProducer { .. } = p
 }
 
 fn TransactionalProducer.owns(p: TransactionalProducer, t: Txn) -> bool {
@@ -231,8 +234,7 @@ fn TransactionalProducer.owns(p: TransactionalProducer, t: Txn) -> bool {
 }
 
 fn TransactionalProducer.forget(mut p: TransactionalProducer, move t: Txn) {
-    let Txn { producer_id, serial } = t
-    let _ = (producer_id, serial)
+    let Txn { .. } = t
     let _ = p.serial
 }
 
@@ -301,7 +303,7 @@ fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: C
             p.sequences = Map.new()
             return
         }
-        p.check(c, error, attempt, "init producer id")?
+        p.check(mut c, error, attempt, "init producer id")?
         attempt += 1
     }
 }
@@ -370,26 +372,21 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     let batches = c.partition_records(records, std.sys.Clock.now())?
     let pinned: Vec<ProducerRecord> = []
     let partition_of: Vec<i32> = Vec.filled(records.len(), -1)
-    let added: Vec<kafka.protocol.TxnTopic> = []
+    let added_topics: Vec<str> = []
+    let added_partitions: Vec<i32> = []
     for b in batches {
         for i in b.indices {
             partition_of.items.set(i, b.partition)
         }
-        let key = sequence_key(b.topic, b.partition)
+        let key = topic_partition(b.topic, b.partition)
         if p.partitions.contains(key) {
             continue
         }
-        let placed = for t in mut added {
-            if t.topic == b.topic {
-                t.partitions.push(b.partition)
-                break true
-            }
-        } else { false }
-        if !placed {
-            added.push(kafka.protocol.TxnTopic { topic: b.topic.clone(), partitions: [b.partition] })
-        }
+        added_topics.push(b.topic.clone())
+        added_partitions.push(b.partition)
     }
-    if !added.is_empty() {
+    if !added_topics.is_empty() {
+        let added = group_by_topic(added_topics, added_partitions) { move topic, move partitions => kafka.protocol.TxnTopic { topic, partitions } }
         p.add_partitions(mut c, added)?
     }
     for i in 0..records.len() {
@@ -400,8 +397,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     // A failure fails the transaction, and the abort that follows bumps the epoch, which starts the
     // sequences over and hides whatever part of the send was written from read_committed consumers.
     let done = c.produce_as(p.config.request(), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))
-    let Produced { metadata, fates, cause, resequence } = done
-    let _ = (fates, resequence)
+    let Produced { metadata, cause, .. } = done
     match move cause {
         .Some(e) => fail e
         .None => metadata
@@ -425,13 +421,13 @@ fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Cli
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { break }
-        p.check(c, error, attempt, "add partitions to transaction")?
+        p.check(mut c, error, attempt, "add partitions to transaction")?
         attempt += 1
     }
     p.started = true
     for t in topics {
         for part in t.partitions {
-            p.partitions.push(sequence_key(t.topic, part))
+            p.partitions.insert(topic_partition(t.topic, part))
         }
     }
 }
@@ -468,25 +464,13 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { break }
-        p.check(c, error, attempt, "add offsets to transaction")?
+        p.check(mut c, error, attempt, "add offsets to transaction")?
         attempt += 1
     }
     p.started = true
 
     // Then the group coordinator stores the offsets, pending the transaction's outcome.
-    let topics: Vec<kafka.protocol.OffsetCommitTopic> = []
-    for o in offsets {
-        let cp = kafka.protocol.OffsetCommitPartition { partition: o.partition, offset: o.offset }
-        let placed = for t in mut topics {
-            if t.topic == o.topic {
-                t.partitions.push(cp.clone())
-                break true
-            }
-        } else { false }
-        if !placed {
-            topics.push(kafka.protocol.OffsetCommitTopic { topic: o.topic.clone(), partitions: [cp] })
-        }
-    }
+    let topics = commit_topics(offsets)
     let known: Option<kafka.protocol.NodeId> = .None
     let tries: u32 = 0
     loop {
@@ -527,7 +511,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error, message: .None }
         }
         tries += 1
-        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * tries.to_u64()))
+        c.retry_wait(tries)
     }
 }
 
@@ -546,7 +530,7 @@ fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, co
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { return }
-        p.check(c, error, attempt, what)?
+        p.check(mut c, error, attempt, what)?
         attempt += 1
     }
 }
@@ -574,7 +558,7 @@ fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: Transactional
 
 /// Handles a coordinator's error code: fails for fatal or non-retriable errors and when retries
 /// are used up; otherwise forgets a moved coordinator and waits before the next attempt.
-fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: kafka.protocol.ErrorCode, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.check(mut p: TransactionalProducer, mut c: Client, code: kafka.protocol.ErrorCode, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
     let failed = ClientError.Broker { context: "$context for ${p.transactional_id}", error: code, message: .None }
     match code.reaction() {
         .Fence => {
@@ -589,5 +573,5 @@ fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: ka
     if attempt >= c.config.retries {
         fail failed
     }
-    std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * (attempt.to_u64() + 1)))
+    c.retry_wait(attempt + 1)
 }

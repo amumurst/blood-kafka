@@ -38,7 +38,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
         .Connection { .. } => true
         .Broker { error, .. } => error.is_retriable()
         .UnknownTopic { .. } => true
-        _ => false
+        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } => false
     }
 }
 
@@ -88,13 +88,9 @@ pub fn Client.connect(move config: ClientConfig) -> Client needs { Network } fai
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
     let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng }
+    errdefer c.close()
     let empty: Vec<str> = []
-    try { c.refresh_metadata(empty)? } catch {
-        e => {
-            c.close()
-            fail e
-        }
-    }
+    c.refresh_metadata(empty)?
     c
 }
 
@@ -348,6 +344,29 @@ fn node_or_none(id: kafka.protocol.NodeId) -> Option<kafka.protocol.NodeId> {
     if id.is_known() { .Some(id) } else { .None }
 }
 
+/// `items[i]` belongs to topic `topics[i]`. Groups them by topic, topics in first-seen order and items
+/// in their order, and builds one entry per topic with `make`: the shape of every per-topic list a
+/// request carries.
+priv fn group_by_topic<T: std.Clone, G>(topics: [str], items: [T], make: |move str, move Vec<T>| -> G) -> Vec<G> {
+    let order: Vec<str> = []
+    let members: Map<str, Vec<u64>> = Map.new()
+    for i in 0..topics.len() {
+        if !members.contains(topics[i]) {
+            order.push(topics[i].clone())
+        }
+        members.push_entry(topics[i].clone(), i)
+    }
+    let out: Vec<G> = []
+    for t in order {
+        let mine: Vec<T> = []
+        for i in members.get(t) ?? [] {
+            mine.push(items[i].clone())
+        }
+        out.push(make(t.clone(), mine))
+    }
+    out
+}
+
 fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
     let i: u64 = 0
     while i < c.conns.len_linear() {
@@ -370,7 +389,7 @@ fn Client.take_connection(mut c: Client, node: kafka.protocol.NodeId) -> Link ne
         }
     }
     let .Some(addr) = c.brokers.get_view(node) else {
-        fail ClientError.Connection { error: .Io { op: "connecting to broker ${node.to_i32()}", reason: "unknown broker id" } }
+        fail ClientError.Connection { error: .Resolve { host: "broker ${node.to_i32()}", reason: "the cluster metadata doesn't list it" } }
     }
     c.open(addr.host, addr.port, .Some(node))?
 }
@@ -384,14 +403,9 @@ fn Client.open(mut c: Client, host: str, port: u16, node: Option<kafka.protocol.
         tls: c.config.tls.clone(),
     }
     let conn = try { Network.open(host, port, node, options)? } catch { e => fail conn_error(move e) }
-    let ok = try c.handshake(mut conn)
-    match move ok {
-        .Ok(_) => conn
-        .Err(e) => {
-            Network.close(conn)
-            fail e
-        }
-    }
+    errdefer Network.close(conn)
+    c.handshake(mut conn)?
+    conn
 }
 
 /// The APIs every connection must agree on: without them the client can't do anything useful.
@@ -485,6 +499,45 @@ fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> 
 fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str needs { Network } fails { ClientError } {
     let reply = c.sasl_step(mut conn, auth_bytes)?
     try { std.text.from_utf8(reply)? } catch { std.Malformed { .. } => fail ClientError.Auth { reason: "the broker's SASL reply is not UTF-8" } }
+}
+
+/// How long to wait before retry number `attempt` (from 1): `retry_backoff`, doubled for each retry
+/// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
+/// don't retry in step. The same formula as the Java client (KIP-580).
+fn Client.retry_backoff_ns(mut c: Client, attempt: u32) -> u64 {
+    let cap = duration_ns(c.config.retry_backoff_max)
+    let first = duration_ns(c.config.retry_backoff)
+    let base = if first > cap { cap } else { first }
+    let term = base
+    for _ in 1..attempt.to_u64() {
+        if term >= cap / 2 {
+            term = cap
+            break
+        }
+        term *= 2
+    }
+    let spread = term / 5
+    if spread == 0 {
+        return term
+    }
+    let draw = c.rng.below(2 * spread + 1)
+    term - spread + draw
+}
+
+/// Sleeps the backoff before retry number `attempt` (from 1), but not past `deadline` (a `Clock.now`
+/// reading). Every retry in the client waits this way.
+fn Client.back_off(mut c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        return
+    }
+    let wait = std.num.min(c.retry_backoff_ns(attempt), deadline - now)
+    std.sys.Clock.sleep(std.time.nanos(wait))
+}
+
+/// `back_off` without a deadline.
+fn Client.retry_wait(mut c: Client, attempt: u32) needs { std.sys.Clock } {
+    c.back_off(attempt, std.u64.MAX)
 }
 
 /// Records a broker address learned outside metadata (such as a group coordinator).

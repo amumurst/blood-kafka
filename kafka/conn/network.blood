@@ -129,7 +129,7 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
 /// `n` bytes of the system's randomness.
 fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ConnectionError } {
     try { std.sys.Random.bytes(n)? } catch {
-        e => fail ConnectionError.Protocol { reason: "The system has no randomness to give: ${std.text.show(e)}." }
+        e => fail ConnectionError.Io { op: "reading the system's randomness", kind: .Other { code: e.code } }
     }
 }
 

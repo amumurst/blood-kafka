@@ -6,7 +6,8 @@ namespace kafka
 
 pub enum ConnectionError {
     Resolve { host: str, reason: str }
-    Io { op: str, reason: str }
+    /// The operating system refused a socket operation; `kind` says how.
+    Io { op: str, kind: std.sys.IoKind }
     /// The broker closed the connection.
     Closed
     /// The broker sent something this client can't parse.
@@ -20,7 +21,7 @@ pub enum ConnectionError {
 pub fn ConnectionError.show(e: ConnectionError) -> str {
     match e {
         .Resolve { host, reason } => "resolving $host: $reason"
-        .Io { op, reason } => "$op: $reason"
+        .Io { op, kind } => "$op: ${kind.message()}"
         .Closed => "connection closed by broker (if the listener requires SASL or TLS, check the client configuration)"
         .Protocol { reason } => "protocol error: $reason"
         .TimedOut { op } => "$op: timed out"
@@ -84,7 +85,15 @@ pub linear struct Connection {
 }
 
 fn io_error(op: str, e: std.sys.IoError) -> ConnectionError {
-    ConnectionError.Io { op: op.clone(), reason: std.text.show(e.kind) }
+    ConnectionError.Io { op: op.clone(), kind: e.kind }
+}
+
+/// A failure of the transport under `op`: the socket's own error, or a TLS one.
+fn transport_error(op: str, e: tls.Error) -> ConnectionError {
+    match e {
+        .Io { fault } => io_error(op, fault)
+        .Cert { .. } | .Alert { .. } | .Protocol { .. } | .Truncated { .. } => ConnectionError.Tls { reason: "$op: ${std.text.show(e)}" }
+    }
 }
 
 fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
@@ -118,13 +127,13 @@ fn connect_socket(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { st
         e => fail ConnectionError.Resolve { host: host.clone(), reason: std.text.show(e) }
     }
     let timeout = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
-    let last: str = "no addresses"
+    let last: Option<std.sys.IoKind> = .None
     for a in addrs {
         let ip = try { std.sys.IpAddr.parse(a)? } catch { std.Malformed { .. } => continue }
         let addr = std.sys.SocketAddr.from_ip(ip, port)
         let opened: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
             e => {
-                last = std.text.show(e.kind)
+                last = .Some(e.kind)
                 .None
             }
         }
@@ -132,7 +141,10 @@ fn connect_socket(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { st
             return fd
         }
     }
-    fail ConnectionError.Io { op: "connecting to $host:$port", reason: last }
+    match last {
+        .Some(kind) => fail ConnectionError.Io { op: "connecting to $host:$port", kind }
+        .None => fail ConnectionError.Resolve { host: host.clone(), reason: "it has no address to connect to" }
+    }
 }
 
 fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { ConnectionError } {
@@ -293,12 +305,12 @@ fn drain_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, deadli
                 wire.close()
                 match ready {
                     .Err(e) => fail io_error(op, e)
-                    _ => fail ConnectionError.TimedOut { op: op.clone() }
+                    .Ok(_) => fail ConnectionError.TimedOut { op: op.clone() }
                 }
             }
             .Err(e) => {
                 wire.close()
-                fail ConnectionError.Io { op: op.clone(), reason: std.text.show(e) }
+                fail transport_error(op, e)
             }
         }
     }
@@ -344,7 +356,7 @@ fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, inter
     stream.close()
     match ready {
         .Err(e) => fail io_error(op, e)
-        _ => fail ConnectionError.TimedOut { op: op.clone() }
+        .Ok(_) => fail ConnectionError.TimedOut { op: op.clone() }
     }
 }
 
@@ -433,7 +445,7 @@ fn read_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, mut rx:
                 wire.close()
                 match ready {
                     .Err(e) => fail io_error(op, e)
-                    _ => fail ConnectionError.TimedOut { op: op.clone() }
+                    .Ok(_) => fail ConnectionError.TimedOut { op: op.clone() }
                 }
             }
             tls.io.Flow.Ended => {
@@ -442,7 +454,7 @@ fn read_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, mut rx:
             }
             tls.io.Flow.Failed { error } => {
                 wire.close()
-                fail ConnectionError.Io { op: op.clone(), reason: std.text.show(error) }
+                fail transport_error(op, error)
             }
         }
     }
