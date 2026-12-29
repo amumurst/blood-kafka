@@ -71,12 +71,12 @@ fn scenario_keyed_records_land_on_java_partitions(mut c: Client) needs { Network
 }
 
 @tag("it", "broker")
-test "broker: producing to a missing topic fails with UnknownTopic" {
+test "broker: producing to a missing topic fails with UnknownTopic after max_block" {
     provide { std.sys.Host, Network.Live } {
         let c = it_client()?
         defer c.close()
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: "it-does-not-exist", value: bytes("x") }]
-        let got = try { c.produce(ProduceConfig {}, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
+        let got = try { c.produce(ProduceConfig { max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
         assert got == "it-does-not-exist"
     }
 }
