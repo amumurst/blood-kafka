@@ -57,15 +57,14 @@ test "registry: produce with the old schema and the new, consume as the new, thr
         let run = std.sys.Clock.now()
         let topic = "it-avro-$run"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
             defer c.close()
-            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
+            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
             let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: topic.clone() }
             let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
             let w1 = writer(old)?
             let w2 = writer(orders)?
-            let p = kafka.Producer.new(kafka.ProducerConfig {})
+            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
             let _ = p.send(mut c, [
                 w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
                 w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Shipped) } })?,
@@ -97,14 +96,13 @@ test "registry: Avro keys and logical types through a real registry and broker" 
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let topic = "it-avro-keys-${std.sys.Clock.now()}"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
             defer c.close()
-            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
+            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
             let invoices: kafka.Topic<Avro<InvoiceKey>, Avro<Invoice>> = kafka.Topic { name: topic.clone() }
             let w = writer(invoices)?
             let issued = std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
-            let p = kafka.Producer.new(kafka.ProducerConfig {})
+            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
             let _ = p.send(mut c, [w.record(Avro { value: invoice_key() }, Avro { value: Invoice { issued, total: avro.Decimal { unscaled: 129900, scale: 2 } } })?])?
             let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
             consumer.assign(mut c, topic, .Some([0]), .Earliest)?
@@ -126,7 +124,7 @@ test "registry: Avro keys and logical types through a real registry and broker" 
     }
 }
 
-fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Clock, std.sys.Random } fails { kafka.ClientError } {
+fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Clock } fails { kafka.ClientError } {
     let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
     consumer.assign(mut c, topic, .Some([0]), .Earliest)?
     let out: Vec<kafka.ConsumerRecord> = []
@@ -194,13 +192,12 @@ test "registry: every key layout, with and without keys and values, through a re
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let run = "it-layouts-${std.sys.Clock.now()}"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
-            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
             defer c.close()
             let names: Vec<str> = ["$run-plain-int", "$run-plain-str", "$run-avro-int", "$run-avro-record"]
             let topics: Vec<kafka.NewTopic> = []
-            for n in names { topics.push(kafka.NewTopic { name: n.clone(), partitions: 1 }) }
-            c.create_topics(topics, 10_000, true)?
+            for n in names { topics.push(kafka.NewTopic { name: n.clone(), partitions: .Count(1) }) }
+            c.create_topics(topics, std.time.seconds(10), .CreateIfMissing)?
 
             let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: names[0].clone() }
             let plain_str: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: names[1].clone() }
@@ -220,7 +217,7 @@ test "registry: every key layout, with and without keys and values, through a re
             let desk = Avro { value: desk }
             let rug = Avro { value: rug }
             let k1 = Avro { value: k1 }
-            let p = kafka.Producer.new(kafka.ProducerConfig {})
+            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
             let _ = p.send(mut c, [
                 w1.record(1, lamp.clone())?, w1.record(2, desk.clone())?, w1.tombstone(1)?, w1.unkeyed(rug.clone())?,
                 w2.record("1", lamp.clone())?, w2.record("2", desk.clone())?, w2.tombstone("1")?, w2.unkeyed(rug.clone())?,
@@ -252,8 +249,7 @@ test "java avro: topics written by Confluent's serializers, with plain int, Avro
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO")?
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
             defer c.close()
             let plain = read_topic(mut c, "$prefix-plain-int", 4)?
             let avro_int = read_topic(mut c, "$prefix-avro-int", 4)?
@@ -409,8 +405,7 @@ test "java avro: a value schema that takes shop.Money from another subject by re
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO_REFS")?
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
             defer c.close()
             let records = read_topic(mut c, "$prefix-purchases", 2)?
             let purchases: kafka.Topic<str, Avro<Purchase>> = kafka.Topic { name: "$prefix-purchases" }

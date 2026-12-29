@@ -154,7 +154,7 @@ struct Order { id: i64, item: str }
 
 let orders: kafka.Topic<str, kafka.format.Json<Order>> = kafka.Topic { name: "orders" }
 let w = orders.writer()                                   // plain formats: nothing to set up
-let p = kafka.Producer.new(kafka.ProducerConfig {})
+let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
 let _ = p.send(mut c, [
     w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
     w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
@@ -210,7 +210,7 @@ struct Order {
 
 let orders: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "orders" }
 let w = kafka.avro.writer(orders)?                // needs { Registry }: registers "orders-value"
-let p = kafka.Producer.new(kafka.ProducerConfig {})
+let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
 let _ = p.send(mut c, [w.record("o-1", kafka.avro.Avro { value: Order { id: 1, item: "lamp", status: .None } })?])?
 
 let dead: Vec<kafka.ProducerRecord> = []
