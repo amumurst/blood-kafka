@@ -95,7 +95,7 @@ test "memory: a refused batch fails the send at once without waiting for the dea
         MemoryControl.error_next(kafka.protocol.PRODUCE.key, .TopicAuthorizationFailed)
         let started = std.sys.Clock.now()
         let r = try p.send(mut c, [memory_record(0, "a")])
-        assert r is .Err(SendError { cause: ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. }, .. })
+        assert r is .Err(SendError { cause: ClientError.Broker { error: kafka.protocol.ErrorCode.TopicAuthorizationFailed, .. }, .. })
         assert std.sys.Clock.now() - started < 1_000_000_000
         assert p.epoch() == .Some(0)
         // Refused without a gap: the next send reuses the sequence and goes through.

@@ -1,15 +1,15 @@
 namespace kafka.protocol
 
 test "error codes map to names and retry classes" {
-    assert KafkaError { code: 6 }.name() == "NOT_LEADER_OR_FOLLOWER"
-    assert KafkaError { code: 1 }.name() == "OFFSET_OUT_OF_RANGE"
-    assert KafkaError { code: -1 }.name() == "UNKNOWN_SERVER_ERROR"
-    assert KafkaError { code: 999 }.name() == "ERROR_999"
-    assert KafkaError { code: 6 }.is_retriable()
-    assert KafkaError { code: 6 }.needs_metadata_refresh()
-    assert !KafkaError { code: 29 }.is_retriable()
-    assert !KafkaError { code: 16 }.needs_metadata_refresh()
-    assert KafkaError { code: 16 }.needs_coordinator_refresh()
+    assert ErrorCode.of(6).name() == "NOT_LEADER_OR_FOLLOWER"
+    assert ErrorCode.of(1).name() == "OFFSET_OUT_OF_RANGE"
+    assert ErrorCode.of(-1).name() == "UNKNOWN_SERVER_ERROR"
+    assert ErrorCode.of(999).name() == "ERROR_999"
+    assert ErrorCode.of(6).is_retriable()
+    assert ErrorCode.of(6).needs_metadata_refresh()
+    assert !ErrorCode.of(29).is_retriable()
+    assert !ErrorCode.of(16).needs_metadata_refresh()
+    assert ErrorCode.of(16).needs_coordinator_refresh()
 }
 
 test "every code of Kafka 3.9 round-trips, and codes outside it are unknown" {
@@ -48,19 +48,19 @@ test "each code lands in one reaction, as in the Java client" {
     // 81 codes, plus 0 and 99, which are unknown.
     assert counts.lookup("Reaction.Fail") == .Some(83)
 
-    assert KafkaError.of(.CoordinatorLoadInProgress).reaction() == .Retry
-    assert KafkaError.of(.NetworkException).reaction() == .RefreshMetadata
-    assert KafkaError.of(.NotController).reaction() == .RefreshMetadata
-    assert KafkaError.of(.UnknownLeaderEpoch).reaction() == .Retry
-    assert KafkaError.of(.NotCoordinator).reaction() == .RefreshCoordinator
-    assert KafkaError.of(.RebalanceInProgress).reaction() == .Rejoin
-    assert KafkaError.of(.UnknownMemberId).reaction() == .Rejoin
+    assert ErrorCode.CoordinatorLoadInProgress.reaction() == .Retry
+    assert ErrorCode.NetworkException.reaction() == .RefreshMetadata
+    assert ErrorCode.NotController.reaction() == .RefreshMetadata
+    assert ErrorCode.UnknownLeaderEpoch.reaction() == .Retry
+    assert ErrorCode.NotCoordinator.reaction() == .RefreshCoordinator
+    assert ErrorCode.RebalanceInProgress.reaction() == .Rejoin
+    assert ErrorCode.UnknownMemberId.reaction() == .Rejoin
     // A static member whose instance id another member took: fatal, as in Java.
-    assert KafkaError.of(.FencedInstanceId).reaction() == .Fail
-    assert KafkaError.of(.ProducerFenced).reaction() == .Fence
-    assert KafkaError.of(.InvalidProducerEpoch).reaction() == .Fence
-    assert KafkaError.of(.TransactionAbortable).reaction() == .Abort
-    assert KafkaError.of(.InvalidTxnState).reaction() == .Abort
-    assert KafkaError.of(.TopicAuthorizationFailed).reaction() == .Fail
-    assert KafkaError.of(.UnknownServerError).reaction() == .Fail
+    assert ErrorCode.FencedInstanceId.reaction() == .Fail
+    assert ErrorCode.ProducerFenced.reaction() == .Fence
+    assert ErrorCode.InvalidProducerEpoch.reaction() == .Fence
+    assert ErrorCode.TransactionAbortable.reaction() == .Abort
+    assert ErrorCode.InvalidTxnState.reaction() == .Abort
+    assert ErrorCode.TopicAuthorizationFailed.reaction() == .Fail
+    assert ErrorCode.UnknownServerError.reaction() == .Fail
 }

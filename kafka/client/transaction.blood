@@ -31,7 +31,7 @@ enum TxnPhase {
     Ready
     InTransaction
     MustAbort
-    Fenced { code: i16 }
+    Fenced { code: kafka.protocol.ErrorCode }
 }
 
 /// A partition and, when committed, the offset of the next record to read there.
@@ -79,7 +79,7 @@ pub linear struct TransactionalProducer {
     priv identity: Option<ProducerIdentity> = .None
     priv sequences: Map<str, i32> = Map.new()
     /// The transaction coordinator, once found. Forgotten when it moves or its connection fails.
-    priv coordinator: Option<i32> = .None
+    priv coordinator: Option<kafka.protocol.NodeId> = .None
     priv state: TxnPhase = .Ready
     /// Counts transactions, so a `Txn` can be matched with its producer and transaction.
     priv serial: u64 = 0
@@ -247,8 +247,8 @@ fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, mut c: Clie
 
 /// Errors after which the producer can't continue (`Reaction.Fence`): a newer instance owns the
 /// transactional id, or this one may not use it. `Reaction.Abort` codes only fail the transaction.
-fn is_fatal_txn_error(code: i16) -> bool {
-    kafka.protocol.KafkaError { code }.reaction() == .Fence
+fn is_fatal_txn_error(code: kafka.protocol.ErrorCode) -> bool {
+    code.reaction() == .Fence
 }
 
 fn txn_config_error(reason: str) -> ClientError {
@@ -262,8 +262,8 @@ fn TransactionalProducer.check_not_fenced(p: TransactionalProducer) fails { Clie
 }
 
 fn TransactionalProducer.fenced_error(p: TransactionalProducer) -> ClientError {
-    let code = if p.state is .Fenced { code } { code } else { kafka.protocol.PRODUCER_FENCED }
-    ClientError.Broker { context: "transactional id ${p.transactional_id}", error: kafka.protocol.KafkaError { code }, message: .Some("the producer was fenced") }
+    let error = if p.state is .Fenced { code } { code } else { kafka.protocol.ErrorCode.ProducerFenced }
+    ClientError.Broker { context: "transactional id ${p.transactional_id}", error, message: .Some("the producer was fenced") }
 }
 
 /// `t` must be this producer's open transaction, which must not have failed.
@@ -296,20 +296,20 @@ fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: C
             }
             .None => kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error: .Some(.NetworkException), producer_id: -1, producer_epoch: -1 }
         }
-        if r.error.is_none() {
+        let .Some(error) = r.error else {
             p.identity = .Some(ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch })
             p.sequences = Map.new()
             return
         }
-        p.check(c, kafka.protocol.ErrorCode.encode(r.error), attempt, "init producer id")?
+        p.check(c, error, attempt, "init producer id")?
         attempt += 1
     }
 }
 
 /// Marks the transaction as failed (or the producer as fenced) after `e`.
 fn TransactionalProducer.failed(mut p: TransactionalProducer, e: ClientError) {
-    if e is ClientError.Broker { error, .. } && is_fatal_txn_error(error.code) {
-        p.state = .Fenced { code: error.code }
+    if e is ClientError.Broker { error, .. } && is_fatal_txn_error(error) {
+        p.state = .Fenced { code: error }
     } else if p.state == .InTransaction {
         p.state = .MustAbort
     }
@@ -415,19 +415,17 @@ fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Cli
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
         let got = p.request(mut c) { h => kafka.protocol.encode_add_partitions_to_txn_request(h, tid, id, epoch, topics) }?
-        let code = match move got {
+        let outcome: Option<kafka.protocol.ErrorCode> = match move got {
             .Some(reply) => {
                 let results = try { kafka.protocol.decode_add_partitions_to_txn_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                     e => fail decode_error("add partitions to txn response", move e)
                 }
                 first_error(results)
             }
-            .None => kafka.protocol.NETWORK_EXCEPTION
+            .None => .Some(.NetworkException)
         }
-        if code == kafka.protocol.NONE {
-            break
-        }
-        p.check(c, code, attempt, "add partitions to transaction")?
+        let .Some(error) = outcome else { break }
+        p.check(c, error, attempt, "add partitions to transaction")?
         attempt += 1
     }
     p.started = true
@@ -440,17 +438,14 @@ fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Cli
 
 /// The first failing code in a per-partition response, preferring one that isn't
 /// OPERATION_NOT_ATTEMPTED (which only says another partition failed).
-fn first_error(results: [kafka.protocol.PartitionError]) -> i16 {
-    let not_attempted = kafka.protocol.OPERATION_NOT_ATTEMPTED
-    let fallback = kafka.protocol.NONE
+fn first_error(results: [kafka.protocol.PartitionError]) -> Option<kafka.protocol.ErrorCode> {
+    let fallback: Option<kafka.protocol.ErrorCode> = .None
     for r in results {
-        if r.error.is_none() {
-            continue
+        match r.error {
+            .None => {}
+            .Some(.OperationNotAttempted) => fallback = r.error
+            .Some(_) => return r.error
         }
-        if kafka.protocol.ErrorCode.encode(r.error) != not_attempted {
-            return kafka.protocol.ErrorCode.encode(r.error)
-        }
-        fallback = kafka.protocol.ErrorCode.encode(r.error)
     }
     fallback
 }
@@ -466,16 +461,14 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
         let got = p.request(mut c) { h => kafka.protocol.encode_add_offsets_to_txn_request(h, tid, id, epoch, group_id) }?
-        let code = match move got {
-            .Some(reply) => try { kafka.protocol.ErrorCode.encode(kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?) } catch {
+        let outcome: Option<kafka.protocol.ErrorCode> = match move got {
+            .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                 e => fail decode_error("add offsets to txn response", move e)
             }
-            .None => kafka.protocol.NETWORK_EXCEPTION
+            .None => .Some(.NetworkException)
         }
-        if code == kafka.protocol.NONE {
-            break
-        }
-        p.check(c, code, attempt, "add offsets to transaction")?
+        let .Some(error) = outcome else { break }
+        p.check(c, error, attempt, "add offsets to transaction")?
         attempt += 1
     }
     p.started = true
@@ -494,7 +487,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             topics.push(kafka.protocol.OffsetCommitTopic { topic: o.topic.clone(), partitions: [cp] })
         }
     }
-    let known: Option<i32> = .None
+    let known: Option<kafka.protocol.NodeId> = .None
     let tries: u32 = 0
     loop {
         let group_coordinator = match known {
@@ -512,7 +505,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             topics: topics.clone(),
         }
         let sent = try call(mut c, group_coordinator, default_options()) { h => kafka.protocol.encode_txn_offset_commit_request(h, req) }
-        let code = match move sent {
+        let outcome: Option<kafka.protocol.ErrorCode> = match move sent {
             .Ok(reply) => {
                 let results = try { kafka.protocol.decode_txn_offset_commit_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                     e => fail decode_error("txn offset commit response", move e)
@@ -523,18 +516,15 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
                 if !e.is_retriable() {
                     fail e
                 }
-                kafka.protocol.NETWORK_EXCEPTION
+                .Some(.NetworkException)
             }
         }
-        if code == kafka.protocol.NONE {
-            return
-        }
-        let err = kafka.protocol.KafkaError { code }
-        if err.needs_coordinator_refresh() || code == kafka.protocol.NETWORK_EXCEPTION {
+        let .Some(error) = outcome else { return }
+        if error.needs_coordinator_refresh() || error == .NetworkException {
             known = .None
         }
-        if !err.is_retriable() || tries >= c.config.retries {
-            fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error: err, message: .None }
+        if !error.is_retriable() || tries >= c.config.retries {
+            fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error, message: .None }
         }
         tries += 1
         std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * tries.to_u64()))
@@ -549,16 +539,14 @@ fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, co
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
         let got = p.request(mut c) { h => kafka.protocol.encode_end_txn_request(h, tid, id, epoch, committed) }?
-        let code = match move got {
-            .Some(reply) => try { kafka.protocol.ErrorCode.encode(kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?) } catch {
+        let outcome: Option<kafka.protocol.ErrorCode> = match move got {
+            .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                 e => fail decode_error("end txn response", move e)
             }
-            .None => kafka.protocol.NETWORK_EXCEPTION
+            .None => .Some(.NetworkException)
         }
-        if code == kafka.protocol.NONE {
-            return
-        }
-        p.check(c, code, attempt, what)?
+        let .Some(error) = outcome else { return }
+        p.check(c, error, attempt, what)?
         attempt += 1
     }
 }
@@ -586,10 +574,9 @@ fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: Transactional
 
 /// Handles a coordinator's error code: fails for fatal or non-retriable errors and when retries
 /// are used up; otherwise forgets a moved coordinator and waits before the next attempt.
-fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: i16, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
-    let err = kafka.protocol.KafkaError { code }
-    let failed = ClientError.Broker { context: "$context for ${p.transactional_id}", error: err, message: .None }
-    match err.reaction() {
+fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: kafka.protocol.ErrorCode, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
+    let failed = ClientError.Broker { context: "$context for ${p.transactional_id}", error: code, message: .None }
+    match code.reaction() {
         .Fence => {
             p.state = .Fenced { code }
             fail failed

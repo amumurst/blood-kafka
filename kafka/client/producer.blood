@@ -336,7 +336,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
         if !waiting.is_empty() {
             c.place(records, mut waiting, mut batches, mut a, identity, mut sequences)
         }
-        let nodes: Vec<i32> = []
+        let nodes: Vec<kafka.protocol.NodeId> = []
         for b in batches {
             let led = try partition_leader(c, b.topic, b.partition)
             match move led {
@@ -420,8 +420,7 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
         }
         // A topic that may still appear (being created, electing leaders) is waited for; one the broker
         // refuses for good fails its records with the broker's error.
-        let code = c.topic_errors.lookup(t) ?? kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
-        let error = kafka.protocol.KafkaError { code }
+        let error = c.topic_errors.lookup(t) ?? kafka.protocol.ErrorCode.UnknownTopicOrPartition
         if error.is_retriable() {
             still.push(i)
             a.last = .Some(ClientError.UnknownTopic { topic: t.clone() })
@@ -478,7 +477,7 @@ fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<Produce
             .Some(e) => .Some(e)
             .None => .Some(ClientError.Broker {
                 context: "produce",
-                error: kafka.protocol.KafkaError { code: kafka.protocol.REQUEST_TIMED_OUT },
+                error: kafka.protocol.ErrorCode.RequestTimedOut,
                 message: .Some("the delivery timeout ran out"),
             })
         }
@@ -535,16 +534,16 @@ fn Client.partition_some(c: Client, records: [ProducerRecord], which: [u64], see
 
 /// Whether a produce error code means the leader may have written the batch anyway: it appended, but
 /// the replicas didn't confirm in time.
-fn written_maybe(code: i16) -> bool {
-    code == kafka.protocol.REQUEST_TIMED_OUT || code == kafka.protocol.NOT_ENOUGH_REPLICAS_AFTER_APPEND
+fn written_maybe(code: kafka.protocol.ErrorCode) -> bool {
+    code is .RequestTimedOut | .NotEnoughReplicasAfterAppend
 }
 
 /// How an idempotent producer must carry on after the broker answered a batch with `code`.
-fn resequence_after(code: i16) -> Resequence {
-    if code == kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER {
+fn resequence_after(code: kafka.protocol.ErrorCode) -> Resequence {
+    if code is .OutOfOrderSequenceNumber {
         return .BumpEpoch
     }
-    if code == kafka.protocol.UNKNOWN_PRODUCER_ID || code == kafka.protocol.INVALID_PRODUCER_ID_MAPPING || code == kafka.protocol.INVALID_PRODUCER_EPOCH {
+    if code is .UnknownProducerId | .InvalidProducerIdMapping | .InvalidProducerEpoch {
         return .NewId
     }
     .Keep
@@ -554,7 +553,7 @@ fn resequence_after(code: i16) -> Resequence {
 /// refused. A request that may have reached the broker without an answer leaves its batches in doubt.
 fn Client.produce_to(
     mut c: Client,
-    node: i32,
+    node: kafka.protocol.NodeId,
     config: ProduceConfig,
     identity: Option<ProducerIdentity>,
     transactional_id: Option<str>,
@@ -646,24 +645,23 @@ fn Client.produce_to(
             a.refuse(b.clone(), ClientError.Decode { context: "produce response", error: .MissingPartition { topic: b.topic.clone(), partition: b.partition } })
             continue
         }
-        if kafka.protocol.ErrorCode.encode(p.error) == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {
+        if p.error == .Some(kafka.protocol.ErrorCode.DuplicateSequenceNumber) {
             // Written by an earlier attempt whose response was lost; the broker no longer knows where.
             for i in b.indices {
                 out.written(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
             }
             continue
         }
-        if p.error.is_some() {
-            let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(p.error) }
-            let failure = ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
-            if written_maybe(kafka.protocol.ErrorCode.encode(p.error)) {
+        if p.error is .Some(error) {
+            let failure = ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error, message: p.error_message.clone() }
+            if written_maybe(error) {
                 b.in_doubt = true
             }
-            if err.is_retriable() {
+            if error.is_retriable() {
                 a.again(b, failure)
                 continue
             }
-            let after = resequence_after(kafka.protocol.ErrorCode.encode(p.error))
+            let after = resequence_after(error)
             if after != .Keep && a.resequence != .NewId {
                 a.resequence = after
             }
@@ -853,12 +851,11 @@ fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, s
         let r = try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("init producer id response", move e)
         }
-        if r.error.is_none() {
+        let .Some(error) = r.error else {
             return ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch }
         }
-        let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }
-        if !err.is_retriable() || attempt >= c.config.retries {
-            fail ClientError.Broker { context: "init producer id", error: err, message: .None }
+        if !error.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "init producer id", error, message: .None }
         }
         attempt += 1
         std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))

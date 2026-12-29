@@ -46,13 +46,13 @@ priv fn Replication.wire(r: Replication) -> i16 {
 }
 
 /// The controller's node id, loading metadata if it isn't known.
-fn Client.controller_node(mut c: Client) -> i32 needs { Network } fails { ClientError } {
+fn Client.controller_node(mut c: Client) -> kafka.protocol.NodeId needs { Network } fails { ClientError } {
     if c.controller.is_none() {
         let none: Vec<str> = []
         c.refresh_metadata(none)?
     }
     let .Some(node) = c.controller else {
-        fail ClientError.Broker { context: "finding the controller", error: kafka.protocol.KafkaError { code: kafka.protocol.NOT_CONTROLLER }, message: .None }
+        fail ClientError.Broker { context: "finding the controller", error: kafka.protocol.ErrorCode.NotController, message: .None }
     }
     node
 }
@@ -88,17 +88,18 @@ pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time
         let results = try { kafka.protocol.decode_create_topics_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("create topics response", move e)
         }
-        let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
+        let moved = results.any { r => r.error == .Some(kafka.protocol.ErrorCode.NotController) }
         if moved && attempt < c.config.retries {
             attempt += 1
             c.controller = .None
             continue
         }
         for r in results {
-            if r.error.is_none() || (exists_ok && kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.TOPIC_ALREADY_EXISTS) {
+            let .Some(error) = r.error else { continue }
+            if exists_ok && error == .TopicAlreadyExists {
                 continue
             }
-            fail ClientError.Broker { context: "creating topic ${r.name}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }, message: r.error_message.clone() }
+            fail ClientError.Broker { context: "creating topic ${r.name}", error, message: r.error_message.clone() }
         }
         return
     }
@@ -115,15 +116,15 @@ pub fn Client.delete_topics(mut c: Client, names: [str], timeout: std.time.Durat
         let results = try { kafka.protocol.decode_delete_topics_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("delete topics response", move e)
         }
-        let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
+        let moved = results.any { r => r.error == .Some(kafka.protocol.ErrorCode.NotController) }
         if moved && attempt < c.config.retries {
             attempt += 1
             c.controller = .None
             continue
         }
         for r in results {
-            if r.error.is_some() {
-                fail ClientError.Broker { context: "deleting topic ${r.name ?? "?"}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }, message: r.error_message.clone() }
+            if r.error is .Some(error) {
+                fail ClientError.Broker { context: "deleting topic ${r.name ?? "?"}", error, message: r.error_message.clone() }
             }
         }
         for n in names {

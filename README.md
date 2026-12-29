@@ -683,8 +683,10 @@ Both share one implementation, and a producer can switch between them between tr
 ## Broker errors
 
 Every error code of Kafka 3.9 is a variant of `kafka.protocol.ErrorCode`, and `ErrorCode.reaction` puts each one
-in exactly one class. The match has no wildcard, so a code added without a class doesn't compile. The classes
-follow the Java client's exceptions:
+in exactly one class. The match has no wildcard, so a code added without a class doesn't compile. A broker's
+refusal reaches you as `ClientError.Broker { error: ErrorCode, .. }`, so you can match on the variant
+(`.Broker { error: .TopicAuthorizationFailed, .. }`) instead of comparing numbers. The classes follow the Java
+client's exceptions:
 
 | Reaction | What the client does | Examples |
 |---|---|---|

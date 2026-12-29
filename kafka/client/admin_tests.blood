@@ -3,12 +3,11 @@ namespace kafka
 // `create_topics` (creating, if missing, or validating) and `delete_topics` end to end against the memory broker, which
 // answers CreateTopics and DeleteTopics over the protocol.
 
-/// The broker's error code in an admin result, or `NONE`.
-fn admin_code(r: Result<(), ClientError>) -> i16 {
+/// The broker's error code in an admin result; `.None` for success or another kind of error.
+fn admin_code(r: Result<(), ClientError>) -> Option<kafka.protocol.ErrorCode> {
     match r {
-        .Err(ClientError.Broker { error, .. }) => error.code
-        .Err(_) => -2
-        .Ok(_) => kafka.protocol.NONE
+        .Err(ClientError.Broker { error, .. }) => .Some(error)
+        .Err(_) | .Ok(_) => .None
     }
 }
 
@@ -45,7 +44,7 @@ test "memory admin: an existing topic fails with TOPIC_ALREADY_EXISTS unless Cre
         defer c.close()
         c.create_topics([NewTopic { name: "t", partitions: .Count(2) }], std.time.seconds(10))?
         let again = try c.create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10))
-        assert admin_code(again) == kafka.protocol.TOPIC_ALREADY_EXISTS
+        assert admin_code(again) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
         c.create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10), .CreateIfMissing)?
         let names: Vec<str> = ["t"]
         c.refresh_metadata(names)?
@@ -60,9 +59,9 @@ test "memory admin: bad names and replication factors are refused, and nothing i
         // Zero or negative partition counts and replication factors don't compile (`PartitionCount`,
         // `ReplicaCount`); tools/compile-fail/refined checks that.
         // One broker can't hold three replicas.
-        assert admin_code(try c.create_topics([NewTopic { name: "r3", replication: .Factor(3) }], std.time.seconds(10))) == kafka.protocol.INVALID_REPLICATION_FACTOR
-        assert admin_code(try c.create_topics([NewTopic { name: "no spaces" }], std.time.seconds(10))) == kafka.protocol.INVALID_TOPIC_EXCEPTION
-        assert admin_code(try c.create_topics([NewTopic { name: ".." }], std.time.seconds(10))) == kafka.protocol.INVALID_TOPIC_EXCEPTION
+        assert admin_code(try c.create_topics([NewTopic { name: "r3", replication: .Factor(3) }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
+        assert admin_code(try c.create_topics([NewTopic { name: "no spaces" }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
+        assert admin_code(try c.create_topics([NewTopic { name: ".." }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
         let refused: Vec<str> = ["r3"]
         for name in refused {
             let names: Vec<str> = [name.clone()]
@@ -78,9 +77,9 @@ test "memory admin: CreateMode.Validate checks without creating" {
         c.create_topics([NewTopic { name: "maybe", partitions: .Count(4) }], std.time.seconds(10), .Validate)?
         let names: Vec<str> = ["maybe"]
         assert (try c.ensure_topics(names)) is .Err(ClientError.UnknownTopic { .. })
-        assert admin_code(try c.create_topics([NewTopic { name: "maybe", replication: .Factor(2) }], std.time.seconds(10), .Validate)) == kafka.protocol.INVALID_REPLICATION_FACTOR
+        assert admin_code(try c.create_topics([NewTopic { name: "maybe", replication: .Factor(2) }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
         c.create_topics([NewTopic { name: "maybe" }], std.time.seconds(10))?
-        assert admin_code(try c.create_topics([NewTopic { name: "maybe" }], std.time.seconds(10), .Validate)) == kafka.protocol.TOPIC_ALREADY_EXISTS
+        assert admin_code(try c.create_topics([NewTopic { name: "maybe" }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
     }
 }
 
@@ -99,7 +98,7 @@ test "memory admin: deleting a topic drops its records and offsets, and metadata
         assert MemoryControl.committed("g", "t", 0) == -1
         let gone = try send_plain(mut c, [memory_record(0, "c")])
         assert gone is .Err(ClientError.UnknownTopic { .. })
-        assert admin_code(try c.delete_topics(names, std.time.seconds(10))) == kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
+        assert admin_code(try c.delete_topics(names, std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.UnknownTopicOrPartition)
 
         // A topic of the same name starts empty.
         c.create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?

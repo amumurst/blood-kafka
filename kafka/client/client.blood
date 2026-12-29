@@ -4,7 +4,7 @@ namespace kafka
 pub enum ClientError {
     Connection { error: ConnectionError }
     /// A broker answered with an error code.
-    Broker { context: str, error: kafka.protocol.KafkaError, message: Option<str> }
+    Broker { context: str, error: kafka.protocol.ErrorCode, message: Option<str> }
     /// A broker's response could not be decoded.
     Decode { context: str, error: kafka.wire.Error }
     Records { error: kafka.records.Error }
@@ -46,7 +46,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
 pub struct PartitionInfo {
     pub partition: i32
     /// `.None` while the partition has no leader (an election).
-    pub leader: Option<i32>
+    pub leader: Option<kafka.protocol.NodeId>
     pub leader_epoch: i32
 }
 
@@ -63,13 +63,13 @@ pub linear struct Client {
     /// `config.bootstrap`, parsed.
     priv bootstrap: Vec<BrokerAddress>
     priv conns: Vec<Link>
-    priv brokers: Map<i32, BrokerAddress>
+    priv brokers: Map<kafka.protocol.NodeId, BrokerAddress>
     priv topics: Map<str, TopicInfo>
     /// The error code of each topic the last metadata response refused.
-    priv topic_errors: Map<str, i16>
+    priv topic_errors: Map<str, kafka.protocol.ErrorCode>
     priv next_id: i32
     /// The controller from the last metadata response; admin requests go to it.
-    priv controller: Option<i32>
+    priv controller: Option<kafka.protocol.NodeId>
     /// Jitter for retry backoffs, seeded from `Network.entropy` at `connect`.
     priv rng: std.rand.Rng
 }
@@ -119,8 +119,11 @@ pub fn Client.topic(c: Client, topic: str) -> Option<view TopicInfo> from { c } 
     c.topics.get_view(topic)
 }
 
-pub fn Client.broker_ids(c: Client) -> Vec<i32> {
-    c.brokers.keys_view().to_vec()
+/// The ids of the brokers in the last metadata response, in ascending order.
+pub fn Client.broker_ids(c: Client) -> Vec<kafka.protocol.NodeId> {
+    let ids = c.brokers.keys_view().to_vec()
+    ids.sort_by { a, b => a.to_i32().cmp(b.to_i32()) }
+    ids
 }
 
 /// A response body and the version it was asked in, which is the version to decode it in.
@@ -159,12 +162,12 @@ fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, 
 /// ```
 ///
 /// A connection that fails is dropped, so the next request to that broker reconnects.
-priv fn call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn call<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let timeout_ms = duration_ms(opts.timeout ?? c.config.request_timeout)
     c.request(node, opts.feature, timeout_ms, encode)?
 }
 
-fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: Option<kafka.protocol.Feature<A>>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, feature: Option<kafka.protocol.Feature<A>>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let conn = c.take_connection(node)?
     let picked = try version_on<A>(conn, feature)
     let version = match move picked {
@@ -188,7 +191,7 @@ fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: 
 }
 
 /// Sends a request that expects no response (Produce with acks=0).
-priv fn send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
+priv fn send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
     let conn = c.take_connection(node)?
     let picked = try version_on<A>(conn, .None)
     let version = match move picked {
@@ -212,7 +215,7 @@ priv fn send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: k
 /// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
 priv fn call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let last: Option<ClientError> = .None
-    let nodes: Vec<i32> = []
+    let nodes: Vec<kafka.protocol.NodeId> = []
     for i in 0..c.conns.len_linear() {
         if c.conns.view_linear()[i].node is .Some(node) {
             nodes.push(node)
@@ -270,23 +273,23 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network } f
     let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("metadata response", move e)
     }
-    let brokers: Map<i32, BrokerAddress> = Map.new()
+    let brokers: Map<kafka.protocol.NodeId, BrokerAddress> = Map.new()
     for b in r.brokers {
-        brokers.insert(b.node_id.to_i32(), BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
+        brokers.insert(b.node_id, BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
     }
     c.brokers = brokers
-    c.controller = node_or_none(r.controller_id.to_i32())
+    c.controller = node_or_none(r.controller_id)
     c.drop_connections_to_removed_brokers()
     for t in r.topics {
-        if t.error.is_some() {
+        if t.error is .Some(error) {
             let _ = c.topics.remove(t.name)
-            c.topic_errors.insert(t.name.clone(), kafka.protocol.ErrorCode.encode(t.error))
+            c.topic_errors.insert(t.name.clone(), error)
             continue
         }
         let _ = c.topic_errors.remove(t.name)
         let parts: Vec<PartitionInfo> = []
         for p in t.partitions {
-            parts.push(PartitionInfo { partition: p.partition, leader: node_or_none(p.leader_id.to_i32()), leader_epoch: p.leader_epoch })
+            parts.push(PartitionInfo { partition: p.partition, leader: node_or_none(p.leader_id), leader_epoch: p.leader_epoch })
         }
         parts.sort_by { a, b => a.partition.cmp(b.partition) }
         c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })
@@ -311,8 +314,7 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fail
         }
         // A topic that may still appear (being created, leader elected) is unknown, so worth retrying;
         // one the broker refuses for good (not authorized, invalid name) fails with the broker's error.
-        let code = c.topic_errors.lookup(t) ?? kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
-        let error = kafka.protocol.KafkaError { code }
+        let error = c.topic_errors.lookup(t) ?? kafka.protocol.ErrorCode.UnknownTopicOrPartition
         if !error.is_retriable() {
             fail ClientError.Broker { context: "metadata for topic $t", error, message: .None }
         }
@@ -321,13 +323,13 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fail
 }
 
 /// The leader of `topic`/`partition` from cached metadata; fails if it isn't known or has none.
-priv fn partition_leader(c: Client, topic: str, partition: i32) -> i32 fails { ClientError } {
+priv fn partition_leader(c: Client, topic: str, partition: i32) -> kafka.protocol.NodeId fails { ClientError } {
     let .Some(t) = c.topics.get_view(topic) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
     let .Some(p) = t.partitions.get_view(partition.to_u64()) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
     let .Some(leader) = p.leader else {
         fail ClientError.Broker {
             context: "partition $topic-$partition",
-            error: kafka.protocol.KafkaError { code: kafka.protocol.LEADER_NOT_AVAILABLE },
+            error: kafka.protocol.ErrorCode.LeaderNotAvailable,
             message: .None,
         }
     }
@@ -335,15 +337,15 @@ priv fn partition_leader(c: Client, topic: str, partition: i32) -> i32 fails { C
 }
 
 /// The leader of `topic`/`partition` from cached metadata, if it is known and has one.
-fn Client.leader_of(c: Client, topic: str, partition: i32) -> Option<i32> {
+fn Client.leader_of(c: Client, topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
     let .Some(t) = c.topics.get_view(topic) else { return .None }
     let .Some(p) = t.partitions.get_view(partition.to_u64()) else { return .None }
     p.leader
 }
 
-/// A node id from a response, where a negative one means none.
-fn node_or_none(id: i32) -> Option<i32> {
-    if id < 0 { .None } else { .Some(id) }
+/// A node id from a response, where Kafka's -1 means none.
+fn node_or_none(id: kafka.protocol.NodeId) -> Option<kafka.protocol.NodeId> {
+    if id.is_known() { .Some(id) } else { .None }
 }
 
 fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
@@ -360,7 +362,7 @@ fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
 }
 
 /// Takes the connection to `node` out of the pool, opening one if there is none.
-fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network } fails { ClientError } {
+fn Client.take_connection(mut c: Client, node: kafka.protocol.NodeId) -> Link needs { Network } fails { ClientError } {
     for i in 0..c.conns.len_linear() {
         if c.conns.view_linear()[i].node == .Some(node) {
             let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
@@ -368,13 +370,13 @@ fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network } fa
         }
     }
     let .Some(addr) = c.brokers.get_view(node) else {
-        fail ClientError.Connection { error: .Io { op: "connecting to broker $node", reason: "unknown broker id" } }
+        fail ClientError.Connection { error: .Io { op: "connecting to broker ${node.to_i32()}", reason: "unknown broker id" } }
     }
     c.open(addr.host, addr.port, .Some(node))?
 }
 
 /// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-fn Client.open(mut c: Client, host: str, port: u16, node: Option<i32>) -> Link needs { Network } fails { ClientError } {
+fn Client.open(mut c: Client, host: str, port: u16, node: Option<kafka.protocol.NodeId>) -> Link needs { Network } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout: c.config.connect_timeout,
@@ -408,8 +410,8 @@ fn Client.handshake(mut c: Client, mut conn: Link) needs { Network } fails { Cli
         .Some(v) => c.ask_versions(mut conn, v)?
         .None => first
     }
-    if versions.error.is_some() {
-        fail ClientError.Broker { context: "api versions", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(versions.error) }, message: .None }
+    if versions.error is .Some(error) {
+        fail ClientError.Broker { context: "api versions", error, message: .None }
     }
     conn.versions = versions.negotiate()
     required_apis(mut conn)?
@@ -473,8 +475,8 @@ fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> 
     let r = try { kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("sasl authenticate response", move e)
     }
-    if r.error.is_some() {
-        fail ClientError.Auth { reason: r.error_message ?? kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }.name() }
+    if r.error is .Some(error) {
+        fail ClientError.Auth { reason: r.error_message ?? error.name() }
     }
     r.auth_bytes
 }
@@ -486,7 +488,7 @@ fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str need
 }
 
 /// Records a broker address learned outside metadata (such as a group coordinator).
-priv fn remember_broker(mut c: Client, node: i32, host: str, port: u16) {
+priv fn remember_broker(mut c: Client, node: kafka.protocol.NodeId, host: str, port: u16) {
     if !c.brokers.contains(node) {
         c.brokers.insert(node, BrokerAddress { host: host.clone(), port })
     }

@@ -264,7 +264,7 @@ test "paths: OFFSET_OUT_OF_RANGE with reset Fail fails the poll, naming the posi
         let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Fail })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         let r = try cons.poll(mut c)
-        let refused = r is .Err(ClientError.Broker { error, message: .Some(m), .. }) && error.code == kafka.protocol.OFFSET_OUT_OF_RANGE && m.contains("100")
+        let refused = r is .Err(ClientError.Broker { error, message: .Some(m), .. }) && error == kafka.protocol.ErrorCode.OffsetOutOfRange && m.contains("100")
         assert refused
         assert cons.position("t", 0) == .Some(100)
     }

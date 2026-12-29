@@ -3,10 +3,11 @@ namespace kafka
 // How the client reacts to broker error codes, with the codes injected by the memory broker. See
 // `kafka.protocol.Reaction` for the classes.
 
-fn broker_code(r: Result<Membership, ClientError>) -> i16 {
+/// The broker's error code in a heartbeat result; `.None` for success or another kind of error.
+fn broker_code(r: Result<Membership, ClientError>) -> Option<kafka.protocol.ErrorCode> {
     match r {
-        .Err(ClientError.Broker { error, .. }) => error.code
-        _ => kafka.protocol.NONE
+        .Err(ClientError.Broker { error, .. }) => .Some(error)
+        .Err(_) | .Ok(_) => .None
     }
 }
 
@@ -82,7 +83,7 @@ test "memory: a static member whose instance id was taken fails instead of rejoi
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         let fenced = try l.keep_alive(mut c)
         let _ = g.accept(l.release())
-        assert broker_code(fenced) == kafka.protocol.FENCED_INSTANCE_ID
+        assert broker_code(fenced) == .Some(kafka.protocol.ErrorCode.FencedInstanceId)
     }
 }
 
@@ -160,7 +161,7 @@ test "memory: a topic the broker refuses fails with its error instead of looking
         defer c.close()
         MemoryControl.error_next(kafka.protocol.METADATA.key, .TopicAuthorizationFailed)
         let r = try send_plain(mut c, [memory_record(0, "a")])
-        assert r is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. })
+        assert r is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.TopicAuthorizationFailed, .. })
         // Leader elections and topics being created are waited out.
         MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
         assert send_plain(mut c, [memory_record(0, "a")])?.len() == 1
@@ -182,7 +183,7 @@ test "memory: a transaction the coordinator says to abort is aborted, and the pr
         p.transaction(mut c) { p, c, t =>
             let _ = p.send(mut c, t, [txn_record(0, "second")])?
         }?
-        assert failed is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 120 }, .. })
+        assert failed is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.TransactionAbortable, .. })
         assert after != .Fenced
         let want: Vec<str> = ["second"]
         assert txn_values(mut c, Isolation.ReadCommitted, "second")? == want

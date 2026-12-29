@@ -130,7 +130,7 @@ struct Liveness {
     group_instance_id: Option<str>
     member: Member = .Unjoined
     /// The group's coordinator, once found. Forgotten when it moves or its connection fails.
-    coordinator: Option<i32> = .None
+    coordinator: Option<kafka.protocol.NodeId> = .None
     interval_ns: u64
     last_heartbeat_ns: u64 = 0
 }
@@ -408,7 +408,7 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
     let attempt: u32 = 0
     loop {
         let sent = try g.call_coordinator(mut c) { h => kafka.protocol.encode_offset_commit_request(h, req) }
-        let code = match move sent {
+        let outcome: Option<kafka.protocol.ErrorCode> = match move sent {
             .Ok(reply) => {
                 let results = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                     e => fail decode_error("offset commit response", move e)
@@ -419,22 +419,19 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
                 if !e.is_retriable() || attempt >= c.config.retries {
                     fail e
                 }
-                kafka.protocol.NETWORK_EXCEPTION
+                .Some(.NetworkException)
             }
         }
-        if code == kafka.protocol.NONE {
-            break
-        }
+        let .Some(error) = outcome else { break }
         // Rejoin codes refuse the commit; a moved or loading coordinator only delays it.
-        if g.lost_membership(code) {
+        if g.lost_membership(error) {
             return .Rebalancing
         }
-        let err = kafka.protocol.KafkaError { code }
-        if err.needs_coordinator_refresh() {
+        if error.needs_coordinator_refresh() {
             g.live.coordinator = .None
         }
-        if !err.is_retriable() || attempt >= c.config.retries {
-            fail ClientError.Broker { context: "commit offsets of ${g.group.group_id}", error: err, message: .None }
+        if !error.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "commit offsets of ${g.group.group_id}", error, message: .None }
         }
         attempt += 1
         std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
@@ -544,17 +541,14 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
             fail e
         }
     }
-    let code = try { kafka.protocol.ErrorCode.encode(kafka.protocol.decode_heartbeat_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?) } catch {
+    let answer = try { kafka.protocol.decode_heartbeat_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("heartbeat response", move e)
     }
     lv.last_heartbeat_ns = now
-    if code == kafka.protocol.NONE {
-        return .Stable
-    }
-    let err = kafka.protocol.KafkaError { code }
-    match err.reaction() {
+    let .Some(error) = answer else { return .Stable }
+    match error.reaction() {
         .Rejoin => {
-            lv.member = if code == kafka.protocol.REBALANCE_IN_PROGRESS { Member.Rebalancing { id: member_id, generation: generation_id } } else { Member.Lost }
+            lv.member = if error == .RebalanceInProgress { Member.Rebalancing { id: member_id, generation: generation_id } } else { Member.Lost }
             .Rebalancing
         }
         // The membership stands: the next heartbeat goes to the coordinator found again.
@@ -563,12 +557,12 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
             .Stable
         }
         .Retry | .RefreshMetadata => .Stable
-        .Fence | .Abort | .Fail => fail ClientError.Broker { context: "heartbeat", error: err, message: .None }
+        .Fence | .Abort | .Fail => fail ClientError.Broker { context: "heartbeat", error, message: .None }
     }
 }
 
 /// The coordinator, found first if it isn't known.
-fn Liveness.coordinator_node(mut lv: Liveness, mut c: Client) -> i32 needs { Network, std.sys.Clock } fails { ClientError } {
+fn Liveness.coordinator_node(mut lv: Liveness, mut c: Client) -> kafka.protocol.NodeId needs { Network, std.sys.Clock } fails { ClientError } {
     if lv.coordinator is .Some(node) {
         return node
     }
@@ -703,12 +697,11 @@ fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { Network, std
 
 /// Reacts to an error code that means this member must rejoin (`Reaction.Rejoin`). Returns whether it
 /// was one. A rebalance keeps the member id; the others mean the membership is gone.
-fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
-    let err = kafka.protocol.KafkaError { code }
-    if err.reaction() != .Rejoin {
+fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: kafka.protocol.ErrorCode) -> bool {
+    if code.reaction() != .Rejoin {
         return false
     }
-    if code != kafka.protocol.REBALANCE_IN_PROGRESS {
+    if code != .RebalanceInProgress {
         g.live.member = .Lost
     } else if g.live.member is .Joined { id, generation } {
         g.live.member = .Rebalancing { id: id.clone(), generation }
@@ -719,18 +712,17 @@ fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
 /// Reacts to a coordinator's error code during a join. Returns whether to send the request again:
 /// after a rejoin code (one that ends the membership also drops `member_id`), a coordinator lookup,
 /// or a backoff.
-fn GroupConsumer.retry_join(mut g: GroupConsumer, code: i16, mut member_id: str) -> bool {
+fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode, mut member_id: str) -> bool {
     if g.lost_membership(code) {
         if g.live.member is .Lost {
             member_id = ""
         }
         return true
     }
-    let err = kafka.protocol.KafkaError { code }
-    if err.needs_coordinator_refresh() {
+    if code.needs_coordinator_refresh() {
         g.live.coordinator = .None
     }
-    err.is_retriable()
+    code.is_retriable()
 }
 
 /// Takes in what a lease's heartbeats learned while the consumer was lent out.
@@ -774,33 +766,33 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
     loop {
         attempts += 1
         if attempts > 50 {
-            fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.REBALANCE_IN_PROGRESS }, message: .Some("gave up after 50 attempts") }
+            fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.ErrorCode.RebalanceInProgress, message: .Some("gave up after 50 attempts") }
         }
         let join = g.send_join(mut c, member_id)?
-        if kafka.protocol.ErrorCode.encode(join.error) == kafka.protocol.MEMBER_ID_REQUIRED {
+        if join.error == .Some(kafka.protocol.ErrorCode.MemberIdRequired) {
             // Brokers from 2.2 hand out the member id first and expect us to rejoin with it.
             member_id = join.member_id.clone()
             continue
         }
-        if join.error.is_some() {
-            if g.retry_join(kafka.protocol.ErrorCode.encode(join.error), mut member_id) {
+        if join.error is .Some(error) {
+            if g.retry_join(error, mut member_id) {
                 std.sys.Clock.sleep(c.config.retry_backoff)
                 continue
             }
-            fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(join.error) }, message: .None }
+            fail ClientError.Broker { context: "join group ${g.group.group_id}", error, message: .None }
         }
         if join.protocol_name != RANGE {
-            fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.INCONSISTENT_GROUP_PROTOCOL }, message: .Some("group chose ${join.protocol_name}") }
+            fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.ErrorCode.InconsistentGroupProtocol, message: .Some("group chose ${join.protocol_name}") }
         }
         member_id = join.member_id.clone()
         let generation = join.generation_id
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(mut c, join)? } else { [] }
         let sync = g.send_sync(mut c, member_id, generation, assignments)?
-        if sync.error.is_some() {
-            if g.retry_join(kafka.protocol.ErrorCode.encode(sync.error), mut member_id) {
+        if sync.error is .Some(error) {
+            if g.retry_join(error, mut member_id) {
                 continue
             }
-            fail ClientError.Broker { context: "sync group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(sync.error) }, message: .None }
+            fail ClientError.Broker { context: "sync group ${g.group.group_id}", error, message: .None }
         }
         let assignment = try { kafka.protocol.decode_assignment(sync.assignment)? } catch {
             e => fail decode_error("group assignment", move e)
@@ -918,16 +910,12 @@ fn GroupConsumer.fetch_committed(mut g: GroupConsumer, mut c: Client, fetch: [ka
         let r = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("offset fetch response", move e)
         }
-        let code = offset_fetch_error(r)
-        if code == kafka.protocol.NONE {
-            return r
-        }
-        let err = kafka.protocol.KafkaError { code }
-        if err.needs_coordinator_refresh() {
+        let .Some(error) = offset_fetch_error(r) else { return r }
+        if error.needs_coordinator_refresh() {
             g.live.coordinator = .None
         }
-        if !err.is_retriable() || attempt >= c.config.retries {
-            fail ClientError.Broker { context: "fetch committed offsets of ${g.group.group_id}", error: err, message: .None }
+        if !error.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "fetch committed offsets of ${g.group.group_id}", error, message: .None }
         }
         attempt += 1
         std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
@@ -935,16 +923,16 @@ fn GroupConsumer.fetch_committed(mut g: GroupConsumer, mut c: Client, fetch: [ka
 }
 
 /// The response's error code, or else the first partition's.
-fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> i16 {
+fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> Option<kafka.protocol.ErrorCode> {
     if r.error.is_some() {
-        return kafka.protocol.ErrorCode.encode(r.error)
+        return r.error
     }
     for o in r.offsets {
         if o.error.is_some() {
-            return kafka.protocol.ErrorCode.encode(o.error)
+            return o.error
         }
     }
-    kafka.protocol.NONE
+    .None
 }
 
 fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
@@ -957,28 +945,28 @@ fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i3
 }
 
 /// The coordinator of `group_id`, retrying while the coordinator is loading or unavailable.
-pub fn Client.find_coordinator(mut c: Client, group_id: str) -> i32 needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn Client.find_coordinator(mut c: Client, group_id: str) -> kafka.protocol.NodeId needs { Network, std.sys.Clock } fails { ClientError } {
     c.find_coordinator_of(group_id, kafka.protocol.COORDINATOR_GROUP)?
 }
 
 /// The group (`COORDINATOR_GROUP`) or transaction (`COORDINATOR_TRANSACTION`) coordinator of `key`.
-fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 needs { Network, std.sys.Clock } fails { ClientError } {
-    for attempt in 0..20u64 {
+fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> kafka.protocol.NodeId needs { Network, std.sys.Clock } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
         let reply = call_any(mut c) { h => kafka.protocol.encode_find_coordinator_request(h, key, key_type) }?
         let r = try { kafka.protocol.decode_find_coordinator_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("find coordinator response", move e)
         }
-        if r.error.is_none() {
-            remember_broker(mut c, r.node_id.to_i32(), r.host, r.port.to_u16())
-            return r.node_id.to_i32()
+        let .Some(error) = r.error else {
+            remember_broker(mut c, r.node_id, r.host, r.port.to_u16())
+            return r.node_id
         }
-        let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }
-        if !err.is_retriable() || attempt == 19 {
-            fail ClientError.Broker { context: "find coordinator for $key", error: err, message: r.error_message.clone() }
+        if !error.is_retriable() || attempt >= 19 {
+            fail ClientError.Broker { context: "find coordinator for $key", error, message: r.error_message.clone() }
         }
+        attempt += 1
         std.sys.Clock.sleep(c.config.retry_backoff)
     }
-    -1
 }
 
 /// The offset `group_id` has committed for a partition, or -1 if none. Offsets committed by an
@@ -991,8 +979,8 @@ pub fn Client.committed_offset(mut c: Client, group_id: str, topic: str, partiti
     let r = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("offset fetch response", move e)
     }
-    if r.error.is_some() {
-        fail ClientError.Broker { context: "fetch committed offsets of $group_id", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }, message: .None }
+    if r.error is .Some(error) {
+        fail ClientError.Broker { context: "fetch committed offsets of $group_id", error, message: .None }
     }
     committed_in(r, topic, partition)
 }

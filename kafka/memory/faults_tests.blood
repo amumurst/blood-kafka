@@ -33,7 +33,7 @@ fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, 
     }
     let part = kafka.protocol.PartitionProduceData { partition: 0, records: batch }
     let req = kafka.protocol.ProduceRequest { transactional_id: .None, acks: -1, timeout_ms: 1_000, topics: [kafka.protocol.TopicProduceData { topic: "t", partitions: [part] }] }
-    let reply = call(mut c, MEMORY_NODE.to_i32(), default_options()) { h => kafka.protocol.encode_produce_request(h, req) }?
+    let reply = call(mut c, MEMORY_NODE, default_options()) { h => kafka.protocol.encode_produce_request(h, req) }?
     let r = try { kafka.protocol.decode_produce_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail ClientError.Decode { context: "produce response", error: e }
     }
@@ -196,14 +196,12 @@ test "memory faults: added nodes show up in metadata with the leaders and coordi
         defer c.close()
         let topics: Vec<str> = ["t"]
         c.refresh_metadata(topics)?
-        let ids = c.broker_ids()
-        ids.sort()
-        let want: Vec<i32> = [1, 2, 3]
-        assert ids == want
-        assert partition_leader(c, "t", 0)? == MEMORY_NODE.to_i32()
-        assert partition_leader(c, "t", 1)? == three.to_i32()
+        let want: Vec<kafka.protocol.NodeId> = [MEMORY_NODE, two, three]
+        assert c.broker_ids() == want
+        assert partition_leader(c, "t", 0)? == MEMORY_NODE
+        assert partition_leader(c, "t", 1)? == three
         assert MemoryControl.leader_of("t", 1) == .Some(three)
-        assert c.find_coordinator("g")? == two.to_i32()
+        assert c.find_coordinator("g")? == two
         assert MemoryControl.coordinator_of("g") == two
         // Two replicas fit now; four don't.
         let fits = try c.create_topics([NewTopic { name: "r2", partitions: .Count(1), replication: .Factor(2) }], std.time.seconds(1))
@@ -225,7 +223,7 @@ test "memory faults: a produce to a moved leader is refused, and the client refr
         let meta = p.send(mut c, [memory_record(0, "b"), memory_record(1, "y")])?
         assert meta[0].offset == 1
         assert meta[1].offset == 1
-        assert partition_leader(c, "t", 0)? == two.to_i32()
+        assert partition_leader(c, "t", 0)? == two
         assert MemoryControl.batch_count("t", 0) == 2
         let want: Vec<str> = ["a", "b", "x", "y"]
         assert values_in(mut c, "t", Isolation.ReadUncommitted)? == want

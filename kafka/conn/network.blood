@@ -13,7 +13,7 @@ pub linear struct Link {
     priv port: u16
     /// The broker's node id; `.None` for a bootstrap connection made before metadata is known. The
     /// client's connection pool finds links by it.
-    priv node: Option<i32>
+    priv node: Option<kafka.protocol.NodeId>
     /// The id the layer that opened the link knows its connection by.
     priv id: u64
     /// What the client and this broker agreed on in the handshake. Empty until then, so nothing but
@@ -23,7 +23,7 @@ pub linear struct Link {
 
 pub service Network {
     /// Connects to `node` at `host`:`port`; `node` is `.None` for a bootstrap server.
-    fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError };
+    fn open(host: str, port: u16, node: Option<kafka.protocol.NodeId>, options: ConnectOptions) -> Link fails { ConnectionError };
     /// Sends one size-prefixed request frame.
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError };
     /// The body of the next response, after its header, which must carry `correlation_id`.
@@ -91,7 +91,7 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
     let links: std.sync.Shared<std.sync.Mutex<LiveLinks>> = std.sync.Shared.new_mutex(LiveLinks { slots: Vec.new_linear() })
     defer close_all(move links)
 
-    fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError } {
+    fn open(host: str, port: u16, node: Option<kafka.protocol.NodeId>, options: ConnectOptions) -> Link fails { ConnectionError } {
         let conn = Connection.open(host, port, options)?
         let id = links.with_mutex { l => l.put(move conn) }
         Link { host: host.clone(), port, node, id }
