@@ -101,9 +101,10 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 - Kafka **2.1 or newer**, up to 4.x. Each connection negotiates, per API, the newest version both sides speak.
 - `Producer`: idempotent by default, Java-compatible partitioning, batches and requests cut by size, retries with
   backoff until a delivery deadline, all five codecs, and a `SendError` that says what became of every record.
-- `Consumer` with manual assignment, and `GroupConsumer` (the classic group protocol, range assignment, static
-  membership) that commits only processed records and works in the same group as Java consumers. `read_committed`,
-  offsets by time, and rack-aware fetching from a follower (KIP-392).
+- `Consumer` with manual assignment, and `GroupConsumer` (the classic group protocol with range, round robin, sticky and
+  cooperative sticky assignors, eager or cooperative rebalancing, subscription by topic pattern, static membership)
+  that commits only processed records and works in the same group as Java consumers. `read_committed`, offsets by
+  time, and rack-aware fetching from a follower (KIP-392).
 - Transactions: consume-transform-produce exactly once with `transaction_with`, or the owned `open` API, where a
   fenced producer is gone.
 - Typed topics, `Topic<K, V>`, with string, number, byte and JSON formats laid out like the Java serializers; records
@@ -119,8 +120,8 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 - Typed client events (`kafka.Events`) for metrics and logs, at no cost when nothing observes them.
 - A memory broker with scripted faults, version profiles of real Kafka releases, and model tests.
 
-Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, assignors other than
-range, subscribing by pattern, partition reassignment and quotas, and `kafka.avro` as a Git dependency (see above).
+Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, partition reassignment
+and quotas, and `kafka.avro` as a Git dependency (see above).
 
 ## Documentation
 

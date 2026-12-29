@@ -74,7 +74,30 @@ priv fn set_up() -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
 }
 // end: topics
 
-test "consuming: report, replay, batching and topics run on the memory broker" {
+// snippet: cooperative
+/// Consumes every `orders.*` topic except the dead letter ones, rebalancing cooperatively.
+priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let pattern = kafka.TopicPattern.Except {
+        include: std.Box.new(kafka.TopicPattern.Glob { glob: "orders.*" }),
+        exclude: std.Box.new(kafka.TopicPattern.Glob { glob: "*.dlt" }),
+    }
+    let config = kafka.GroupConfig { group_id: "orders", pattern: .Some(pattern), rebalancing: .Cooperative }
+    let g = kafka.GroupConsumer.new(config)?
+    defer g.close()
+    let seen: Vec<str> = []
+    for _ in 0..polls {
+        let lease = g.poll()?                             // the only place partitions come and go
+        if lease.rebalance is .Some(r) {
+            for tp in r.revoked { seen.push("gave up ${tp.topic}-${tp.partition}") }   // its accepted progress is committed
+            for tp in r.assigned { seen.push("took ${tp.topic}-${tp.partition}") }     // the rest kept their positions
+        }
+        let _ = g.commit(lease.done())?
+    }
+    seen
+}
+// end: cooperative
+
+test "consuming: report, replay, batching, topics and a cooperative pattern run on the memory broker" {
     provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
         kafka.MemoryControl.add_node()
         kafka.MemoryControl.add_node()
@@ -89,5 +112,10 @@ test "consuming: report, replay, batching and topics run on the memory broker" {
         replay(std.time.Timestamp { ns: 0 })?
         let lines = report("orders")?
         assert lines[0] == "orders-0 holds offsets 0 to 1"
+        let more: Vec<kafka.NewTopic> = [kafka.NewTopic { name: "orders.eu", partitions: .Count(2) }, kafka.NewTopic { name: "orders.dlt" }]
+        kafka.create_topics(more, std.time.seconds(30), .CreateIfMissing)?
+        let seen = consume_orders(2)?
+        let took: Vec<str> = ["took orders.eu-0", "took orders.eu-1"]
+        assert seen == took
     }
 }

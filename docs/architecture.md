@@ -8,7 +8,7 @@
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages in every supported version, version negotiation (`Version<A>`, `Versions`), error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
-| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL including OAUTHBEARER and re-authentication), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, offsets, typed `Topic<K, V>`, client events (`Events`, `Kafka.Observed`) |
+| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL including OAUTHBEARER and re-authentication), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, assignors (range, round robin, sticky, cooperative sticky), topic patterns, admin, offsets, typed `Topic<K, V>`, client events (`Events`, `Kafka.Observed`) |
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, `MemoryControl`, and the version profiles of real releases |

@@ -101,7 +101,10 @@ test "memory: a leader that moves away is followed" {
   `assignment_of` says what the last SyncGroup gave a member.
 - Several real `GroupConsumer`s can share a group: a join counts the others in, they rejoin the new generation on their
   next heartbeat, followers get their share once the leader has synced, and a member silent past its session timeout is
-  removed when another one is heard from.
+  removed when another one is heard from. The group runs the protocol (assignor) every member offers that most prefer, as
+  the coordinator does; a join that shares none fails with `INCONSISTENT_GROUP_PROTOCOL`, one with a member id the group
+  doesn't know with `UNKNOWN_MEMBER_ID`. A ghost added with `add_member` subscribes with every protocol the others
+  offer, claiming what it was last given, so it takes part in cooperative rebalances too.
 - `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it and fences
   the producer.
 - `max_message_bytes(bytes)` sets the broker's `message.max.bytes` (1048588 by default, as on Kafka): a bigger batch is

@@ -90,6 +90,8 @@ pub fn poll_twice(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafk
 
 A rebalance is a value too: the `poll` that rejoined the group carries `lease.rebalance`, with the partitions revoked
 and assigned and whether they were `lost` (taken away rather than handed back). There are no callbacks to register.
+With cooperative rebalancing the member keeps the partitions it is assigned again, with their progress, and only the
+revoked ones go; see [Consuming](consuming.md#assignors-and-rebalancing).
 
 ## Transactions: a token that proves one is open
 

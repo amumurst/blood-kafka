@@ -43,8 +43,8 @@ when it starts, so the bootstrap connection `Kafka.Live` opened before isn't amo
 | `ConnectionOpened { broker, address }` | A connection was opened and its handshake (ApiVersions, SASL) went through |
 | `ConnectionClosed { broker, address, broken }` | A connection was closed: `broken` if it failed |
 | `Reauthenticated { broker, address }` | A connection authenticated again before the SASL session the broker gave it ended (KIP-368) |
-| `Assigned { group, partitions }` | A group consumer joined and was given partitions |
-| `Revoked { group, partitions, lost }` | A group consumer gave partitions up to rejoin: `lost` if they were taken away |
+| `Assigned { group, partitions }` | A group consumer joined and was given partitions: with `.Cooperative` rebalancing, only those it didn't own before |
+| `Revoked { group, partitions, lost }` | A group consumer gave partitions up: all of them to rejoin, or with `.Cooperative` rebalancing only those that moved; `lost` if they were taken away |
 | `EpochBumped { producer_id, epoch }` | A producer moved to a new epoch, so its sequences start over |
 | `TransactionEnded { transactional_id, end }` | A transaction ended: `Committed`, `Aborted`, `Fenced` or `InDoubt` |
 

@@ -43,6 +43,8 @@ and choices are enums.
 |---|---|---|
 | `group.id` | `GroupConfig.group_id` | must not be empty |
 | `subscribe(topics)` | `GroupConfig.topics` | fixed for the consumer's life |
+| `subscribe(Pattern)` | `GroupConfig.pattern: .Some(TopicPattern...)` | prefixes, globs, `AnyOf` and `Except` instead of a regular expression; matched again every `metadata_max_age` |
+| `partition.assignment.strategy` | `GroupConfig.rebalancing` | `.Eager { assignors: [.Range] }` (default), `.RoundRobin`, `.Sticky`, `.CooperativeSticky`; `.Cooperative` for KIP-429 |
 | `assign(partitions)` | `Consumer.assign(topic, partitions, start)` | |
 | `group.instance.id` | `GroupConfig.membership: .Static { instance_id }` | Kafka 2.3 or newer |
 | `session.timeout.ms` | `GroupConfig.session_timeout` | 45 s |
@@ -57,7 +59,7 @@ and choices are enums.
 | `client.rack` | `ConsumerConfig.rack` | |
 | `seekToBeginning`, `seekToEnd`, `seek`, `offsetsForTimes` + `seek` | `StartFrom.Earliest`, `.Latest`, `.Offset { offset }`, `.Timestamp { at }` | with `assign` or `seek_to` |
 | `commitSync(offsets)` | `g.commit(lease.done())` | only processed records can be committed |
-| `ConsumerRebalanceListener` | `lease.rebalance` | a value on the poll that rejoined |
+| `ConsumerRebalanceListener` | `lease.rebalance` | a value on the poll that rejoined: `revoked` and `assigned` are what changed (`onPartitionsRevoked`, `onPartitionsAssigned`), `lost` is `onPartitionsLost` |
 
 ## Transactions (`TxnConfig`)
 
@@ -108,7 +110,8 @@ and choices are enums.
 - **`buffer.memory`, `max.in.flight.requests.per.connection`.** Nothing is buffered beyond the call, and a partition's
   batches go out one per request, in order.
 - **`key.serializer`, `value.serializer` as classes.** The topic's types pick the formats at compile time.
-- **`subscribe(Pattern)`, `partition.assignment.strategy`.** Topics are listed, and assignment is range only.
+- **Regular expressions in `subscribe(Pattern)` and custom assignor classes.** A `TopicPattern` is a closed set of
+  matchers, and the assignors are the four built-in ones (without rack awareness).
 - **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` (Kerberos), and the
   built-in OIDC login handler (`sasl.oauthbearer.token.endpoint.url`).** Not supported yet; for OAUTHBEARER, a
   `TokenSource` layer of your own fetches tokens.

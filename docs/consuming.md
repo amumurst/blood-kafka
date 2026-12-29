@@ -5,7 +5,7 @@ offsets to it, and `Consumer`, which reads partitions you assign by hand and com
 
 ## In a group
 
-A `GroupConsumer` subscribes to `GroupConfig.topics` (fixed for its life) in group `group_id`. The first `poll` joins
+A `GroupConsumer` subscribes to `GroupConfig.topics` (or a `pattern`, see below) in group `group_id`. The first `poll` joins
 the group. `poll` lends records out as a linear `Lease` (see [Concepts](concepts.md#leases-records-you-have-to-finish)
 for why and what each mistake does). From [`examples/group_consumer.blood`](../examples/group_consumer.blood):
 
@@ -69,8 +69,76 @@ committed, and its records were or will be delivered again) or `.Rebalancing` (t
 coordinator refused the commit for a rebalance: the records may come again, here or to another member). Processing is
 at least once; for exactly once, see [Transactions](transactions.md).
 
-Range assignment is identical to the Java client's, and the consumer works in the same group as Java consumers. It
-speaks the classic group protocol (join, sync, heartbeat, leave), not KIP-848, and rebalances eagerly.
+The consumer works in the same group as Java consumers. It speaks the classic group protocol (join, sync, heartbeat,
+leave), not KIP-848.
+
+### Assignors and rebalancing
+
+`GroupConfig.rebalancing` picks the rebalance protocol and the assignors the member offers (Java's
+`partition.assignment.strategy`). The assignors are the Java client's, with the same protocol names and the same
+assignments, so Blood and Java members can share a group:
+
+| `kafka.Assignor` | Java | Assigns |
+|---|---|---|
+| `.Range` | `RangeAssignor` | per topic, a contiguous range of partitions to each subscriber |
+| `.RoundRobin` | `RoundRobinAssignor` | every partition in turn to the next subscriber |
+| `.Sticky` | `StickyAssignor` | balanced, keeping each member's partitions where it can |
+| `.CooperativeSticky` | `CooperativeStickyAssignor` | the sticky assignment in two rounds, no partition moving straight between members |
+
+- `.Eager { assignors }` (the default is `.Eager { assignors: [.Range] }`): every member gives up all its partitions at
+  each rebalance and gets a new set. `assignors` in order of preference; the group runs the one every member offers.
+- `.Cooperative` (KIP-429, with the cooperative sticky assignor): a member keeps the partitions it is assigned again
+  and gives up only those that move. The member that gets them takes them in a second rebalance, once they were given
+  up, so two members never own a partition at once.
+
+Moving a running group from eager to cooperative goes in two rolling restarts, as in Java: first
+`.Eager { assignors: [.CooperativeSticky, .Range] }` (still eager), then `.Cooperative` once every member offers it.
+
+What a cooperative rebalance means for leases:
+
+- It happens in `poll`, and `poll` can't be called while a lease is out (`live_view` compile error), so a partition is
+  never revoked under a batch being processed.
+- Progress accepted for a revoked partition is committed before it goes, under the new generation; if that commit
+  fails, `poll` fails with the error and the progress is gone with the partition. `Processed` from a lease before the
+  rebalance is refused as `.Stale`, so nothing of a revoked partition can be committed afterwards.
+- The kept partitions keep their positions, fetched records and accepted progress: nothing is fetched again, and an
+  accepted offset is still committed by the next `commit_accepted` or `close`.
+- `lease.rebalance` lists only what changed: `revoked` and `assigned`. A member whose membership expired (`lost` set)
+  gives up everything, as in an eager rebalance, and rejoins.
+- A member keeps fetching from its kept partitions between the two rounds only from its next `poll`: the rejoin itself
+  is blocking, like the rest of `poll`.
+
+<!-- from: examples/docs/consuming.blood#cooperative -->
+```blood
+/// Consumes every `orders.*` topic except the dead letter ones, rebalancing cooperatively.
+priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let pattern = kafka.TopicPattern.Except {
+        include: std.Box.new(kafka.TopicPattern.Glob { glob: "orders.*" }),
+        exclude: std.Box.new(kafka.TopicPattern.Glob { glob: "*.dlt" }),
+    }
+    let config = kafka.GroupConfig { group_id: "orders", pattern: .Some(pattern), rebalancing: .Cooperative }
+    let g = kafka.GroupConsumer.new(config)?
+    defer g.close()
+    let seen: Vec<str> = []
+    for _ in 0..polls {
+        let lease = g.poll()?                             // the only place partitions come and go
+        if lease.rebalance is .Some(r) {
+            for tp in r.revoked { seen.push("gave up ${tp.topic}-${tp.partition}") }   // its accepted progress is committed
+            for tp in r.assigned { seen.push("took ${tp.topic}-${tp.partition}") }     // the rest kept their positions
+        }
+        let _ = g.commit(lease.done())?
+    }
+    seen
+}
+```
+
+### Subscribing by pattern
+
+`GroupConfig.pattern` subscribes to every topic that matches a `kafka.TopicPattern` instead of a fixed list (Java's
+`subscribe(Pattern)`). There are no regular expressions: a pattern is a `.Prefix`, a `.Glob` (`*` any run, `?` one
+character), or `.AnyOf` and `.Except` of those. Internal topics never match. The consumer matches the cluster's topics
+when it joins and every `ClientConfig.metadata_max_age` (Java's `metadata.max.age.ms`, 5 minutes) after that; a new
+topic that matches, or a deleted one, rejoins the group. Set `topics` or `pattern`, not both.
 
 ### Batching commits
 
