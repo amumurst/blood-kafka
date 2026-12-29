@@ -88,8 +88,8 @@ test "bytes and arrays" {
 test "truncated input fails with the offset" {
     let short: Vec<u8> = [0x00, 0x05, 'a']
     let d = Decoder.new(short)
-    let got = try { d.string()?; "ok" } catch { WireError.Truncated { at } => "truncated $at", WireError.Invalid { .. } => "invalid" }
-    assert got == "truncated 2"
+    let got = try { d.string()?; "ok" } catch { WireError.Truncated { at, need } => "truncated $at needing $need", _ => ? }
+    assert got == "truncated 2 needing 5"
 }
 
 test "unknown tagged fields are skipped" {
@@ -104,4 +104,20 @@ test "unknown tagged fields are skipped" {
     let d = Decoder.new(e.view_of())
     d.skip_tagged_fields()?
     assert d.i32()? == 42
+}
+
+test "bad fields fail with what is wrong with them" {
+    let negative: Vec<u8> = [0xff, 0xfe]
+    let d = Decoder.new(negative)
+    let got = try d.string()
+    assert got is .Err(WireError.NegativeLength { at: 2, len: -2 })
+    let long: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    let v = Decoder.new(long)
+    let varint = try v.uvarint()
+    assert varint is .Err(WireError.BadVarint { at: 0 })
+    let null: Vec<u8> = [0x00]
+    let n = Decoder.new(null)
+    let compact = try n.compact_string()
+    assert compact is .Err(WireError.UnexpectedNull { at: 0 })
+    assert WireError.Truncated { at: 3, need: 4 }.show() == "the frame ends inside the 4-byte field at byte 3"
 }

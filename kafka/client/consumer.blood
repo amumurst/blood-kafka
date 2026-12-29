@@ -225,7 +225,7 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
                 // Retriable for a producer, but fetching again returns the same bytes: fail as for a
                 // batch that doesn't pass its CRC here.
                 let at = cons.position(t.topic, p.partition) ?? -1
-                fail ClientError.Records { error: .Corrupt { base_offset: at, reason: "the broker reports ${err.name()} for ${t.topic}-${p.partition}" } }
+                fail ClientError.Records { error: .Corrupt { base_offset: at, problem: .ReportedByBroker { topic: t.topic.clone(), partition: p.partition } } }
             } else if err.is_retriable() {
                 if !stale.contains(t.topic) {
                     stale.push(t.topic.clone())

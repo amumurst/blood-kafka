@@ -634,7 +634,7 @@ fn Client.produce_to(
         let b = batches[bi].clone()
         let .Some(p) = find_partition_response(resp, b.topic, b.partition) else {
             b.in_doubt = true
-            a.refuse(b.clone(), ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } })
+            a.refuse(b.clone(), ClientError.Decode { context: "produce response", error: .MissingPartition { topic: b.topic.clone(), partition: b.partition } })
             continue
         }
         if kafka.protocol.ErrorCode.encode(p.error) == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {

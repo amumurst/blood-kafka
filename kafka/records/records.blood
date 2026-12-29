@@ -64,16 +64,59 @@ pub struct BatchOptions {
     pub control: bool = false
 }
 
+/// Records could not be encoded or decoded.
 pub enum RecordsError {
+    /// The bytes around the records don't decode.
     Wire { error: kafka.wire.WireError }
-    Corrupt { base_offset: i64, reason: str }
+    /// The batch at `base_offset` decodes but is wrong.
+    Corrupt { base_offset: i64, problem: Corruption }
+    /// A codec refused the records section.
     Codec { error: CompressionError }
 }
 
+/// What is wrong with a record batch.
+@derive(Eq)
+pub enum Corruption {
+    NegativeBatchLength
+    /// A message format other than v2 (Kafka 0.11 and newer), the only one this client reads.
+    UnsupportedMagic { magic: i8 }
+    ShortHeader
+    CrcMismatch
+    UnknownCodec { codec: i16 }
+    NegativeRecordCount
+    NegativeRecordLength
+    NegativeHeaderCount
+    NullHeaderKey
+    HeaderKeyNotUtf8
+    /// A record's key, value or header value has a negative length other than -1 (null).
+    NegativeLength
+    /// The broker reports CORRUPT_MESSAGE for the partition: fetching again returns the same bytes.
+    ReportedByBroker { topic: str, partition: i32 }
+}
+
+/// What is wrong, as a sentence.
+pub fn Corruption.show(c: Corruption) -> str {
+    match c {
+        .NegativeBatchLength => "the batch length is negative"
+        .UnsupportedMagic { magic } => "message format v$magic is not supported; only v2 (Kafka 0.11+)"
+        .ShortHeader => "the batch is shorter than its header"
+        .CrcMismatch => "the CRC doesn't match"
+        .UnknownCodec { codec } => "compression codec $codec is unknown"
+        .NegativeRecordCount => "the record count is negative"
+        .NegativeRecordLength => "a record length is negative"
+        .NegativeHeaderCount => "a header count is negative"
+        .NullHeaderKey => "a header key is null"
+        .HeaderKeyNotUtf8 => "a header key is not UTF-8"
+        .NegativeLength => "a length is negative"
+        .ReportedByBroker { topic, partition } => "the broker reports CORRUPT_MESSAGE for $topic-$partition"
+    }
+}
+
+/// What went wrong, as a sentence.
 pub fn RecordsError.show(e: RecordsError) -> str {
     match e {
         .Wire { error } => "records: ${error.show()}"
-        .Corrupt { base_offset, reason } => "record batch at offset $base_offset: $reason"
+        .Corrupt { base_offset, problem } => "record batch at offset $base_offset: ${problem.show()}"
         .Codec { error } => "record batch ${std.text.show(error.codec)}: ${error.reason}"
     }
 }
@@ -160,8 +203,12 @@ fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
 /// send when a batch crosses the fetch size limit, is dropped rather than reported as an error.
 pub fn decode_batches(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError } {
     try { batches_in(bytes)? } catch {
-        kafka.wire.WireError.Truncated { at } => fail RecordsError.Wire { error: .Truncated { at } }
-        kafka.wire.WireError.Invalid { at, what } => fail RecordsError.Wire { error: .Invalid { at, what } }
+        kafka.wire.WireError.Truncated { at, need } => fail RecordsError.Wire { error: .Truncated { at, need } }
+        kafka.wire.WireError.BadVarint { at } => fail RecordsError.Wire { error: .BadVarint { at } }
+        kafka.wire.WireError.BadUtf8 { at } => fail RecordsError.Wire { error: .BadUtf8 { at } }
+        kafka.wire.WireError.NegativeLength { at, len } => fail RecordsError.Wire { error: .NegativeLength { at, len } }
+        kafka.wire.WireError.UnexpectedNull { at } => fail RecordsError.Wire { error: .UnexpectedNull { at } }
+        kafka.wire.WireError.MissingPartition { topic, partition } => fail RecordsError.Wire { error: .MissingPartition { topic, partition } }
         _ => ?
     }
 }
@@ -169,8 +216,12 @@ pub fn decode_batches(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError } {
 /// Decodes one complete batch, checking its CRC.
 pub fn decode_batch(batch: [u8]) -> RecordBatch fails { RecordsError } {
     try { batch_in(batch)? } catch {
-        kafka.wire.WireError.Truncated { at } => fail RecordsError.Wire { error: .Truncated { at } }
-        kafka.wire.WireError.Invalid { at, what } => fail RecordsError.Wire { error: .Invalid { at, what } }
+        kafka.wire.WireError.Truncated { at, need } => fail RecordsError.Wire { error: .Truncated { at, need } }
+        kafka.wire.WireError.BadVarint { at } => fail RecordsError.Wire { error: .BadVarint { at } }
+        kafka.wire.WireError.BadUtf8 { at } => fail RecordsError.Wire { error: .BadUtf8 { at } }
+        kafka.wire.WireError.NegativeLength { at, len } => fail RecordsError.Wire { error: .NegativeLength { at, len } }
+        kafka.wire.WireError.UnexpectedNull { at } => fail RecordsError.Wire { error: .UnexpectedNull { at } }
+        kafka.wire.WireError.MissingPartition { topic, partition } => fail RecordsError.Wire { error: .MissingPartition { topic, partition } }
         _ => ?
     }
 }
@@ -183,7 +234,7 @@ fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError, kafka.wire.
         let base_offset = head.i64()?
         let length = head.i32()?.to_i64()
         if length < 0 {
-            fail .Corrupt { base_offset, reason: "negative batch length" }
+            fail .Corrupt { base_offset, problem: .NegativeBatchLength }
         }
         let end = at + LOG_OVERHEAD + length.to_u64()
         if end > bytes.len() {
@@ -202,18 +253,18 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireErr
     let partition_leader_epoch = d.i32()?
     let magic = d.i8()?
     if magic != MAGIC_V2 {
-        fail .Corrupt { base_offset, reason: "message format v$magic is not supported; only v2 (Kafka 0.11+)" }
+        fail .Corrupt { base_offset, problem: .UnsupportedMagic { magic } }
     }
     if batch.len() < BATCH_HEADER {
-        fail .Corrupt { base_offset, reason: "batch shorter than its header" }
+        fail .Corrupt { base_offset, problem: .ShortHeader }
     }
     let crc = d.u32()?
     if std.hash.crc32c(batch[CRC_START..batch.len()]) != crc {
-        fail .Corrupt { base_offset, reason: "CRC mismatch" }
+        fail .Corrupt { base_offset, problem: .CrcMismatch }
     }
     let attributes = d.i16()?
     let .Some(compression) = Compression.from_code(attributes & 7) else {
-        fail .Corrupt { base_offset, reason: "unknown compression codec ${attributes & 7}" }
+        fail .Corrupt { base_offset, problem: .UnknownCodec { codec: attributes & 7 } }
     }
     let timestamp_type: TimestampType = if attributes & 8 != 0 { .LogAppendTime } else { .CreateTime }
     let last_offset_delta = d.i32()?
@@ -224,7 +275,7 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireErr
     let base_sequence = d.i32()?
     let count = d.i32()?
     if count < 0 {
-        fail .Corrupt { base_offset, reason: "negative record count" }
+        fail .Corrupt { base_offset, problem: .NegativeRecordCount }
     }
     let body = try { decompress(compression, batch[BATCH_HEADER..batch.len()])? } catch { e => fail RecordsError.Codec { error: e } }
     let records = decode_records(body, count.to_u64(), base_offset, base_timestamp, timestamp_type, max_timestamp)?
@@ -252,7 +303,7 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
     for _ in 0..count {
         let length = d.varint()?
         if length < 0 {
-            fail .Corrupt { base_offset, reason: "negative record length" }
+            fail .Corrupt { base_offset, problem: .NegativeRecordLength }
         }
         let rec = kafka.wire.Decoder.new(d.take(length.to_u64())?)
         let _attributes = rec.i8()?
@@ -262,13 +313,13 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
         let value = read_varint_bytes(mut rec, base_offset)?
         let header_count = rec.varint()?
         if header_count < 0 {
-            fail .Corrupt { base_offset, reason: "negative header count" }
+            fail .Corrupt { base_offset, problem: .NegativeHeaderCount }
         }
         let headers: Vec<Header> = []
         for _ in 0..header_count.to_u64() {
             let key_bytes = read_varint_bytes(mut rec, base_offset)?
-            let .Some(kb) = key_bytes else { fail .Corrupt { base_offset, reason: "null header key" } }
-            let hkey = try { std.text.from_utf8(kb)? } catch { std.Malformed { .. } => fail RecordsError.Corrupt { base_offset, reason: "header key is not UTF-8" } }
+            let .Some(kb) = key_bytes else { fail .Corrupt { base_offset, problem: .NullHeaderKey } }
+            let hkey = try { std.text.from_utf8(kb)? } catch { std.Malformed { .. } => fail RecordsError.Corrupt { base_offset, problem: .HeaderKeyNotUtf8 } }
             let hvalue = read_varint_bytes(mut rec, base_offset)?
             headers.push(Header { key: hkey, value: hvalue })
         }
@@ -284,7 +335,7 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
 fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { RecordsError, kafka.wire.WireError } {
     let n = d.varint()?
     if n < -1 {
-        fail .Corrupt { base_offset, reason: "negative length" }
+        fail .Corrupt { base_offset, problem: .NegativeLength }
     }
     if n == -1 {
         return .None

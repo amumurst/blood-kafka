@@ -2,17 +2,32 @@
 /// Classic (non-flexible) and compact (flexible-version) encodings, varints and tagged fields.
 namespace kafka.wire
 
-/// A frame could not be decoded. `at` is the byte offset in the frame where decoding stopped.
+/// A frame could not be decoded. `at` is the byte offset in the frame where the bad field starts.
 @derive(Eq)
 pub enum WireError {
-    Truncated { at: u64 }
-    Invalid { at: u64, what: str }
+    /// The frame ends inside a field of `need` bytes.
+    Truncated { at: u64, need: u64 }
+    /// A varint runs past the 10 bytes a 64-bit value takes.
+    BadVarint { at: u64 }
+    /// A string isn't UTF-8.
+    BadUtf8 { at: u64 }
+    /// A length or count is negative (and not the -1 of a nullable field).
+    NegativeLength { at: u64, len: i64 }
+    /// A field that can't be null is null.
+    UnexpectedNull { at: u64 }
+    /// A response leaves out a partition the request asked about.
+    MissingPartition { topic: str, partition: i32 }
 }
 
+/// What went wrong, as a sentence.
 pub fn WireError.show(e: WireError) -> str {
     match e {
-        .Truncated { at } => "truncated at byte $at"
-        .Invalid { at, what } => "invalid $what at byte $at"
+        .Truncated { at, need } => "the frame ends inside the $need-byte field at byte $at"
+        .BadVarint { at } => "the varint at byte $at is longer than 10 bytes"
+        .BadUtf8 { at } => "the string at byte $at is not UTF-8"
+        .NegativeLength { at, len } => "the length before byte $at is negative ($len)"
+        .UnexpectedNull { at } => "the field at byte $at is null, which it can't be"
+        .MissingPartition { topic, partition } => "the response has no result for partition $partition of $topic"
     }
 }
 
@@ -255,13 +270,13 @@ pub fn Decoder.is_empty(d: Decoder) -> bool {
 
 pub fn Decoder.i8(mut d: Decoder) -> i8 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.i8() else { fail .Truncated { at } }
+    let .Some(v) = d.r.i8() else { fail .Truncated { at, need: 1 } }
     v
 }
 
 pub fn Decoder.u8(mut d: Decoder) -> u8 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.u8() else { fail .Truncated { at } }
+    let .Some(v) = d.r.u8() else { fail .Truncated { at, need: 1 } }
     v
 }
 
@@ -271,31 +286,31 @@ pub fn Decoder.bool(mut d: Decoder) -> bool fails { WireError } {
 
 pub fn Decoder.i16(mut d: Decoder) -> i16 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.i16_be() else { fail .Truncated { at } }
+    let .Some(v) = d.r.i16_be() else { fail .Truncated { at, need: 2 } }
     v
 }
 
 pub fn Decoder.i32(mut d: Decoder) -> i32 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.i32_be() else { fail .Truncated { at } }
+    let .Some(v) = d.r.i32_be() else { fail .Truncated { at, need: 4 } }
     v
 }
 
 pub fn Decoder.u32(mut d: Decoder) -> u32 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.u32_be() else { fail .Truncated { at } }
+    let .Some(v) = d.r.u32_be() else { fail .Truncated { at, need: 4 } }
     v
 }
 
 pub fn Decoder.i64(mut d: Decoder) -> i64 fails { WireError } {
     let at = d.r.pos()
-    let .Some(v) = d.r.i64_be() else { fail .Truncated { at } }
+    let .Some(v) = d.r.i64_be() else { fail .Truncated { at, need: 8 } }
     v
 }
 
 pub fn Decoder.uuid(mut d: Decoder) -> [u8; 16] fails { WireError } {
     let at = d.r.pos()
-    let .Some(b) = d.r.take(16) else { fail .Truncated { at } }
+    let .Some(b) = d.r.take(16) else { fail .Truncated { at, need: 16 } }
     let out: [u8; 16] = [0; 16]
     for i in 0..16u64 {
         out[i] = b[i]
@@ -306,20 +321,20 @@ pub fn Decoder.uuid(mut d: Decoder) -> [u8; 16] fails { WireError } {
 /// `n` raw bytes, borrowed from the frame.
 pub fn Decoder.take(mut d: Decoder, n: u64) -> [u8] from { d } fails { WireError } {
     let at = d.r.pos()
-    let .Some(b) = d.r.take(n) else { fail .Truncated { at } }
+    let .Some(b) = d.r.take(n) else { fail .Truncated { at, need: n } }
     b
 }
 
 pub fn Decoder.skip(mut d: Decoder, n: u64) fails { WireError } {
     let at = d.r.pos()
-    let .Some(_) = d.r.skip(n) else { fail .Truncated { at } }
+    let .Some(_) = d.r.skip(n) else { fail .Truncated { at, need: n } }
 }
 
 pub fn Decoder.uvarint(mut d: Decoder) -> u64 fails { WireError } {
     let at = d.r.pos()
     loop (shift: u64 = 0, acc: u64 = 0) {
         if shift > 63 {
-            fail .Invalid { at, what: "varint" }
+            fail .BadVarint { at }
         }
         let b = d.u8()?.to_u64()
         let acc2 = acc | ((b & 0x7f) << shift)
@@ -337,19 +352,19 @@ pub fn Decoder.varint(mut d: Decoder) -> i64 fails { WireError } {
 fn Decoder.text(mut d: Decoder, n: u64) -> str fails { WireError } {
     let at = d.r.pos()
     let b = d.take(n)?
-    try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail WireError.Invalid { at, what: "utf-8 string" } }
+    try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail WireError.BadUtf8 { at } }
 }
 
-fn Decoder.length(mut d: Decoder, raw: i64, what: str) -> u64 fails { WireError } {
+fn Decoder.length(mut d: Decoder, raw: i64) -> u64 fails { WireError } {
     if raw < 0 {
-        fail .Invalid { at: d.r.pos(), what: what.clone() }
+        fail .NegativeLength { at: d.r.pos(), len: raw }
     }
     raw.to_u64()
 }
 
 pub fn Decoder.string(mut d: Decoder) -> str fails { WireError } {
     let n = d.i16()?.to_i64()
-    let len = d.length(n, "string length")?
+    let len = d.length(n)?
     d.text(len)?
 }
 
@@ -358,7 +373,7 @@ pub fn Decoder.nullable_string(mut d: Decoder) -> Option<str> fails { WireError 
     if n == -1 {
         return .None
     }
-    let len = d.length(n, "string length")?
+    let len = d.length(n)?
     .Some(d.text(len)?)
 }
 
@@ -366,7 +381,7 @@ pub fn Decoder.compact_string(mut d: Decoder) -> str fails { WireError } {
     let at = d.r.pos()
     let n = d.uvarint()?
     if n == 0 {
-        fail .Invalid { at, what: "null compact string" }
+        fail .UnexpectedNull { at }
     }
     d.text(n - 1)?
 }
@@ -381,7 +396,7 @@ pub fn Decoder.compact_nullable_string(mut d: Decoder) -> Option<str> fails { Wi
 
 pub fn Decoder.bytes(mut d: Decoder) -> Vec<u8> fails { WireError } {
     let n = d.i32()?.to_i64()
-    let len = d.length(n, "bytes length")?
+    let len = d.length(n)?
     d.take(len)?.to_vec()
 }
 
@@ -390,7 +405,7 @@ pub fn Decoder.nullable_bytes(mut d: Decoder) -> Option<Vec<u8>> fails { WireErr
     if n == -1 {
         return .None
     }
-    let len = d.length(n, "bytes length")?
+    let len = d.length(n)?
     .Some(d.take(len)?.to_vec())
 }
 
@@ -398,7 +413,7 @@ pub fn Decoder.compact_bytes(mut d: Decoder) -> Vec<u8> fails { WireError } {
     let at = d.r.pos()
     let n = d.uvarint()?
     if n == 0 {
-        fail .Invalid { at, what: "null compact bytes" }
+        fail .UnexpectedNull { at }
     }
     d.take(n - 1)?.to_vec()
 }
@@ -417,7 +432,7 @@ pub fn Decoder.array_len(mut d: Decoder) -> Option<u64> fails { WireError } {
     if n == -1 {
         return .None
     }
-    .Some(d.length(n, "array length")?)
+    .Some(d.length(n)?)
 }
 
 /// COMPACT_ARRAY length; `.None` for a null array.

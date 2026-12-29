@@ -74,8 +74,8 @@ test "a flipped byte fails the CRC check" {
     let bytes = hex(JAVA_NONE)
     let last = bytes.len() - 1
     bytes.items.set(last, 0x01)
-    let got = try { decode_batches(bytes)?; "ok" } catch { RecordsError.Corrupt { reason, .. } => reason, _ => ? }
-    assert got == "CRC mismatch"
+    let got = try { decode_batches(bytes)?; "ok" } catch { RecordsError.Corrupt { problem, .. } => problem.show(), _ => ? }
+    assert got == "the CRC doesn't match"
 }
 
 test "snappy and lz4 batches are byte-identical to the Java client" {
