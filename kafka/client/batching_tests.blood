@@ -1,0 +1,185 @@
+namespace kafka
+
+// Batches and requests by size, against the memory broker: `batch_size`, `max_request_size`, a broker's
+// `message.max.bytes`, and the idempotent sequences across every split.
+
+/// `n` records for partition 0 of `topic`, each with a value of `size` bytes ending in its number.
+fn sized_records(topic: str, n: u64, size: u64) -> Vec<ProducerRecord> {
+    let out: Vec<ProducerRecord> = []
+    for i in 0..n {
+        let tail = "-$i"
+        let pad = if size > tail.len() { size - tail.len() } else { 0 }
+        let value = "${std.text.repeat("x", pad)}$tail"
+        out.push(ProducerRecord { topic: topic.clone(), partition: .Some(0), value: .Some(std.bytes.of_str(value)) })
+    }
+    out
+}
+
+/// Whether `metadata` holds offsets `from`, `from + 1`, ... in order.
+fn consecutive(metadata: [RecordMetadata], from: i64) -> bool {
+    for i in 0..metadata.len() {
+        if metadata[i].offset != from + i.to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+test "batching: record_size and BATCH_OVERHEAD add up to what encode_batch writes" {
+    let headers: Vec<kafka.records.Header> = [kafka.records.Header { key: "h", value: .Some([1u8, 2u8]) }, kafka.records.Header { key: "none", value: .None }]
+    let rs: Vec<kafka.records.NewRecord> = [
+        kafka.records.NewRecord { timestamp: 1_700_000_000_000, key: .Some(std.bytes.of_str("k")), value: .Some(std.bytes.of_str("v")), headers: [] },
+        kafka.records.NewRecord { timestamp: 1_700_000_000_500, key: .None, value: .Some(std.bytes.of_str(std.text.repeat("y", 300))), headers },
+        kafka.records.NewRecord { timestamp: 1_699_999_999_000, key: .Some([]), value: .None, headers: [] },
+    ]
+    let expected = kafka.records.BATCH_OVERHEAD
+    for i in 0..rs.len() {
+        expected += kafka.records.record_size(rs[i].key, rs[i].value, rs[i].headers, i.to_i64(), rs[i].timestamp - rs[0].timestamp)
+    }
+    let encoded = kafka.records.encode_batch(rs, kafka.records.BatchOptions {})?
+    assert encoded.len() == expected
+}
+
+test "memory: a send bigger than batch_size goes out in several batches, in order, and sequences carry on" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            let sent = p.send(sized_records("t", 20, 200))?
+            assert sent.len() == 20 && consecutive(sent, 0)
+            // 200-byte values make records of about 210 bytes: four to a 1000-byte batch.
+            let batches = MemoryControl.batch_count("t", 0)
+            assert batches == 5
+            // One batch per partition per request, as the broker requires.
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == batches
+            let more = p.send(sized_records("t", 3, 10))?
+            assert consecutive(more, 20)
+            assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
+        }
+    }
+}
+
+test "memory: max_request_size spreads one leader's batches over several requests" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 3)
+        provide { Kafka.Live(memory_config()) } {
+            let records: Vec<ProducerRecord> = []
+            for partition in 0..3 {
+                records.push(ProducerRecord { topic: "t", partition: .Some(partition.to_i32()), value: .Some(std.bytes.of_str(std.text.repeat("z", 400))) })
+            }
+            let _ = send_records(ProducerConfig {}, records)?
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 1
+            // Each batch is about 480 bytes: two don't fit in 800.
+            let _ = send_records(ProducerConfig { max_request_size: 800 }, records)?
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 4
+            for partition in 0..3 {
+                assert MemoryControl.end_offset("t", partition.to_i32()) == 2
+            }
+        }
+    }
+}
+
+test "memory: a batch the broker refuses as too large is split in halves and resent, keeping its sequences" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.max_message_bytes(700)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            let sent = p.send(sized_records("t", 10, 100))?
+            assert sent.len() == 10 && consecutive(sent, 0)
+            // About 1200 bytes: refused, then halves of five records (about 620 bytes) fit.
+            assert MemoryControl.batch_count("t", 0) == 2
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 3
+            // Nothing was in doubt: same epoch, and the next sequence follows the halves.
+            assert p.epoch() == .Some(0)
+            let more = p.send(sized_records("t", 2, 10))?
+            assert consecutive(more, 10)
+        }
+    }
+}
+
+test "memory: a single record too large for the broker is refused, not split, and the sequence is reused" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.max_message_bytes(300)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            let first = try p.send(sized_records("t", 1, 400))
+            let .Err(e) = first else {
+                assert false
+                return
+            }
+            assert e.cause is ClientError.Broker { error: .MessageTooLarge, .. }
+            assert e.unsent.len() == 1 && e.in_doubt.is_empty()
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 1
+            let more = p.send(sized_records("t", 1, 10))?
+            assert consecutive(more, 0)
+        }
+    }
+}
+
+test "memory: a record bigger than max_request_size fails alone, naming its size and the limit" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { max_request_size: 500 })?
+            let records = sized_records("t", 3, 10)
+            records.items.set(1, sized_records("t", 1, 1_000)[0].clone())
+            let sent = try p.send(records)
+            let .Err(e) = sent else {
+                assert false
+                return
+            }
+            assert e.written.len() == 3 && e.written[0].is_some() && e.written[1].is_none() && e.written[2].is_some()
+            assert e.unsent.len() == 1 && e.in_doubt.is_empty()
+            let .RecordTooLarge { size, limit } = e.cause else {
+                assert false
+                return
+            }
+            assert limit == 500 && size > 1_000
+            assert e.cause.show() == "a record of $size bytes (as a batch of one) is larger than the producer's max_request_size of 500 bytes"
+            assert !e.is_retriable()
+            assert MemoryControl.end_offset("t", 0) == 2
+        }
+    }
+}
+
+test "memory: when a partition's batch is refused, the batches behind it come back too, and resending them leaves no gap" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            // Three batches of four; the second request is refused for good.
+            MemoryControl.fault_after(kafka.protocol.PRODUCE.key, 1, .Error { code: .TopicAuthorizationFailed })
+            let sent = try p.send(sized_records("t", 12, 200))
+            let .Err(e) = sent else {
+                assert false
+                return
+            }
+            assert e.written[3].is_some() && e.written[4].is_none()
+            assert e.unsent.len() == 8 && e.in_doubt.is_empty()
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
+            // Refused, so not written: the sequence goes back to the refused batch's, not the last one's.
+            let again = p.send(e.unsent)?
+            assert consecutive(again, 4)
+            assert p.epoch() == .Some(0)
+        }
+    }
+}
+
+test "memory: a transaction's send is split by batch_size too, and commits" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "split", batch_size: 1_000 })?
+            defer p.close()
+            let records = sized_records("t", 10, 200)
+            let outcome = p.transaction { p, t => try {
+                let _ = p.send(t, records)?
+            } }
+            assert outcome is .Committed
+            // Three batches of records and the commit marker.
+            assert MemoryControl.batch_count("t", 0) == 4
+        }
+    }
+}

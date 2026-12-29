@@ -65,6 +65,10 @@ pub struct TxnConfig {
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
     /// `max.block.ms`: how long a send waits for the metadata of a topic the cluster doesn't list yet.
     pub max_block: std.time.Duration = std.time.seconds(60)
+    /// As `ProducerConfig.batch_size` (`batch.size`).
+    pub batch_size: ByteCount = BATCH_SIZE
+    /// As `ProducerConfig.max_request_size` (`max.request.size`).
+    pub max_request_size: ByteCount = MAX_REQUEST_SIZE
 }
 
 /// The open transaction of a `TransactionalProducer`, proof for `send`. Only `transaction`,
@@ -104,8 +108,8 @@ pub linear struct TransactionalProducer {
 pub fn TransactionalProducer.init(move config: TxnConfig) -> TransactionalProducer needs { Kafka } fails { ClientError } {
     require_id(config.transactional_id, "TxnConfig.transactional_id")?
     check_ack_timeout(config.ack_timeout)?
-    let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block } = config
-    let producer = ProducerConfig { delivery: .Idempotent, compression, ack_timeout, delivery_timeout, max_block }
+    let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block, batch_size, max_request_size } = config
+    let producer = ProducerConfig { delivery: .Idempotent, compression, ack_timeout, delivery_timeout, max_block, batch_size, max_request_size }
     let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout }
     errdefer discard_producer(move p)
     p.init_producer_id()?

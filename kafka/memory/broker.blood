@@ -127,6 +127,9 @@ pub service MemoryControl {
     fn batch_count(topic: str, partition: i32) -> u64;
     /// The partition's next offset (its high watermark), or -1 if there is no such partition.
     fn end_offset(topic: str, partition: i32) -> i64;
+    /// Sets the broker's `message.max.bytes` (default 1048588, as on Kafka): a batch bigger than `bytes`,
+    /// its 12-byte log header included, is refused with MESSAGE_TOO_LARGE.
+    fn max_message_bytes(bytes: u64);
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -311,6 +314,8 @@ priv struct MemState {
     links: Map<u64, kafka.protocol.NodeId> = Map.new()
     /// Group ids and transactional ids coordinated by a node other than `MEMORY_NODE`.
     coordinators: Map<str, kafka.protocol.NodeId> = Map.new()
+    /// The broker's `message.max.bytes`: a bigger batch is refused with MESSAGE_TOO_LARGE.
+    max_message_bytes: u64 = 1_048_588
 }
 
 /// The seed of the next `Network.entropy` draw.
@@ -607,6 +612,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
                 .None => -1
             }
         }
+    }
+
+    fn max_message_bytes(bytes: u64) {
+        state.with_mutex { s => s.max_message_bytes = bytes }
     }
 }
 
@@ -1489,6 +1498,7 @@ priv fn MemState.produce(mut s: MemState, node: kafka.protocol.NodeId, req: kafk
 /// Stores the batches in `records`, assigning offsets. Returns the error code and the first offset.
 /// `txn_producer` (or -1) is the transactional producer that wrote them.
 priv fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], txn_producer: i64) -> (Option<kafka.protocol.ErrorCode>, i64) {
+    let max_message_bytes = s.max_message_bytes
     let topics = std.mem.take(mut s.topics)
     let result: (Option<kafka.protocol.ErrorCode>, i64) = (.Some(.UnknownTopicOrPartition), -1)
     for t in mut topics {
@@ -1498,7 +1508,7 @@ priv fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u
         let index: i32 = 0
         for mp in mut t.partitions {
             if index == partition {
-                result = append_checked(mut mp, records)
+                result = append_checked(mut mp, records, max_message_bytes)
                 let already = for o in mp.open {
                     if o.producer_id == txn_producer {
                         break true
@@ -1520,8 +1530,9 @@ priv fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u
 /// is not written again: it is answered with the offset it got the first time. A gap, or a new epoch
 /// that doesn't start at sequence 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`; an epoch older than the one
 /// the partition has seen is `INVALID_PRODUCER_EPOCH`. A producer the partition hasn't seen may
-/// start at any sequence, as on Kafka 2.5 and newer.
-priv fn append_checked(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol.ErrorCode>, i64) {
+/// start at any sequence, as on Kafka 2.5 and newer. A batch bigger than `max_message_bytes` is
+/// `MESSAGE_TOO_LARGE`.
+priv fn append_checked(mut mp: MemPartition, records: [u8], max_message_bytes: u64) -> (Option<kafka.protocol.ErrorCode>, i64) {
     let first: i64 = -1
     let at: u64 = 0
     while at + 12 <= records.len() {
@@ -1531,6 +1542,9 @@ priv fn append_checked(mut mp: MemPartition, records: [u8]) -> (Option<kafka.pro
         let end = at + 12 + length
         if end > records.len() {
             return (.Some(.CorruptMessage), -1)
+        }
+        if end - at > max_message_bytes {
+            return (.Some(.MessageTooLarge), -1)
         }
         let batch = records[at..end]
         let header = batch_sequence(batch)

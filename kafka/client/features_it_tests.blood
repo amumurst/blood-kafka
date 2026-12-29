@@ -1,0 +1,38 @@
+namespace kafka
+
+// Integration checks for batch splitting, offsets by time, end offsets and lag, and listing topics,
+// against a real broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
+
+/// `base` suffixed with the run, as `it_names` does.
+fn it_topic(base: str) -> str needs { std.sys.Env } {
+    let run = std.sys.Env.var("KAFKA_IT_RUN") ?? ""
+    if run == "" { base.clone() } else { "$base-$run" }
+}
+
+@tag("it", "broker")
+test "broker: a batch over the topic's max.message.bytes is split and written in order, with consecutive sequences" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let topic = it_topic("it-split")
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), configs: [topic_config("max.message.bytes", "2000")] }], std.time.seconds(10), .CreateIfMissing)?
+            let p = Producer.new(ProducerConfig {})?
+            let sent = p.send(sized_records(topic, 20, 200))?
+            assert sent.len() == 20 && consecutive(sent, sent[0].offset)
+            let .Some(pid) = p.producer_id() else { fail ClientError.Config { error: ConfigError { reason: "no producer id" } } }
+            let batches = raw_batches(topic, 0, sent[0].offset)?
+            let next: i32 = 0
+            let count: u64 = 0
+            for b in batches {
+                if b.producer_id != pid {
+                    continue
+                }
+                std.test.assert_msg(b.base_sequence == next, "batch at ${b.base_offset} starts at sequence ${b.base_sequence}, not $next")
+                next += b.records.len().to_i32()
+                count += 1
+            }
+            assert next == 20
+            std.test.assert_msg(count > 1, "the send was split, into $count batches")
+        }
+    }
+}

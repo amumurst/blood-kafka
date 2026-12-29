@@ -187,6 +187,38 @@ priv fn encode_record(mut out: kafka.wire.Encoder, r: NewRecord, offset_delta: i
     out.raw(e.view_of())
 }
 
+/// The bytes a batch adds around its records: the fixed v2 header, up to and including the record count.
+pub const BATCH_OVERHEAD: u64 = BATCH_HEADER
+
+/// The bytes a record with this key, value and headers takes in a batch, uncompressed, at `offset_delta` and `timestamp_delta` from the batch's
+/// first record: what `encode_batch` writes for it, its length prefix included. A batch of records is
+/// `BATCH_OVERHEAD` plus their sizes before compression.
+pub fn record_size(key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header], offset_delta: i64, timestamp_delta: i64) -> u64 {
+    let body = 1 + varint_size(timestamp_delta) + varint_size(offset_delta) + optional_size(key) + optional_size(value) + varint_size(headers.len().to_i64())
+    let extra: u64 = 0
+    for h in headers {
+        extra += varint_size(h.key.len().to_i64()) + h.key.len() + optional_size(h.value)
+    }
+    varint_size((body + extra).to_i64()) + body + extra
+}
+
+/// The bytes of a zig-zag varint.
+priv fn varint_size(v: i64) -> u64 {
+    let z = bind.zigzag(v)
+    loop (n: u64 = 1, rest: u64 = z >> 7) {
+        if rest == 0 { break n }
+        continue(n + 1, rest >> 7)
+    }
+}
+
+/// The bytes of a varint-length-prefixed optional byte string.
+priv fn optional_size(b: Option<Vec<u8>>) -> u64 {
+    match b {
+        .Some(v) => varint_size(v.len().to_i64()) + v.len()
+        .None => 1
+    }
+}
+
 priv fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
     match b {
         .Some(v) => {

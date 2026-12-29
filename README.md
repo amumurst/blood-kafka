@@ -10,9 +10,10 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 
 - Kafka **2.1 or newer**, up to 4.x. Each connection negotiates, per API, the newest protocol version both sides
   speak (see "Protocol versions" below).
-- Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh
-  and exponential backoff until a delivery deadline, a `Delivery` choice (fire and forget, leader, all replicas,
-  idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd). `Producer` is idempotent by
+- Producer: Java-compatible partitioning (`murmur2`), batches of up to `batch_size` in requests of up to
+  `max_request_size` (a batch the broker refuses as too large is split and resent), retries with metadata
+  refresh and exponential backoff until a delivery deadline, a `Delivery` choice (fire and forget, leader, all
+  replicas, idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd). `Producer` is idempotent by
   default (producer id and per-partition sequences), so its retries never duplicate records, and a send that gives
   up hands back exactly the records it didn't write (see below).
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
@@ -169,21 +170,48 @@ for up to `max_block`. Records for other partitions go out meanwhile.
 | The broker refused it, or it never went out | in `unsent` | keeps its id, epoch and sequences: the next batch reuses the sequence, so there is no gap |
 | It may have been written (no answer, or `REQUEST_TIMED_OUT` from the leader) | in `in_doubt` | moves to the next epoch of the same id and starts its sequences over, as the Java client does |
 | Other batches of the same send were written | only in `written`, never handed back | |
+| A batch of the same partition ahead of it was given up on | in `unsent` | as for that batch: writing these alone would leave a gap |
 
 | Setting | Default | Java |
 |---|---|---|
 | `ProducerConfig.delivery_timeout` | 120 s | `delivery.timeout.ms` |
 | `ProducerConfig.max_block` | 60 s | `max.block.ms` (the wait for metadata) |
 | `ProducerConfig.ack_timeout` | 25 s | the Produce request's timeout (Java uses `request.timeout.ms`); must be shorter than `ClientConfig.request_timeout` |
+| `ProducerConfig.batch_size` | 16 KiB | `batch.size` (measured before compression; Java estimates the compressed size) |
+| `ProducerConfig.max_request_size` | 1 MiB | `max.request.size` |
 | `ClientConfig.retry_backoff` | 100 ms | `retry.backoff.ms` |
 | `ClientConfig.retry_backoff_max` | 1 s | `retry.backoff.max.ms` |
 
-`TxnConfig` has the same `delivery_timeout` and `max_block`. Producing doesn't count retries, so
-`ClientConfig.retries` doesn't apply to it. `Producer` is the only way to produce outside a transaction:
-`delivery: .FireAndForget`, `.Leader` or `.AllReplicas` gives acks=0, 1 or all without idempotence, where a retry
+`TxnConfig` has the same `delivery_timeout`, `max_block`, `batch_size` and `max_request_size`. Producing doesn't
+count retries, so `ClientConfig.retries` doesn't apply to it. `Producer` is the only way to produce outside a
+transaction: `delivery: .FireAndForget`, `.Leader` or `.AllReplicas` gives acks=0, 1 or all without idempotence, where a retry
 after a lost response can write a batch twice, and `SendError.in_doubt` says which records that may have happened
 to. In a transaction a failed `send` fails the transaction, and the abort hides whatever part of it was written
 from read_committed consumers.
+
+### Batches and requests
+
+A send cuts each partition's records into batches of at most `batch_size` bytes, measured as the records are
+encoded before compression (a record bigger than that gets a batch of its own), and puts each leader's batches into
+Produce requests of at most `max_request_size` bytes. A partition's batches go out one after another, one per
+request, as the broker requires, so their order holds and the idempotent sequences number them in order.
+
+- A broker that refuses a batch as too large (`MESSAGE_TOO_LARGE`, its `message.max.bytes` or the topic's
+  `max.message.bytes`, or `RECORD_LIST_TOO_LARGE`) gets it again in two halves, at once, until the halves fit.
+  The halves keep the batch's sequence range, so nothing moves the producer to another epoch. Java's `Sender` splits
+  on `MESSAGE_TOO_LARGE` only, into batches of `batch.size`; halving also gets under a broker limit smaller than
+  `batch_size`.
+- A single record the broker still refuses fails with the broker's error, in `unsent`.
+- A record that is bigger than `max_request_size` as a batch of one is never sent: it comes back in `unsent` with
+  `ClientError.RecordTooLarge { size, limit }` (`a record of 1048700 bytes (as a batch of one) is larger than the
+  producer's max_request_size of 1048576 bytes`), as Java's `RecordTooLargeException`. The other records go out.
+
+```blood
+fn produce_big(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig { batch_size: 65_536, max_request_size: 4_194_304 })?
+    let _ = p.send(records)?
+}
+```
 
 ## Consuming in a group
 
@@ -868,7 +896,8 @@ client's exceptions:
 Retries stop after `ClientConfig.retries`, except for producing, which retries until `delivery_timeout` (see
 "Producing"). A few requests handle a code their own way first: a fetch resets an
 `OFFSET_OUT_OF_RANGE` position (per `OffsetReset`) and fails on `CORRUPT_MESSAGE` (fetching again returns the
-same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a join retries
+same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a produce splits a batch refused
+with `MESSAGE_TOO_LARGE` or `RECORD_LIST_TOO_LARGE`, a join retries
 `MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(.., .CreateIfMissing)` accepts `TOPIC_ALREADY_EXISTS`.
 
 ## Protocol versions
@@ -1037,6 +1066,8 @@ versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as th
   member silent past its session timeout is removed when another one is heard from.
 - `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it
   and fences the producer.
+- `max_message_bytes(bytes)` sets the broker's `message.max.bytes` (1048588 by default, as on Kafka): a bigger
+  batch is refused with `MESSAGE_TOO_LARGE`.
 
 It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`, `batch_count`,
 `end_offset`, `leader_of`, `coordinator_of`, and `version_used` (the version of an API's last request). The memory broker negotiates like a real one. By default

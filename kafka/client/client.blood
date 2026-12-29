@@ -16,6 +16,9 @@ pub enum ClientError {
     /// or none new enough for a feature.
     Unsupported { error: kafka.protocol.Unsupported }
     Auth { reason: str }
+    /// A record that can never be sent: as a batch of one it is `size` bytes, more than `limit`, the
+    /// producer's `max_request_size`.
+    RecordTooLarge { size: u64, limit: u64 }
 }
 
 pub fn ClientError.show(e: ClientError) -> str {
@@ -31,6 +34,7 @@ pub fn ClientError.show(e: ClientError) -> str {
         .UnknownTopic { topic } => "unknown topic $topic"
         .Unsupported { error } => error.show()
         .Auth { reason } => "authentication failed: $reason"
+        .RecordTooLarge { size, limit } => "a record of $size bytes (as a batch of one) is larger than the producer's max_request_size of $limit bytes"
     }
 }
 
@@ -40,7 +44,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
         .Connection { .. } => true
         .Broker { error, .. } => error.is_retriable()
         .UnknownTopic { .. } => true
-        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } => false
+        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } | .RecordTooLarge { .. } => false
     }
 }
 
