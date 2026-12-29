@@ -56,7 +56,11 @@ pub struct ClientConfig {
     pub tls: Option<TlsConfig> = .None
     /// Credentials sent with SASL on every connection.
     pub sasl: Option<Sasl> = .None
-    /// How many times a request is retried after a retriable error.
+    /// How many times a request is retried after a retriable error. Producing doesn't count retries: it
+    /// retries until its `delivery_timeout`.
     pub retries: u32 = 5
+    /// The wait before the first retry.
     pub retry_backoff_ms: u64 = 100
+    /// Producing doubles the wait after each retry up to this, with jitter (Java's `retry.backoff.max.ms`).
+    pub retry_backoff_max: std.time.Duration = std.time.seconds(1)
 }

@@ -1,0 +1,123 @@
+namespace kafka
+
+// Producing through failures, against the memory broker: what a send that gives up hands back, what
+// the producer keeps, and how long it waits.
+
+fn topic_record(topic: str, value: str) -> ProducerRecord {
+    ProducerRecord { topic: topic.clone(), partition: .Some(0), value: .Some(std.bytes.of_str(value)) }
+}
+
+/// A producer whose sends give up after `seconds` instead of two minutes.
+fn quick_producer(seconds: i64) -> Producer {
+    Producer.new(ProducerConfig { delivery_timeout: std.time.seconds(seconds) })
+}
+
+/// Deletes `topic` through another client, so `c` keeps it in its metadata cache and finds out only
+/// when the broker refuses a write to it with UNKNOWN_TOPIC_OR_PARTITION.
+fn delete_behind(mut c: Client, topic: str) needs { Network, std.sys.Random } fails { ClientError } {
+    let names: Vec<str> = [topic.clone()]
+    c.ensure_topics(names)?
+    let admin = memory_client()?
+    let deleted = try admin.delete_topics(names, 10_000)
+    admin.close()
+    deleted?
+}
+
+test "memory: a send that fails for one partition hands back only that partition's records" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("ok", 1)
+        MemoryControl.create_topic("gone", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = quick_producer(10)
+        let _ = p.send(mut c, [topic_record("ok", "warm-up")])?
+        let pid = p.producer_id()
+        let epoch = p.epoch()
+        delete_behind(mut c, "gone")?
+        let first = try p.send(mut c, [topic_record("ok", "a"), topic_record("gone", "b"), topic_record("ok", "c")])
+        let .Err(e) = first else {
+            assert false
+            return
+        }
+        // "ok" got both its records; "gone" was handed back.
+        assert e.written.len() == 3
+        assert e.written[0] is .Some(m) && m.offset == 1
+        assert e.written[1].is_none()
+        assert e.written[2] is .Some(m) && m.offset == 2
+        assert e.unsent.len() == 1 && e.unsent[0].topic == "gone" && e.in_doubt.is_empty()
+        assert e.cause is ClientError.UnknownTopic { .. }
+        // Refused, so not written: the producer id, epoch and sequences carry on.
+        assert p.producer_id() == pid && p.epoch() == epoch
+
+        MemoryControl.create_topic("gone", 1)
+        let again = p.send(mut c, e.unsent)?
+        assert again.len() == 1 && again[0].offset == 0
+        assert record_count(mut c, "ok")? == 3
+        assert record_count(mut c, "gone")? == 1
+        assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
+    }
+}
+
+test "memory: a send whose responses keep getting lost hands its records back as in doubt and bumps the epoch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = quick_producer(5)
+        let _ = p.send(mut c, [memory_record(0, "warm-up")])?
+        let pid = p.producer_id()
+        let epoch = p.epoch()
+        for _ in 0..200u64 {
+            MemoryControl.drop_next(kafka.protocol.PRODUCE.key)
+        }
+        let r = try p.send(mut c, [memory_record(0, "lost")])
+        let .Err(e) = r else {
+            assert false
+            return
+        }
+        assert e.unsent.is_empty() && e.in_doubt.len() == 1 && e.written[0].is_none()
+        assert e.cause is ClientError.Connection { .. }
+        // The batch may be in the log, so its sequence can't be reused: same id, next epoch.
+        assert p.producer_id() == pid && p.epoch() == epoch + 1
+        assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
+    }
+}
+
+test "memory: a refused batch fails the send at once without waiting for the deadline" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.TOPIC_AUTHORIZATION_FAILED)
+        let started = std.sys.Clock.now()
+        let r = try p.send(mut c, [memory_record(0, "a")])
+        assert r is .Err(SendError { cause: ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. }, .. })
+        assert std.sys.Clock.now() - started < 1_000_000_000
+        assert p.epoch() == 0
+        // Refused without a gap: the next send reuses the sequence and goes through.
+        assert p.send(mut c, [memory_record(0, "b")])?[0].offset == 0
+    }
+}
+
+test "memory: retries back off exponentially up to the cap" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        // 100 ms doubling to 1 s, each within a fifth: about 0.1 + 0.2 + 0.4 + 0.8 + 1 + 1 = 3.5 s for six retries.
+        for _ in 0..6u64 {
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        }
+        let started = std.sys.Clock.now()
+        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let waited = std.sys.Clock.now() - started
+        assert meta[0].offset == 0
+        assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 7
+        assert waited >= 2_800_000_000 && waited <= 4_200_000_000
+        let first = c.retry_backoff_ns(1)
+        let tenth = c.retry_backoff_ns(10)
+        assert first >= 80_000_000 && first <= 120_000_000
+        assert tenth >= 800_000_000 && tenth <= 1_200_000_000
+    }
+}

@@ -10,9 +10,11 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 
 - Kafka **2.1 or newer**, up to 4.x. Each connection negotiates, per API, the newest protocol version both sides
   speak (see "Protocol versions" below).
-- Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh,
-  a `Delivery` choice (fire and forget, leader, all replicas, idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
-  `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
+- Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh
+  and exponential backoff until a delivery deadline, a `Delivery` choice (fire and forget, leader, all replicas,
+  idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd). `Producer` is idempotent by
+  default (producer id and per-partition sequences), so its retries never duplicate records, and a send that gives
+  up hands back exactly the records it didn't write (see below).
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
   abort, consume-transform-produce with `send_group_offsets`), with the transaction as a linear token (see below).
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
@@ -29,6 +31,45 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
 Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
+
+## Producing
+
+`Producer.send` takes the records by value and returns where each landed, in order. When it can't write them all,
+the `SendError` hands back the ones it didn't write, so retrying them can't write anything twice:
+
+```blood
+let p = Producer.new(ProducerConfig {})        // idempotent by default
+let sent = try p.send(mut c, records)
+match move sent {
+    .Ok(metadata) => log_offsets(metadata)
+    .Err(e) => {
+        log_offsets(e.written)                 // one per record: where it landed, or .None
+        retry_later(e.unsent)                  // refused or never sent: safe to send again
+        decide(e.in_doubt)                     // a response was lost: resending may duplicate, dropping may lose
+    }
+}
+```
+
+Retriable failures (leader moves, timeouts, lost connections) are retried after a metadata refresh, waiting
+`retry_backoff_ms`, doubled after each retry up to `retry_backoff_max` and moved up or down by as much as a fifth at
+random, as the Java client does. A batch is given up on once `delivery_timeout` has passed since the send began.
+
+| After a send gives up on a batch | The records | The producer |
+|---|---|---|
+| The broker refused it, or it never went out | in `unsent` | keeps its id, epoch and sequences: the next batch reuses the sequence, so there is no gap |
+| It may have been written (no answer, or `REQUEST_TIMED_OUT` from the leader) | in `in_doubt` | moves to the next epoch of the same id and starts its sequences over, as the Java client does |
+| Other batches of the same send were written | only in `written`, never handed back | |
+
+| Setting | Default | Java |
+|---|---|---|
+| `ProducerConfig.delivery_timeout` | 120 s | `delivery.timeout.ms` |
+| `ClientConfig.retry_backoff_ms` | 100 ms | `retry.backoff.ms` |
+| `ClientConfig.retry_backoff_max` | 1 s | `retry.backoff.max.ms` |
+
+`ProduceConfig` and `TxnConfig` have the same `delivery_timeout`. Producing doesn't count retries,
+so `ClientConfig.retries` doesn't apply to it. The stateless `Client.produce` fails with the cause alone: without
+producer state, a retry after a failure can duplicate. In a transaction a failed `send` fails the transaction, and
+the abort hides whatever part of it was written from read_committed consumers.
 
 ## Consuming in a group
 
@@ -450,7 +491,8 @@ follow the Java client's exceptions:
 | `Abort` | the transaction must be aborted; the producer goes on | `TRANSACTION_ABORTABLE`, `OUT_OF_ORDER_SEQUENCE_NUMBER` |
 | `Fail` | the error goes to the caller | authorization errors, `FENCED_INSTANCE_ID`, `MESSAGE_TOO_LARGE`, unknown codes |
 
-Retries stop after `ClientConfig.retries`. A few requests handle a code their own way first: a fetch resets an
+Retries stop after `ClientConfig.retries`, except for producing, which retries until `delivery_timeout` (see
+"Producing"). A few requests handle a code their own way first: a fetch resets an
 `OFFSET_OUT_OF_RANGE` position (per `OffsetReset`) and fails on `CORRUPT_MESSAGE` (fetching again returns the
 same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a join retries
 `MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(exists_ok: true)` accepts `TOPIC_ALREADY_EXISTS`.

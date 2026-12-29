@@ -1,4 +1,4 @@
-/// Producing: partitioning, one Produce request per leader, retries.
+/// Producing: partitioning, one Produce request per leader, retries until a delivery deadline.
 namespace kafka
 
 pub struct ProducerRecord {
@@ -39,6 +39,8 @@ pub struct ProduceConfig {
     pub acks: Acks = .AllReplicas
     pub compression: kafka.records.Compression = .None
     pub request_timeout_ms: i32 = 30_000
+    /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
+    pub delivery_timeout: std.time.Duration = std.time.seconds(120)
 }
 
 /// What a successful `Producer.send` promises. One choice instead of `acks` plus an idempotence flag, so
@@ -67,24 +69,67 @@ pub fn Delivery.acks(d: Delivery) -> Acks {
     }
 }
 
+/// Settings for a `Producer`.
 @derive(Copy)
 pub struct ProducerConfig {
     pub delivery: Delivery = .Idempotent
     pub compression: kafka.records.Compression = .None
     pub request_timeout_ms: i32 = 30_000
+    /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
+    pub delivery_timeout: std.time.Duration = std.time.seconds(120)
 }
 
 /// The per-request settings of a `ProducerConfig`. Producer state (idempotence) is passed separately.
 fn ProducerConfig.request(config: ProducerConfig) -> ProduceConfig {
-    ProduceConfig { acks: config.delivery.acks(), compression: config.compression, request_timeout_ms: config.request_timeout_ms }
+    ProduceConfig {
+        acks: config.delivery.acks(),
+        compression: config.compression,
+        request_timeout_ms: config.request_timeout_ms,
+        delivery_timeout: config.delivery_timeout,
+    }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub struct RecordMetadata {
     pub partition: i32
     /// -1 with `Acks.FireAndForget`.
     pub offset: i64
     pub timestamp: i64
+}
+
+/// Why a `Producer.send` didn't write every record, and what became of each one.
+///
+/// `send` takes the records by value, and on failure hands back only those that weren't written, so the
+/// natural retry, `p.send(mut c, e.unsent)`, can't write anything twice. Records that may or may not have
+/// been written are kept apart in `in_doubt`, because there resending risks a duplicate and dropping
+/// risks a loss, and only the caller can choose.
+pub struct SendError {
+    /// What stopped the rest: the error that refused a batch, or the last retriable one when
+    /// `delivery_timeout` ran out.
+    pub cause: ClientError
+    /// One entry per record, in the order sent: where it was written, or `.None` if it is in `unsent` or
+    /// `in_doubt`.
+    pub written: Vec<Option<RecordMetadata>>
+    /// Records the broker didn't write: refused, or never sent. Sending them again can't duplicate them.
+    pub unsent: Vec<ProducerRecord>
+    /// Records whose fate is unknown: a response was lost, or the leader wrote them but not enough
+    /// replicas confirmed in time. Sending them again may write them twice.
+    pub in_doubt: Vec<ProducerRecord>
+}
+
+pub fn SendError.show(e: SendError) -> str {
+    let written: u64 = 0
+    for w in e.written {
+        if w.is_some() {
+            written += 1
+        }
+    }
+    "wrote $written of ${e.written.len()} records (${e.unsent.len()} not written, ${e.in_doubt.len()} in doubt): ${e.cause.show()}"
+}
+
+/// Whether sending `unsent` again may succeed.
+pub fn SendError.is_retriable(e: SendError) -> bool {
+    e.cause.is_retriable()
 }
 
 /// Records destined for one partition, with their positions in the caller's list.
@@ -94,6 +139,9 @@ struct PartitionBatch {
     indices: Vec<u64>
     /// The idempotent sequence of the batch's first record, or -1. A retry resends the same one.
     base_sequence: i32 = -1
+    /// An attempt went unanswered (or was answered after the leader had written it), so the batch may be
+    /// in the log even if no later attempt succeeds.
+    in_doubt: bool = false
 }
 
 /// The producer id and epoch batches are written with, or -1 for none.
@@ -103,94 +151,304 @@ struct ProducerIdentity {
     epoch: i16
 }
 
-/// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
-/// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with a
-/// metadata refresh, up to `client.config.retries` times.
-pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let sequences: Map<str, i32> = Map.new()
-    c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)?
+/// What became of one record in a send.
+@derive(Copy, Eq, Show)
+enum Fate {
+    /// Not written: refused by the broker, or never sent.
+    Unsent
+    Written
+    /// Maybe written: see `PartitionBatch.in_doubt`.
+    InDoubt
 }
 
-fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let topics: Vec<str> = []
-    for r in records {
-        if !topics.contains(r.topic) {
-            topics.push(r.topic.clone())
-        }
-    }
-    c.ensure_topics(topics)?
+/// How an idempotent producer's sequences carry on after a send.
+@derive(Copy, Eq, Show)
+enum Resequence {
+    /// As they are: every batch was written, or refused without leaving a gap.
+    Keep
+    /// From 0 at the next epoch of the same producer id: a batch may be in the log without the producer
+    /// knowing, or the broker saw a gap. This is what the Java client does for an idempotent producer.
+    BumpEpoch
+    /// With a new producer id: the broker no longer knows this one.
+    NewId
+}
 
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let results: Vec<RecordMetadata> = []
-    let timestamps: Vec<i64> = []
-    for r in records {
-        let ts = r.timestamp ?? now_ms
-        timestamps.push(ts)
-        results.push(RecordMetadata { partition: -1, offset: -1, timestamp: ts })
-    }
+/// The outcome of `produce_as`, one fate per record.
+struct Produced {
+    metadata: Vec<RecordMetadata>
+    fates: Vec<Fate>
+    /// Why some records weren't written, if any.
+    cause: Option<ClientError>
+    resequence: Resequence = .Keep
+}
 
-    let batches = c.partition_records(records, std.sys.Clock.now())?
-    if identity.producer_id >= 0 {
-        assign_sequences(mut batches, mut sequences)
+/// Where the batches of a send stand after an attempt.
+struct Attempts {
+    /// To send again after a backoff.
+    retry: Vec<PartitionBatch> = []
+    /// Given up on: refused by the broker, or out of time.
+    refused: Vec<PartitionBatch> = []
+    /// The first error no retry can fix.
+    fatal: Option<ClientError> = .None
+    /// The latest error a retry might fix.
+    last: Option<ClientError> = .None
+    resequence: Resequence = .Keep
+    /// Some records were given up on before they had a partition: their topic never appeared, or the
+    /// broker refused it.
+    abandoned: bool = false
+}
+
+/// Gives up on records that have no batch yet, after `e`.
+fn Attempts.give_up(mut a: Attempts, move e: ClientError) {
+    a.abandoned = true
+    if a.fatal.is_none() {
+        a.fatal = .Some(e)
     }
-    let attempt: u32 = 0
-    loop {
-        let failed: Vec<PartitionBatch> = []
-        let last_error: Option<ClientError> = .None
-        for node in leaders_of(mut c, batches)? {
-            let sent = try c.produce_to(node, config, identity, transactional_id, records, timestamps, batches, mut results)
-            match move sent {
-                .Ok(retry) => {
-                    for b in move retry {
-                        failed.push(b)
-                    }
-                }
-                .Err(e) => {
-                    if !e.is_retriable() {
-                        fail e
-                    }
-                    for b in batches {
-                        if (c.leader(b.topic, b.partition) ?? -1) == node {
-                            failed.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone(), base_sequence: b.base_sequence })
-                        }
-                    }
-                    last_error = .Some(e)
-                }
-            }
-        }
-        if failed.is_empty() {
+}
+
+/// Gives up on `b` for good after `e`.
+fn Attempts.refuse(mut a: Attempts, move b: PartitionBatch, move e: ClientError) {
+    a.refused.push(b)
+    if a.fatal.is_none() {
+        a.fatal = .Some(e)
+    }
+}
+
+/// Sends `b` again after `e`.
+fn Attempts.again(mut a: Attempts, move b: PartitionBatch, move e: ClientError) {
+    a.retry.push(b)
+    a.last = .Some(e)
+}
+
+/// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
+/// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with
+/// a metadata refresh and an exponential backoff until `config.delivery_timeout`. Without producer state
+/// a failure can leave some records written: use a `Producer` to learn which.
+pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let sequences: Map<str, i32> = Map.new()
+    let done = c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)
+    let Produced { metadata, fates, cause, resequence } = done
+    let _ = (fates, resequence)
+    match move cause {
+        .Some(e) => fail e
+        .None => metadata
+    }
+}
+
+/// A `Clock.now` reading `d` after `start`.
+fn instant_after(start: u64, d: std.time.Duration) -> u64 {
+    let ns = duration_ns(d)
+    if std.u64.MAX - start < ns { std.u64.MAX } else { start + ns }
+}
+
+/// `d` in nanoseconds, 0 if negative.
+fn duration_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { 0 } else { d.ns.to_u64() }
+}
+
+/// How long to wait before retry number `attempt` (from 1): `retry_backoff_ms`, doubled for each retry
+/// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
+/// don't retry in step. The same formula as the Java client (KIP-580).
+fn Client.retry_backoff_ns(c: Client, attempt: u32) -> u64 needs { std.sys.Random } {
+    let cap = duration_ns(c.config.retry_backoff_max)
+    let base = if c.config.retry_backoff_ms > cap / 1_000_000 { cap } else { c.config.retry_backoff_ms * 1_000_000 }
+    let term = base
+    for _ in 1..attempt.to_u64() {
+        if term >= cap / 2 {
+            term = cap
             break
         }
-        attempt += 1
-        if attempt > c.config.retries {
-            match move last_error {
-                .Some(e) => fail e
-                .None => fail ClientError.Broker {
-                    context: "produce to ${failed[0].topic}-${failed[0].partition}",
-                    error: kafka.protocol.KafkaError { code: kafka.protocol.REQUEST_TIMED_OUT },
-                    message: .Some("retries exhausted"),
+        term *= 2
+    }
+    let spread = term / 5
+    if spread == 0 {
+        return term
+    }
+    let draw = std.rand.below(std.rand.Bound(2 * spread + 1)) ?? spread
+    term - spread + draw
+}
+
+/// Sleeps the backoff before retry number `attempt`, but not past `deadline` (a `Clock.now` reading).
+fn Client.back_off(c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        return
+    }
+    let wait = std.num.min(c.retry_backoff_ns(attempt), deadline - now)
+    std.sys.Clock.sleep(std.time.nanos(wait))
+}
+
+fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock, std.sys.Random } {
+    let started = std.sys.Clock.now()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let out = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .None }
+    let timestamps: Vec<i64> = []
+    let waiting: Vec<u64> = []
+    for i in 0..records.len() {
+        let ts = records[i].timestamp ?? now_ms
+        timestamps.push(ts)
+        out.metadata.push(RecordMetadata { partition: -1, offset: -1, timestamp: ts })
+        waiting.push(i)
+    }
+    let deadline = instant_after(started, config.delivery_timeout)
+    let a = Attempts {}
+    let batches: Vec<PartitionBatch> = []
+    let attempt: u32 = 0
+    loop {
+        if !waiting.is_empty() {
+            c.place(records, mut waiting, mut batches, mut a, identity, mut sequences)
+        }
+        let nodes: Vec<i32> = []
+        for b in batches {
+            let led = try c.leader(b.topic, b.partition)
+            match move led {
+                .Ok(node) => {
+                    if !nodes.contains(node) {
+                        nodes.push(node)
+                    }
                 }
+                .Err(e) => a.refuse(b.clone(), e)
             }
         }
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+        for node in nodes {
+            c.produce_to(node, config, identity, transactional_id, records, timestamps, batches, mut out, mut a)
+        }
+        batches = std.mem.take(mut a.retry)
+        attempt += 1
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            for b in move std.mem.take(mut batches) {
+                a.refused.push(b)
+            }
+        }
+        if batches.is_empty() {
+            break
+        }
+        c.back_off(attempt, deadline)
         let names: Vec<str> = []
-        for b in failed {
+        for b in batches {
             if !names.contains(b.topic) {
                 names.push(b.topic.clone())
             }
         }
-        c.refresh_metadata(names)?
-        batches = failed
+        let refreshed = try c.refresh_metadata(names)
+        if refreshed is .Err(e) && !e.is_retriable() {
+            for b in move std.mem.take(mut batches) {
+                a.refuse(b, e.clone())
+            }
+        }
     }
-    results
+    out.settle(move a, identity, mut sequences)
+    out
+}
+
+/// Moves the waiting records whose topics are known into batches, loading metadata for those that
+/// aren't. Records of a topic the cluster doesn't list are given up, with the broker's error if it
+/// refuses the topic for good (not authorized, invalid name).
+fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: ProducerIdentity, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock, std.sys.Random } {
+    let missing: Vec<str> = []
+    for i in waiting {
+        let t = records[i].topic
+        if c.topic(t).is_none() && !missing.contains(t) {
+            missing.push(t.clone())
+        }
+    }
+    if !missing.is_empty() {
+        let refreshed = try c.refresh_metadata(missing)
+        if refreshed is .Err(e) {
+            if !e.is_retriable() {
+                waiting.clear()
+                a.give_up(e.clone())
+                return
+            }
+            a.last = .Some(e.clone())
+        }
+    }
+    let ready: Vec<u64> = []
+    let still: Vec<u64> = []
+    for i in waiting {
+        let t = records[i].topic
+        if c.topic(t).is_some() {
+            ready.push(i)
+            continue
+        }
+        let code = c.topic_errors.lookup(t) ?? kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
+        let error = kafka.protocol.KafkaError { code }
+        if error.is_retriable() {
+            a.give_up(ClientError.UnknownTopic { topic: t.clone() })
+        } else {
+            a.give_up(ClientError.Broker { context: "metadata for topic $t", error, message: .None })
+        }
+    }
+    waiting = still
+    if ready.is_empty() {
+        return
+    }
+    let placed = try c.partition_some(records, ready, std.sys.Clock.now())
+    match move placed {
+        .Ok(fresh) => {
+            if identity.producer_id >= 0 {
+                assign_sequences(mut fresh, mut sequences)
+            }
+            for b in move fresh {
+                batches.push(b)
+            }
+        }
+        .Err(e) => a.give_up(e)
+    }
+}
+
+/// Records the fate of every batch given up on, and how sequences carry on.
+fn Produced.settle(mut out: Produced, move a: Attempts, identity: ProducerIdentity, mut sequences: Map<str, i32>) {
+    let Attempts { retry, refused, fatal, last, resequence, abandoned } = a
+    let _ = retry
+    let gap = false
+    for b in refused {
+        for i in b.indices {
+            out.fates.items.set(i, if b.in_doubt { Fate.InDoubt } else { Fate.Unsent })
+        }
+        if b.in_doubt {
+            gap = true
+        }
+    }
+    out.resequence = if gap && resequence == .Keep { .BumpEpoch } else { resequence }
+    // A batch the broker refused was not written, so the next one may reuse its sequence: no gap.
+    if identity.producer_id >= 0 && out.resequence == .Keep {
+        for b in refused {
+            sequences.insert(sequence_key(b.topic, b.partition), b.base_sequence)
+        }
+    }
+    if refused.is_empty() && !abandoned {
+        return
+    }
+    out.cause = match move fatal {
+        .Some(e) => .Some(e)
+        .None => match move last {
+            .Some(e) => .Some(e)
+            .None => .Some(ClientError.Broker {
+                context: "produce",
+                error: kafka.protocol.KafkaError { code: kafka.protocol.REQUEST_TIMED_OUT },
+                message: .Some("the delivery timeout ran out"),
+            })
+        }
+    }
 }
 
 /// Groups records by target partition, choosing partitions the way the Java client does for keyed records.
 fn Client.partition_records(c: Client, records: [ProducerRecord], seed: u64) -> Vec<PartitionBatch> fails { ClientError } {
+    let all: Vec<u64> = []
+    for i in 0..records.len() {
+        all.push(i)
+    }
+    c.partition_some(records, all, seed)?
+}
+
+/// `partition_records` for the records at positions `which`.
+fn Client.partition_some(c: Client, records: [ProducerRecord], which: [u64], seed: u64) -> Vec<PartitionBatch> fails { ClientError } {
     let batches: Vec<PartitionBatch> = []
     // Keyless records without a partition share one partition per topic per call (sticky), as in the Java client.
     let sticky: Map<str, i32> = Map.new()
-    for i in 0..records.len() {
+    for i in which {
         let r = records[i]
         let .Some(info) = c.topic(r.topic) else { fail ClientError.UnknownTopic { topic: r.topic.clone() } }
         let count = info.partitions.len().to_u32()
@@ -224,18 +482,25 @@ fn Client.partition_records(c: Client, records: [ProducerRecord], seed: u64) -> 
     batches
 }
 
-fn leaders_of(mut c: Client, batches: [PartitionBatch]) -> Vec<i32> fails { ClientError } {
-    let nodes: Vec<i32> = []
-    for b in batches {
-        let leader = c.leader(b.topic, b.partition)?
-        if !nodes.contains(leader) {
-            nodes.push(leader)
-        }
-    }
-    nodes
+/// Whether a produce error code means the leader may have written the batch anyway: it appended, but
+/// the replicas didn't confirm in time.
+fn written_maybe(code: i16) -> bool {
+    code == kafka.protocol.REQUEST_TIMED_OUT || code == kafka.protocol.NOT_ENOUGH_REPLICAS_AFTER_APPEND
 }
 
-/// Sends every batch led by `node` in one Produce request. Returns the batches to retry.
+/// How an idempotent producer must carry on after the broker answered a batch with `code`.
+fn resequence_after(code: i16) -> Resequence {
+    if code == kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER {
+        return .BumpEpoch
+    }
+    if code == kafka.protocol.UNKNOWN_PRODUCER_ID || code == kafka.protocol.INVALID_PRODUCER_ID_MAPPING || code == kafka.protocol.INVALID_PRODUCER_EPOCH {
+        return .NewId
+    }
+    .Keep
+}
+
+/// Sends every batch led by `node` in one Produce request, and sorts each into written, to retry, or
+/// refused. A request that may have reached the broker without an answer leaves its batches in doubt.
 fn Client.produce_to(
     mut c: Client,
     node: i32,
@@ -245,8 +510,9 @@ fn Client.produce_to(
     records: [ProducerRecord],
     timestamps: [i64],
     batches: [PartitionBatch],
-    mut results: Vec<RecordMetadata>,
-) -> Vec<PartitionBatch> needs { Network, std.sys.Random } fails { ClientError } {
+    mut out: Produced,
+    mut a: Attempts,
+) needs { Network, std.sys.Random } {
     let mine: Vec<u64> = []
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
@@ -254,15 +520,20 @@ fn Client.produce_to(
         if (c.leader(b.topic, b.partition) ?? -1) != node {
             continue
         }
-        mine.push(bi)
         let rs: Vec<kafka.records.NewRecord> = []
         for i in b.indices {
             let r = records[i]
             rs.push(kafka.records.NewRecord { timestamp: timestamps[i], key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
         }
-        let bytes = try { kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence, transactional: transactional_id.is_some() })? } catch {
-            e => fail ClientError.Records { error: e }
+        let encoded = try kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence, transactional: transactional_id.is_some() })
+        let bytes = match move encoded {
+            .Ok(v) => v
+            .Err(e) => {
+                a.refuse(b.clone(), ClientError.Records { error: e })
+                continue
+            }
         }
+        mine.push(bi)
         let part = kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes }
         let placed = for t in mut topics {
             if t.topic == b.topic {
@@ -276,49 +547,108 @@ fn Client.produce_to(
             topics.push(kafka.protocol.TopicProduceData { topic: b.topic.clone(), partitions: [part] })
         }
     }
-    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: config.request_timeout_ms, topics }
-    let retry: Vec<PartitionBatch> = []
-    if config.acks == .FireAndForget {
-        c.send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }?
-        for bi in mine {
-            let b = batches[bi]
-            for i in b.indices {
-                results.items.set(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
-            }
-        }
-        return retry
+    if mine.is_empty() {
+        return
     }
-    let reply = c.call(node) { h => kafka.protocol.encode_produce_request(h, req) }?
-    let resp = try { kafka.protocol.decode_produce_response(mut reply.decoder(), reply.version)? } catch {
-        e => fail decode_error("produce response", move e)
+    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: config.request_timeout_ms, topics }
+    if config.acks == .FireAndForget {
+        let sent = try c.send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }
+        match move sent {
+            .Ok(_) => {
+                for bi in mine {
+                    let b = batches[bi]
+                    for i in b.indices {
+                        out.written(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
+                    }
+                }
+            }
+            .Err(e) => request_failed(batches, mine, e, mut a)
+        }
+        return
+    }
+    let called = try c.call(node) { h => kafka.protocol.encode_produce_request(h, req) }
+    let reply = match move called {
+        .Ok(r) => r
+        .Err(e) => {
+            request_failed(batches, mine, e, mut a)
+            return
+        }
+    }
+    let decoded = try kafka.protocol.decode_produce_response(mut reply.decoder(), reply.version)
+    let resp = match move decoded {
+        .Ok(r) => r
+        .Err(e) => {
+            // The broker answered, so it may have written any of them.
+            let err = decode_error("produce response", move e)
+            for bi in mine {
+                let b = batches[bi].clone()
+                b.in_doubt = true
+                a.refuse(b, err.clone())
+            }
+            return
+        }
     }
     for bi in mine {
-        let b = batches[bi]
+        let b = batches[bi].clone()
         let .Some(p) = find_partition_response(resp, b.topic, b.partition) else {
-            fail ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } }
+            b.in_doubt = true
+            a.refuse(b.clone(), ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } })
+            continue
         }
         if p.error_code == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {
             // Written by an earlier attempt whose response was lost; the broker no longer knows where.
             for i in b.indices {
-                results.items.set(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
+                out.written(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
             }
             continue
         }
         if p.error_code != kafka.protocol.NONE {
             let err = kafka.protocol.KafkaError { code: p.error_code }
+            let failure = ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
+            if written_maybe(p.error_code) {
+                b.in_doubt = true
+            }
             if err.is_retriable() {
-                retry.push(PartitionBatch { topic: b.topic.clone(), partition: b.partition, indices: b.indices.clone(), base_sequence: b.base_sequence })
+                a.again(b, failure)
                 continue
             }
-            fail ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
+            let after = resequence_after(p.error_code)
+            if after != .Keep && a.resequence != .NewId {
+                a.resequence = after
+            }
+            a.refuse(b, failure)
+            continue
         }
         for j in 0..b.indices.len() {
             let i = b.indices[j]
             let ts = if p.log_append_time_ms >= 0 { p.log_append_time_ms } else { timestamps[i] }
-            results.items.set(i, RecordMetadata { partition: b.partition, offset: p.base_offset + j.to_i64(), timestamp: ts })
+            out.written(i, RecordMetadata { partition: b.partition, offset: p.base_offset + j.to_i64(), timestamp: ts })
         }
     }
-    retry
+}
+
+/// Record `i` was written at `m`.
+fn Produced.written(mut out: Produced, i: u64, m: RecordMetadata) {
+    out.metadata.items.set(i, m)
+    out.fates.items.set(i, Fate.Written)
+}
+
+/// A Produce request to one leader failed as a whole. A connection error may come after the broker read
+/// the request, so its batches are in doubt and retried; any other error came before sending.
+fn request_failed(batches: [PartitionBatch], mine: [u64], move e: ClientError, mut a: Attempts) {
+    let lost = e is ClientError.Connection { .. }
+    let retriable = e.is_retriable()
+    for bi in mine {
+        let b = batches[bi].clone()
+        if lost {
+            b.in_doubt = true
+        }
+        if retriable {
+            a.again(b, e.clone())
+        } else {
+            a.refuse(b, e.clone())
+        }
+    }
 }
 
 fn find_partition_response(r: kafka.protocol.ProduceResponse, topic: str, partition: i32) -> Option<kafka.protocol.PartitionProduceResponse> {
@@ -350,7 +680,8 @@ fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i3
 }
 
 /// A producer that keeps its idempotence state (producer id, epoch and per-partition sequences)
-/// between sends, so that retries, including those after a lost response, never write a record twice.
+/// between sends, so that its own retries, including those after a lost response, never write a record
+/// twice, and a failed send tells you exactly what to send again.
 pub struct Producer {
     pub config: ProducerConfig
     priv identity: ProducerIdentity
@@ -366,26 +697,90 @@ pub fn Producer.producer_id(p: Producer) -> i64 {
     p.identity.producer_id
 }
 
-/// Writes `records` like `Client.produce`. After a failed send the producer starts over with a new
-/// producer id, because the failure may have left a gap in a partition's sequence numbers.
-pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+/// The epoch of the producer id, or -1 before the first idempotent send. It goes up when a send gives up
+/// on a batch that may have been written, so that sequence numbers can start over.
+pub fn Producer.epoch(p: Producer) -> i16 {
+    p.identity.epoch
+}
+
+/// Writes `records` like `Client.produce`, retrying until `delivery_timeout`, and returns where each
+/// landed.
+///
+/// The records are moved in. If some can't be written, the `SendError` hands back the ones that
+/// weren't (`unsent`) and the ones that may have been (`in_doubt`), with the metadata of those that
+/// were. Sending `unsent` again never duplicates. The producer keeps its id and sequences across a
+/// failure unless a batch may have been written without an answer; then it starts its sequences over
+/// at the next epoch, as the Java client does.
+pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { SendError } {
     if p.config.delivery != .Idempotent {
         let none: Map<str, i32> = Map.new()
-        return c.produce_as(p.config.request(), records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)?
+        let done = c.produce_as(p.config.request(), records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)
+        return sent_or_handed_back(records, done)?
     }
     if p.identity.producer_id < 0 {
-        p.identity = c.init_producer_id()?
-        p.sequences = Map.new()
-    }
-    let sent = try c.produce_as(p.config.request(), records, p.identity, mut p.sequences, .None)
-    match move sent {
-        .Ok(metadata) => metadata
-        .Err(e) => {
-            p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
-            p.sequences = Map.new()
-            fail e
+        let got = try c.init_producer_id()
+        match move got {
+            .Ok(identity) => {
+                p.identity = identity
+                p.sequences = Map.new()
+            }
+            .Err(e) => {
+                let nothing = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .Some(e) }
+                return sent_or_handed_back(records, nothing)?
+            }
         }
     }
+    let done = c.produce_as(p.config.request(), records, p.identity, mut p.sequences, .None)
+    p.resequence(done.resequence)
+    sent_or_handed_back(records, done)?
+}
+
+/// Carries on after a send as `r` says.
+fn Producer.resequence(mut p: Producer, r: Resequence) {
+    match r {
+        .Keep => {}
+        .BumpEpoch => {
+            if p.identity.epoch == std.i16.MAX {
+                p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
+            } else {
+                p.identity.epoch += 1
+            }
+            p.sequences = Map.new()
+        }
+        .NewId => {
+            p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
+            p.sequences = Map.new()
+        }
+    }
+}
+
+/// The metadata of every record, or a `SendError` that hands back the records not written.
+fn sent_or_handed_back(move records: Vec<ProducerRecord>, move done: Produced) -> Vec<RecordMetadata> fails { SendError } {
+    let Produced { metadata, fates, cause, resequence } = done
+    let _ = resequence
+    let e = match move cause {
+        .None => return metadata
+        .Some(e) => e
+    }
+    let written: Vec<Option<RecordMetadata>> = []
+    let unsent: Vec<ProducerRecord> = []
+    let in_doubt: Vec<ProducerRecord> = []
+    let i: u64 = 0
+    for r in move records {
+        match fates[i] {
+            .Written => written.push(.Some(metadata[i]))
+            .Unsent => {
+                written.push(.None)
+                unsent.push(r)
+            }
+            .InDoubt => {
+                written.push(.None)
+                in_doubt.push(r)
+            }
+        }
+        i += 1
+    }
+    fail SendError { cause: e, written, unsent, in_doubt }
 }
 
 /// Asks any broker for a new idempotent producer id, retrying while the broker isn't ready.
