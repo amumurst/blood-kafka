@@ -822,7 +822,9 @@ tools/it.sh broker --kafka 2.8    # another broker version
 
 `--kafka` takes 2.1 and later. 3.7 and later run the `apache/kafka` image for every target; older versions run
 Confluent's `cp-kafka` image of that Kafka release with a small ZooKeeper, for `broker` and `java` only (the
-images are amd64, so podman emulates them on Apple silicon). Each run suffixes its topics with `KAFKA_IT_RUN`
+images are amd64, so podman emulates them on Apple silicon). Emulated, they start slowly: set `KAFKA_IT_WAIT`
+(seconds, default 180) higher. In a 1 GiB podman VM on Apple silicon, Kafka 2.8 with ZooKeeper didn't start
+even in 600 s, so there the memory broker's version profiles stand in for old brokers. Each run suffixes its topics with `KAFKA_IT_RUN`
 (a timestamp), so a rerun against a broker that is still up starts from empty topics. The brokers use a 256 MiB
 heap so that one fits a 1 GiB podman VM; the script never runs two at once.
 

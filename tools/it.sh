@@ -178,7 +178,8 @@ start_broker() {
             -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
             "$image" >/dev/null || return 1
     fi
-    if ! wait_for "the broker on localhost:9092" 90 broker_answers; then
+    # KAFKA_IT_WAIT (seconds, default 180): emulated amd64 images can take several minutes to start.
+    if ! wait_for "the broker on localhost:9092" $(( ${KAFKA_IT_WAIT:-180} / 2 )) broker_answers; then
         podman logs --tail 40 "$broker_container" >&2
         return 1
     fi
