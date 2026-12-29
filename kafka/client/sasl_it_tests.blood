@@ -16,11 +16,7 @@ test "sasl broker: PLAIN with the right password connects and loads metadata" {
         let r = sasl_client("alice-secret", true)?
         let c = match move r {
             .Ok(c) => c
-            .Err(e) => {
-                let _ = dbg(e.show())
-                assert false
-                return
-            }
+            .Err(e) => fail e
         }
         defer c.close()
         assert c.broker_ids().len() == 1
@@ -36,10 +32,7 @@ test "sasl broker: a wrong password fails with an authentication error" {
                 c.close()
                 assert false
             }
-            .Err(e) => {
-                let _ = dbg(e.show())
-                assert e is ClientError.Auth { .. }
-            }
+            .Err(e) => std.test.assert_msg(e is ClientError.Auth { .. }, "an authentication error, not ${e.show()}")
         }
     }
 }
@@ -53,10 +46,7 @@ test "sasl broker: connecting without SASL is refused" {
                 c.close()
                 assert false
             }
-            .Err(e) => {
-                let _ = dbg(e.show())
-                assert !(e is ClientError.Auth { .. })
-            }
+            .Err(e) => std.test.assert_msg(!(e is ClientError.Auth { .. }), "a refused connection, not ${e.show()}")
         }
     }
 }
@@ -68,18 +58,15 @@ fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, Clie
     try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 })
 }
 
-/// Whether the connection came up; closes it if so.
-fn connected(move r: Result<Client, ClientError>) -> bool needs { Network } {
+/// "connected" if the connection came up and lists the broker (closing it), else what went wrong.
+fn connect_outcome(move r: Result<Client, ClientError>) -> str needs { Network } {
     match move r {
         .Ok(c) => {
-            let ok = c.broker_ids().len() == 1
+            let n = c.broker_ids().len()
             c.close()
-            ok
+            if n == 1 { "connected" } else { "connected, but $n brokers" }
         }
-        .Err(e) => {
-            let _ = dbg(e.show())
-            false
-        }
+        .Err(e) => e.show()
     }
 }
 
@@ -87,9 +74,9 @@ fn connected(move r: Result<Client, ClientError>) -> bool needs { Network } {
 test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
     provide { std.sys.Host, Network.Live } {
         let r256 = scram_client(.Sha256, "alice-secret")?
-        assert connected(r256)
+        std.test.assert_eq_str("SCRAM-SHA-256", connect_outcome(r256), "connected")
         let r512 = scram_client(.Sha512, "alice-secret")?
-        assert connected(r512)
+        std.test.assert_eq_str("SCRAM-SHA-512", connect_outcome(r512), "connected")
     }
 }
 
@@ -102,10 +89,7 @@ test "sasl broker: SCRAM with a wrong password fails with an authentication erro
                 c.close()
                 assert false
             }
-            .Err(e) => {
-                let _ = dbg(e.show())
-                assert e is ClientError.Auth { .. }
-            }
+            .Err(e) => std.test.assert_msg(e is ClientError.Auth { .. }, "an authentication error, not ${e.show()}")
         }
     }
 }

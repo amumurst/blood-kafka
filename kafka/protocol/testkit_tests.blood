@@ -1,0 +1,25 @@
+namespace kafka.protocol
+
+// Helpers shared by the kafka.protocol tests.
+
+/// The bytes spelled by the hex digits in `s` (test vectors).
+fn hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+/// A version of `A`, for testing encoders and decoders at any version.
+fn ver<A: ApiKind>(n: i16) -> Version<A> {
+    Version { number: n }
+}
+
+/// A request header for version `n` of `A`, with client id "app".
+fn hdr<A: ApiKind>(n: i16, correlation_id: i32) -> Header<A> {
+    Header { version: Version { number: n }, correlation_id, client_id: "app" }
+}
+
+/// Whether `d` has read everything.
+fn decoder_done(d: kafka.wire.Decoder) -> bool {
+    d.is_empty()
+}

@@ -30,10 +30,15 @@ fn refusal(move r: Result<Client, ClientError>) -> Option<ClientError> needs { N
             c.close()
             .None
         }
-        .Err(e) => {
-            let _ = dbg(e.show())
-            .Some(e)
-        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// What `refusal` returned, for a failed assertion's message.
+fn refused_with(e: Option<ClientError>) -> str {
+    match e {
+        .Some(err) => err.show()
+        .None => "a connection"
     }
 }
 
@@ -54,7 +59,7 @@ test "tls broker: produces and consumes over TLS" {
         let t = tls_target(9094)?
         let c = tls_connect(t.bootstrap, trust_from_pem(t.ca)?, .None)?
         defer c.close()
-        let topic = "it-tls"
+        let topic = "it-tls-${std.sys.Clock.now()}"
         c.create_topics([NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
         // A large value spans several TLS records (16 KiB each).
         let big: Vec<u8> = Vec.filled(100_000, 0x61u8)
@@ -64,7 +69,8 @@ test "tls broker: produces and consumes over TLS" {
         consumer.assign(mut c, topic, .Some([0]), .Offset { offset: sent[0].offset })?
         let got = consumer.poll(mut c)?
         assert got.len() >= 1
-        assert got[0].value is .Some(v) && v.len() == 100_000
+        let size = if got[0].value is .Some(v) { v.len() } else { 0 }
+        std.test.assert_eq("the value's size", size, 100_000u64)
     }
 }
 
@@ -73,7 +79,7 @@ test "tls broker: a certificate from an untrusted CA is refused" {
     provide { std.sys.Host, Network.Live } {
         let t = tls_target(9094)?
         let e = refusal(tls_connect(t.bootstrap, tls.TrustStore.new(), .None))
-        assert e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } })
+        std.test.assert_msg(e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
     }
 }
 
@@ -83,7 +89,7 @@ test "tls broker: a certificate for another host name is refused" {
         let t = tls_target(9094)?
         // The certificate names `localhost`, not the address.
         let e = refusal(tls_connect([BrokerAddress { host: "127.0.0.1", port: 9094 }], trust_from_pem(t.ca)?, .None))
-        assert e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } })
+        std.test.assert_msg(e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
     }
 }
 
@@ -97,6 +103,6 @@ test "tls broker: SASL/PLAIN over TLS" {
         assert c.broker_ids().len() >= 1
         let wrong: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: "nope" })
         let e = refusal(tls_connect(t.bootstrap, trust_from_pem(t.ca)?, wrong))
-        assert e is .Some(ClientError.Auth { .. })
+        std.test.assert_msg(e is .Some(ClientError.Auth { .. }), "an authentication error, not ${refused_with(e)}")
     }
 }

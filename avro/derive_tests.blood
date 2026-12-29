@@ -33,7 +33,11 @@ test "derived schema: a record with the type's fields, renames applied, Option f
 
 test "derived value round trip" {
     let back = Order.from_avro(Order.to_avro(order()))?
-    assert back.id == 7 && back.customer == "c-1" && back.status == .Shipped
-    assert back.lines.len() == 1 && back.lines[0].sku == "a" && back.lines[0].quantity == 2
+    assert back.id == 7
+    assert back.customer == "c-1"
+    assert back.status == .Shipped
+    assert back.lines.len() == 1
+    assert back.lines[0].sku == "a"
+    assert back.lines[0].quantity == 2
     assert back.note == .None
 }

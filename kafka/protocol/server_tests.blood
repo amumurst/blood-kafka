@@ -284,9 +284,12 @@ test "server: OffsetCommit round trip" {
     assert rd.is_empty()
     assert r.len() == 3
     // Regrouped by topic in first-seen order.
-    assert r[0].topic == "orders" && r[0].partition == 0
-    assert r[1].topic == "orders" && r[1].partition == 1
-    assert r[2].topic == "users" && r[2].error_code == UNKNOWN_MEMBER_ID
+    assert r[0].topic == "orders"
+    assert r[0].partition == 0
+    assert r[1].topic == "orders"
+    assert r[1].partition == 1
+    assert r[2].topic == "users"
+    assert r[2].error_code == UNKNOWN_MEMBER_ID
 }
 
 test "server: OffsetFetch round trip" {
@@ -347,9 +350,13 @@ test "server: ListOffsets round trip" {
     assert req.topics.len() == 1
     assert req.topics[0].topic == "orders"
     let p0 = req.topics[0].partitions[0]
-    assert p0.partition == 0 && p0.current_leader_epoch == -1 && p0.timestamp == EARLIEST_TIMESTAMP
+    assert p0.partition == 0
+    assert p0.current_leader_epoch == -1
+    assert p0.timestamp == EARLIEST_TIMESTAMP
     let p1 = req.topics[0].partitions[1]
-    assert p1.partition == 1 && p1.current_leader_epoch == 4 && p1.timestamp == LATEST_TIMESTAMP
+    assert p1.partition == 1
+    assert p1.current_leader_epoch == 4
+    assert p1.timestamp == LATEST_TIMESTAMP
 
     let rparts: Vec<ListOffsetsPartitionResponse> = [ListOffsetsPartitionResponse { partition: 0, error_code: 0, timestamp: -1, offset: 5, leader_epoch: 3 }]
     let rtopics: Vec<ListOffsetsTopicResponse> = [ListOffsetsTopicResponse { topic: "orders", partitions: rparts }]
@@ -360,7 +367,11 @@ test "server: ListOffsets round trip" {
     assert rd.is_empty()
     assert r.topics[0].topic == "orders"
     let rp = r.topics[0].partitions[0]
-    assert rp.partition == 0 && rp.error_code == 0 && rp.timestamp == -1 && rp.offset == 5 && rp.leader_epoch == 3
+    assert rp.partition == 0
+    assert rp.error_code == 0
+    assert rp.timestamp == -1
+    assert rp.offset == 5
+    assert rp.leader_epoch == 3
 }
 
 test "server: Fetch round trip" {
@@ -380,9 +391,15 @@ test "server: Fetch round trip" {
     assert req.topics.len() == 1
     assert req.topics[0].topic == "orders"
     let p0 = req.topics[0].partitions[0]
-    assert p0.partition == 0 && p0.current_leader_epoch == -1 && p0.fetch_offset == 7 && p0.partition_max_bytes == 1_048_576
+    assert p0.partition == 0
+    assert p0.current_leader_epoch == -1
+    assert p0.fetch_offset == 7
+    assert p0.partition_max_bytes == 1_048_576
     let p1 = req.topics[0].partitions[1]
-    assert p1.partition == 3 && p1.current_leader_epoch == 2 && p1.fetch_offset == 0 && p1.partition_max_bytes == 1024
+    assert p1.partition == 3
+    assert p1.current_leader_epoch == 2
+    assert p1.fetch_offset == 0
+    assert p1.partition_max_bytes == 1024
 
     let records: Vec<u8> = [1, 2, 3]
     let aborted: Vec<AbortedTransaction> = [AbortedTransaction { producer_id: 9, first_offset: 4 }]
@@ -485,8 +502,12 @@ test "server: AddPartitionsToTxn round trip" {
     assert check_header(decode_request_header(mut d)?, ADD_PARTITIONS_TO_TXN, 11)
     let r = decode_add_partitions_to_txn_request(mut d, ver(3))?
     assert d.is_empty()
-    assert r.transactional_id == "tx" && r.producer_id == 42 && r.producer_epoch == 3
-    assert r.topics.len() == 2 && r.topics[0].partitions == [0, 2] && r.topics[1].topic == "b"
+    assert r.transactional_id == "tx"
+    assert r.producer_id == 42
+    assert r.producer_epoch == 3
+    assert r.topics.len() == 2
+    assert r.topics[0].partitions == [0, 2]
+    assert r.topics[1].topic == "b"
 
     let results: Vec<PartitionError> = [
         PartitionError { topic: "a", partition: 0, error_code: NONE },
@@ -497,7 +518,10 @@ test "server: AddPartitionsToTxn round trip" {
     assert read_response_header(mut rd, .V1)? == 11
     let back = decode_add_partitions_to_txn_response(mut rd, ver(3))?
     assert rd.is_empty()
-    assert back.len() == 3 && back[1].topic == "a" && back[1].partition == 2 && back[2].error_code == PRODUCER_FENCED
+    assert back.len() == 3
+    assert back[1].topic == "a"
+    assert back[1].partition == 2
+    assert back[2].error_code == PRODUCER_FENCED
 }
 
 test "server: AddOffsetsToTxn and EndTxn round trip" {
@@ -505,13 +529,17 @@ test "server: AddOffsetsToTxn and EndTxn round trip" {
     assert check_header(decode_request_header(mut d)?, ADD_OFFSETS_TO_TXN, 12)
     let a = decode_add_offsets_to_txn_request(mut d, ver(3))?
     assert d.is_empty()
-    assert a.transactional_id == "tx" && a.producer_id == 42 && a.producer_epoch == 3 && a.group_id == "g"
+    assert a.transactional_id == "tx"
+    assert a.producer_id == 42
+    assert a.producer_epoch == 3
+    assert a.group_id == "g"
 
     let e = kafka.wire.Decoder.new(frame_body(encode_end_txn_request(hdr(3, 13), "tx", 42, 3, true))?)
     assert check_header(decode_request_header(mut e)?, END_TXN, 13)
     let end = decode_end_txn_request(mut e, ver(3))?
     assert e.is_empty()
-    assert end.committed && end.producer_epoch == 3
+    assert end.committed
+    assert end.producer_epoch == 3
 
     let rd = kafka.wire.Decoder.new(frame_body(encode_txn_error_response(ver<EndTxnApi>(3), 13, INVALID_PRODUCER_EPOCH))?)
     assert read_response_header(mut rd, .V1)? == 13
@@ -528,7 +556,10 @@ test "server: TxnOffsetCommit round trip" {
     assert check_header(decode_request_header(mut d)?, TXN_OFFSET_COMMIT, 14)
     let r = decode_txn_offset_commit_request(mut d, ver(3))?
     assert d.is_empty()
-    assert r.group_id == "g" && r.generation_id == 7 && r.member_id == "m-1" && r.group_instance_id.is_none()
+    assert r.group_id == "g"
+    assert r.generation_id == 7
+    assert r.member_id == "m-1"
+    assert r.group_instance_id.is_none()
     assert r.topics[0].partitions[0].offset == 99
 
     let results: Vec<PartitionError> = [PartitionError { topic: "a", partition: 1, error_code: NONE }]
@@ -536,7 +567,8 @@ test "server: TxnOffsetCommit round trip" {
     assert read_response_header(mut rd, .V1)? == 14
     let back = decode_offset_commit_response(mut rd, ver(8))?
     assert rd.is_empty()
-    assert back.len() == 1 && back[0].partition == 1
+    assert back.len() == 1
+    assert back[0].partition == 1
 }
 
 test "server: CreateTopics round trip" {
@@ -547,10 +579,16 @@ test "server: CreateTopics round trip" {
     assert check_header(decode_request_header(mut d)?, CREATE_TOPICS, 13)
     let got = decode_create_topics_request(mut d, ver(7))?
     assert d.is_empty()
-    assert got.topics.len() == 2 && got.timeout_ms == 5000 && got.validate_only
-    assert got.topics[0].name == "orders" && got.topics[0].partitions == 3 && got.topics[0].replication_factor == -1
-    assert got.topics[0].configs.len() == 1 && got.topics[0].configs[0].value == .Some("compact")
-    assert got.topics[1].partitions == -1 && got.topics[1].configs.is_empty()
+    assert got.topics.len() == 2
+    assert got.timeout_ms == 5000
+    assert got.validate_only
+    assert got.topics[0].name == "orders"
+    assert got.topics[0].partitions == 3
+    assert got.topics[0].replication_factor == -1
+    assert got.topics[0].configs.len() == 1
+    assert got.topics[0].configs[0].value == .Some("compact")
+    assert got.topics[1].partitions == -1
+    assert got.topics[1].configs.is_empty()
 
     let id: [u8; 16] = [7; 16]
     let created: Vec<CreatedTopic> = [
@@ -561,8 +599,12 @@ test "server: CreateTopics round trip" {
     assert read_response_header(mut rd, .V1)? == 13
     let r = decode_create_topics_response(mut rd, ver(7))?
     assert rd.is_empty()
-    assert r.len() == 2 && r[0].topic_id[15] == 7 && r[0].partitions == 3 && r[0].replication_factor == 1
-    assert r[1].error_code == TOPIC_ALREADY_EXISTS && r[1].error_message == .Some("Topic 'users' already exists.")
+    assert r.len() == 2
+    assert r[0].topic_id[15] == 7
+    assert r[0].partitions == 3
+    assert r[0].replication_factor == 1
+    assert r[1].error_code == TOPIC_ALREADY_EXISTS
+    assert r[1].error_message == .Some("Topic 'users' already exists.")
 }
 
 test "server: DeleteTopics round trip" {
@@ -572,8 +614,10 @@ test "server: DeleteTopics round trip" {
     assert check_header(decode_request_header(mut d)?, DELETE_TOPICS, 14)
     let got = decode_delete_topics_request(mut d, ver(6))?
     assert d.is_empty()
-    assert got.timeout_ms == 3000 && got.topics.len() == 2
-    assert got.topics[1].name == .Some("users") && got.topics[1].topic_id[0] == 0
+    assert got.timeout_ms == 3000
+    assert got.topics.len() == 2
+    assert got.topics[1].name == .Some("users")
+    assert got.topics[1].topic_id[0] == 0
 
     let deleted: Vec<DeletedTopic> = [
         DeletedTopic { name: .Some("orders"), topic_id: [9; 16], error_code: NONE, error_message: .None },
@@ -583,6 +627,9 @@ test "server: DeleteTopics round trip" {
     assert read_response_header(mut rd, .V1)? == 14
     let r = decode_delete_topics_response(mut rd, ver(6))?
     assert rd.is_empty()
-    assert r.len() == 2 && r[0].topic_id[3] == 9 && r[0].error_code == NONE
-    assert r[1].name == .Some("users") && r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+    assert r.len() == 2
+    assert r[0].topic_id[3] == 9
+    assert r[0].error_code == NONE
+    assert r[1].name == .Some("users")
+    assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
 }

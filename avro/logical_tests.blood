@@ -71,9 +71,11 @@ test "logical: Java's schema parses, with Java's canonical form, and its bytes r
     let e = decode<EventIn>(s, unhex(EVENT_JAVA))?
     let want = event()?
     assert std.time.days_from_civil(e.day) == 20000
-    assert e.at == want.at && e.at_us == want.at_us
+    assert e.at == want.at
+    assert e.at_us == want.at_us
     assert std.time.format_datetime_utc(e.local) == std.time.format_datetime_utc(want.local)
-    assert nanos_of_day(e.clock) == 45_296_789_000_000 && nanos_of_day(e.clock_us) == 45_296_789_012_000
+    assert nanos_of_day(e.clock) == 45_296_789_000_000
+    assert nanos_of_day(e.clock_us) == 45_296_789_012_000
     assert e.id.text() == "0190e9a3-4b4c-7d2e-9f10-123456789abc"
     assert e.price == Decimal { unscaled: -123450, scale: 2 }
     assert e.fprice == .Some(Decimal { unscaled: 123450, scale: 2 })

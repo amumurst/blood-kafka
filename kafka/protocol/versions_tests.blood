@@ -15,7 +15,10 @@ fn request_body(frame: [u8], api: Api, n: i16) -> kafka.wire.Decoder from { fram
     let d = kafka.wire.Decoder.new(frame)
     assert d.i32()?.to_u64() == frame.len() - 4
     let h = decode_request_header(mut d)?
-    assert h.api_key == api.key && h.api_version == n && h.correlation_id == 7 && h.client_id == .Some("app")
+    assert h.api_key == api.key
+    assert h.api_version == n
+    assert h.correlation_id == 7
+    assert h.client_id == .Some("app")
     d
 }
 
@@ -28,10 +31,13 @@ fn response_body<A: ApiKind>(frame: [u8], v: Version<A>) -> Vec<u8> fails { kafk
 }
 
 test "header versions: flexible versions use request header v2 and response header v1" {
-    assert !ver<ProduceApi>(8).flexible() && ver<ProduceApi>(9).flexible()
-    assert ver<ProduceApi>(8).response_header() == .V0 && ver<ProduceApi>(9).response_header() == .V1
+    assert !ver<ProduceApi>(8).flexible()
+    assert ver<ProduceApi>(9).flexible()
+    assert ver<ProduceApi>(8).response_header() == .V0
+    assert ver<ProduceApi>(9).response_header() == .V1
     // ApiVersions answers with header v0 in every version, so any client can read it.
-    assert ver<ApiVersionsApi>(3).flexible() && ver<ApiVersionsApi>(3).response_header() == .V0
+    assert ver<ApiVersionsApi>(3).flexible()
+    assert ver<ApiVersionsApi>(3).response_header() == .V0
     assert !ver<SaslHandshakeApi>(1).flexible()
 }
 
@@ -120,14 +126,18 @@ test "Metadata v7 to v9 match the Java client" {
         let d = request_body(frame, METADATA, n)?
         let req = decode_metadata_request(mut d, ver(n))?
         assert d.is_empty()
-        assert req.allow_auto_topic_creation && req.topics == .Some(["orders"])
+        assert req.allow_auto_topic_creation
+        assert req.topics == .Some(["orders"])
 
         let body = java_at(java_metadata_resp(), METADATA, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_metadata_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.brokers.len() == 2 && r.brokers[1].rack == .Some("rack-a") && r.cluster_id == .Some("c1")
-        assert r.topics[0].partitions[1].leader_epoch == 7 && r.topics[0].partitions[1].offline_replicas == [1]
+        assert r.brokers.len() == 2
+        assert r.brokers[1].rack == .Some("rack-a")
+        assert r.cluster_id == .Some("c1")
+        assert r.topics[0].partitions[1].leader_epoch == 7
+        assert r.topics[0].partitions[1].offline_replicas == [1]
         assert response_body(encode_metadata_response(ver(n), 7, r), ver<MetadataApi>(n))? == body
     }
 }
@@ -141,18 +151,24 @@ test "Produce v7 to v9 match the Java client" {
         let d = request_body(frame, PRODUCE, n)?
         let back = decode_produce_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.transactional_id == .Some("tx") && back.acks == -1 && back.topics[0].partitions[0].records == [1, 2, 3]
+        assert back.transactional_id == .Some("tx")
+        assert back.acks == -1
+        assert back.topics[0].partitions[0].records == [1, 2, 3]
 
         let body = java_at(java_produce_resp(), PRODUCE, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_produce_response(mut rd, ver(n))?
         assert rd.is_empty()
         let ps = r.topics[0].partitions
-        assert r.throttle_time_ms == 5 && ps[0].base_offset == 42 && ps[1].error_code == NOT_LEADER_OR_FOLLOWER
+        assert r.throttle_time_ms == 5
+        assert ps[0].base_offset == 42
+        assert ps[1].error_code == NOT_LEADER_OR_FOLLOWER
         if n >= 8 {
-            assert ps[1].error_message == .Some("not leader") && ps[1].record_errors[0].message == .Some("bad")
+            assert ps[1].error_message == .Some("not leader")
+            assert ps[1].record_errors[0].message == .Some("bad")
         } else {
-            assert ps[1].error_message.is_none() && ps[1].record_errors.is_empty()
+            assert ps[1].error_message.is_none()
+            assert ps[1].record_errors.is_empty()
         }
         assert response_body(encode_produce_response(ver(n), 7, r), ver<ProduceApi>(n))? == body
     }
@@ -170,13 +186,15 @@ test "ListOffsets v4 to v6 match the Java client" {
         let d = request_body(frame, LIST_OFFSETS, n)?
         let back = decode_list_offsets_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.isolation_level == READ_COMMITTED && back.topics[0].partitions[1].current_leader_epoch == 4
+        assert back.isolation_level == READ_COMMITTED
+        assert back.topics[0].partitions[1].current_leader_epoch == 4
 
         let body = java_at(java_list_offsets_resp(), LIST_OFFSETS, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_list_offsets_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.topics[0].partitions[0].offset == 5 && r.topics[0].partitions[0].leader_epoch == 3
+        assert r.topics[0].partitions[0].offset == 5
+        assert r.topics[0].partitions[0].leader_epoch == 3
         assert response_body(encode_list_offsets_response(ver(n), 7, r), ver<ListOffsetsApi>(n))? == body
     }
 }
@@ -190,15 +208,21 @@ test "Fetch v10 to v12 match the Java client" {
         let d = request_body(frame, FETCH, n)?
         let back = decode_fetch_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.isolation_level == READ_COMMITTED && back.topics[0].partitions[0].fetch_offset == 7 && back.topics[0].partitions[0].current_leader_epoch == 2
+        assert back.isolation_level == READ_COMMITTED
+        assert back.topics[0].partitions[0].fetch_offset == 7
+        assert back.topics[0].partitions[0].current_leader_epoch == 2
 
         let body = java_at(java_fetch_resp(), FETCH, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_fetch_response(mut rd, ver(n))?
         assert rd.is_empty()
         let p = r.topics[0].partitions[0]
-        assert p.high_watermark == 10 && p.last_stable_offset == 8 && p.records == [1, 2, 3]
-        assert p.aborted_transactions.len() == 1 && p.aborted_transactions[0].producer_id == 4242 && p.preferred_read_replica == -1
+        assert p.high_watermark == 10
+        assert p.last_stable_offset == 8
+        assert p.records == [1, 2, 3]
+        assert p.aborted_transactions.len() == 1
+        assert p.aborted_transactions[0].producer_id == 4242
+        assert p.preferred_read_replica == -1
         assert response_body(encode_fetch_response(ver(n), 7, r), ver<FetchApi>(n))? == body
     }
 }
@@ -219,7 +243,9 @@ test "OffsetCommit v6 to v8 match the Java client" {
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_offset_commit_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.len() == 2 && r[1].partition == 1 && r[1].error_code == ILLEGAL_GENERATION
+        assert r.len() == 2
+        assert r[1].partition == 1
+        assert r[1].error_code == ILLEGAL_GENERATION
         assert response_body(encode_offset_commit_response(ver(n), 7, r), ver<OffsetCommitApi>(n))? == body
     }
 }
@@ -232,14 +258,18 @@ test "OffsetFetch v5 to v6 match the Java client" {
         let d = request_body(frame, OFFSET_FETCH, n)?
         let back = decode_offset_fetch_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.group_id == "my-group" && back.topics is .Some(_)
+        assert back.group_id == "my-group"
+        assert back.topics is .Some(_)
 
         let body = java_at(java_offset_fetch_resp(), OFFSET_FETCH, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_offset_fetch_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.offsets[0].offset == 100 && r.offsets[0].leader_epoch == 2 && r.offsets[0].metadata == .Some("m")
-        assert r.offsets[1].offset == -1 && r.offsets[1].metadata.is_none()
+        assert r.offsets[0].offset == 100
+        assert r.offsets[0].leader_epoch == 2
+        assert r.offsets[0].metadata == .Some("m")
+        assert r.offsets[1].offset == -1
+        assert r.offsets[1].metadata.is_none()
         assert response_body(encode_offset_fetch_response(ver(n), 7, r), ver<OffsetFetchApi>(n))? == body
     }
 }
@@ -251,13 +281,16 @@ test "FindCoordinator v2 to v3 match the Java client" {
         let d = request_body(frame, FIND_COORDINATOR, n)?
         let back = decode_find_coordinator_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.key == "my-group" && back.key_type == COORDINATOR_TRANSACTION
+        assert back.key == "my-group"
+        assert back.key_type == COORDINATOR_TRANSACTION
 
         let body = java_at(java_find_coordinator_resp(), FIND_COORDINATOR, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_find_coordinator_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.error_code == COORDINATOR_NOT_AVAILABLE && r.error_message == .Some("loading") && r.port == 9092
+        assert r.error_code == COORDINATOR_NOT_AVAILABLE
+        assert r.error_message == .Some("loading")
+        assert r.port == 9092
         assert response_body(encode_find_coordinator_response(ver(n), 7, r), ver<FindCoordinatorApi>(n))? == body
     }
 }
@@ -273,13 +306,16 @@ test "JoinGroup v3 to v6 match the Java client" {
         let back = decode_join_group_request(mut d, ver(n))?
         assert d.is_empty()
         assert back.group_instance_id == (if n >= 5 { Option<str>.Some("i-1") } else { .None })
-        assert back.rebalance_timeout_ms == 300000 && back.protocols[0].name == "range"
+        assert back.rebalance_timeout_ms == 300000
+        assert back.protocols[0].name == "range"
 
         let body = java_at(java_join_group_resp(), JOIN_GROUP, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_join_group_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.generation_id == 3 && r.is_leader() && r.members.len() == 2
+        assert r.generation_id == 3
+        assert r.is_leader()
+        assert r.members.len() == 2
         assert r.members[1].group_instance_id == (if n >= 5 { Option<str>.Some("i-2") } else { .None })
         assert response_body(encode_join_group_response(ver(n), 7, r), ver<JoinGroupApi>(n))? == body
     }
@@ -322,7 +358,8 @@ test "Heartbeat v2 to v4 match the Java client" {
         let d = request_body(frame, HEARTBEAT, n)?
         let back = decode_heartbeat_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.generation_id == 3 && back.group_instance_id == (if n >= 3 { Option<str>.Some("i-1") } else { .None })
+        assert back.generation_id == 3
+        assert back.group_instance_id == (if n >= 3 { Option<str>.Some("i-1") } else { .None })
 
         let body = java_at(java_heartbeat_resp(), HEARTBEAT, n)
         let rd = kafka.wire.Decoder.new(body)
@@ -339,7 +376,8 @@ test "LeaveGroup v2 to v5 match the Java client" {
         let d = request_body(frame, LEAVE_GROUP, n)?
         let back = decode_leave_group_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.members.len() == 1 && back.members[0].member_id == "m-1"
+        assert back.members.len() == 1
+        assert back.members[0].member_id == "m-1"
         assert back.members[0].reason == (if n >= 5 { Option<str>.Some(LEAVE_REASON) } else { .None })
 
         // From v3 on, the member's own error is the answer.
@@ -362,7 +400,9 @@ test "SASL v1 handshake and v0 to v2 authenticate match the Java client" {
         let rd = kafka.wire.Decoder.new(java_at(java_sasl_authenticate_resp(), SASL_AUTHENTICATE, n))
         let a = decode_sasl_authenticate_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert a.error_code == SASL_AUTHENTICATION_FAILED && a.error_message == .Some("bad password") && a.auth_bytes == [1]
+        assert a.error_code == SASL_AUTHENTICATION_FAILED
+        assert a.error_message == .Some("bad password")
+        assert a.auth_bytes == [1]
         assert a.session_lifetime_ms == (if n >= 1 { 3600000 } else { 0 })
     }
 }
@@ -384,16 +424,21 @@ test "CreateTopics v3 to v7 match the Java client" {
         let d = request_body(frame, CREATE_TOPICS, n)?
         let back = decode_create_topics_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.validate_only && back.timeout_ms == 10000 && back.topics.len() == 2
-        assert back.topics[0].configs[0].value == .Some("compact") && back.topics[1].replication_factor == 2
+        assert back.validate_only
+        assert back.timeout_ms == 10000
+        assert back.topics.len() == 2
+        assert back.topics[0].configs[0].value == .Some("compact")
+        assert back.topics[1].replication_factor == 2
 
         let rd = kafka.wire.Decoder.new(java_at(java_create_topics_resp(), CREATE_TOPICS, n))
         let r = decode_create_topics_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r[0].name == "orders" && r[0].error_code == NONE
+        assert r[0].name == "orders"
+        assert r[0].error_code == NONE
         assert r[0].partitions == (if n >= 5 { 3 } else { -1 })
         assert r[0].topic_id[15] == (if n >= 7 { 16 } else { 0 })
-        assert r[1].error_code == TOPIC_ALREADY_EXISTS && r[1].error_message == .Some("Topic 'users' already exists.")
+        assert r[1].error_code == TOPIC_ALREADY_EXISTS
+        assert r[1].error_message == .Some("Topic 'users' already exists.")
 
         // The memory broker reports no configs back, otherwise it writes what Java writes.
         let served = java_at(java_create_topics_resp_served(), CREATE_TOPICS, n)
@@ -412,12 +457,15 @@ test "DeleteTopics v3 to v6 match the Java client" {
         let d = request_body(frame, DELETE_TOPICS, n)?
         let back = decode_delete_topics_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.timeout_ms == 5000 && back.topics.len() == 1 && back.topics[0].name == .Some("orders")
+        assert back.timeout_ms == 5000
+        assert back.topics.len() == 1
+        assert back.topics[0].name == .Some("orders")
         let body = java_at(java_delete_topics_resp(), DELETE_TOPICS, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_delete_topics_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r[0].name == .Some("orders") && r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+        assert r[0].name == .Some("orders")
+        assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
         assert r[1].error_message == (if n >= 5 { Option<str>.Some("unknown") } else { .None })
         assert response_body(encode_delete_topics_response(ver(n), 7, r), ver<DeleteTopicsApi>(n))? == body
     }
@@ -428,7 +476,10 @@ test "DeleteTopics v6 by topic id decodes as Java writes it" {
     let d = request_body(frame, DELETE_TOPICS, 6)?
     let r = decode_delete_topics_request(mut d, ver(6))?
     assert d.is_empty()
-    assert r.topics.len() == 1 && r.topics[0].name.is_none() && r.topics[0].topic_id[0] == 1 && r.topics[0].topic_id[15] == 16
+    assert r.topics.len() == 1
+    assert r.topics[0].name.is_none()
+    assert r.topics[0].topic_id[0] == 1
+    assert r.topics[0].topic_id[15] == 16
 }
 
 test "InitProducerId v1 to v4 match the Java client" {
@@ -438,13 +489,15 @@ test "InitProducerId v1 to v4 match the Java client" {
         let d = request_body(frame, INIT_PRODUCER_ID, n)?
         let back = decode_init_producer_id_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.transactional_id == .Some("tx") && back.producer_id == (if n >= 3 { 4242 } else { -1 })
+        assert back.transactional_id == .Some("tx")
+        assert back.producer_id == (if n >= 3 { 4242 } else { -1 })
 
         let body = java_at(java_init_producer_id_resp(), INIT_PRODUCER_ID, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_init_producer_id_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.producer_id == 4242 && r.producer_epoch == 4
+        assert r.producer_id == 4242
+        assert r.producer_epoch == 4
         assert response_body(encode_init_producer_id_response(ver(n), 7, r), ver<InitProducerIdApi>(n))? == body
     }
 }
@@ -457,12 +510,14 @@ test "AddPartitionsToTxn, AddOffsetsToTxn and EndTxn v1 to v3 match the Java cli
         let d = request_body(frame, ADD_PARTITIONS_TO_TXN, n)?
         let back = decode_add_partitions_to_txn_request(mut d, ver(n))?
         assert d.is_empty()
-        assert back.producer_id == 4242 && back.topics[0].partitions == [0, 2]
+        assert back.producer_id == 4242
+        assert back.topics[0].partitions == [0, 2]
         let body = java_at(java_add_partitions_to_txn_resp(), ADD_PARTITIONS_TO_TXN, n)
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_add_partitions_to_txn_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r[1].partition == 2 && r[1].error_code == CONCURRENT_TRANSACTIONS
+        assert r[1].partition == 2
+        assert r[1].error_code == CONCURRENT_TRANSACTIONS
         assert response_body(encode_add_partitions_to_txn_response(ver(n), 7, r), ver<AddPartitionsToTxnApi>(n))? == body
     }
     for n in ADD_OFFSETS_TO_TXN.min..=ADD_OFFSETS_TO_TXN.max {
@@ -500,7 +555,8 @@ test "TxnOffsetCommit v2 to v3 match the Java client" {
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_txn_offset_commit_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r[0].partition == 1 && r[0].error_code == NONE
+        assert r[0].partition == 1
+        assert r[0].error_code == NONE
         assert response_body(encode_txn_offset_commit_response(ver(n), 7, r), ver<TxnOffsetCommitApi>(n))? == body
     }
 }

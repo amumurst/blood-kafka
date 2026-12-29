@@ -155,7 +155,8 @@ test "direct path: a hand-written impl inside a derived type, with defaults the 
     assert paths_agree(Till { id: 1, total: Cents { n: 250 }, tip: .Some(Cents { n: 30 }) })
     assert paths_agree(Till { id: 1, total: Cents { n: 250 }, tip: .None })
     let old = decode<Till>(TillV1.avro_schema(), encode(TillV1 { id: 3 })?)?
-    assert old.id == 3 && old.total.n == 5
+    assert old.id == 3
+    assert old.total.n == 5
     let .Some(tip) = old.tip else { assert false; return }
     assert tip.n == 7
 }

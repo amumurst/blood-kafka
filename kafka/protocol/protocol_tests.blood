@@ -2,22 +2,6 @@ namespace kafka.protocol
 
 // Expected bytes come from org.apache.kafka:kafka-clients 3.9.0's generated message classes.
 
-fn hex(s: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    let _ = b.push_hex_decoded(s) ?? 0
-    b.into_vec()
-}
-
-/// A version of `A`, for testing encoders and decoders at any version.
-fn ver<A: ApiKind>(n: i16) -> Version<A> {
-    Version { number: n }
-}
-
-/// A request header for version `n` of `A`, with client id "app".
-fn hdr<A: ApiKind>(n: i16, correlation_id: i32) -> Header<A> {
-    Header { version: Version { number: n }, correlation_id, client_id: "app" }
-}
-
 test "ApiVersions v3 request matches the Java client" {
     let got = encode_api_versions_request(hdr(3, 7), "blood-kafka", "0.1.0")
     assert got == hex("0000002100120003000000070003617070000c626c6f6f642d6b61666b6106302e312e3000")

@@ -16,7 +16,8 @@ test "map: a std.Map<str, V> is an Avro map, and round trips in order" {
     tags.insert("x", ["y", "z"])
     let back = decode<Prices>(Prices.avro_schema(), encode(Prices { by_sku: m, tags: .Some(tags) })?)?
     assert back.by_sku.keys() == ["b", "a"]
-    assert back.by_sku.get("a")? == -1 && back.by_sku.get("b")? == 2
+    assert back.by_sku.get("a")? == -1
+    assert back.by_sku.get("b")? == 2
     let .Some(t) = back.tags else { assert false; return }
     assert t.get("x")? == ["y", "z"]
 }

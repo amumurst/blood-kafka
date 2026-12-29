@@ -62,16 +62,21 @@ test "in: several files share their named types, but a type may not be defined t
     let b = parse("{\"type\":\"record\",\"name\":\"x.B\",\"fields\":[{\"name\":\"s\",\"type\":{\"type\":\"enum\",\"name\":\"x.S\",\"symbols\":[\"P\"]}}]}")?
     let c = parse("{\"type\":\"enum\",\"name\":\"x.S\",\"symbols\":[\"P\",\"Q\"]}")?
     let out = generate("t", [Source { path: "a.avsc", schema: a.clone() }, Source { path: "b.avsc", schema: b }])?
-    assert out.contains("from a.avsc, b.avsc.") && out.contains("pub struct B {\n    pub s: S\n}")
+    assert out.contains("from a.avsc, b.avsc.")
+    assert out.contains("pub struct B {\n    pub s: S\n}")
     let twice = try { let _ = generate("t", [Source { path: "a.avsc", schema: a }, Source { path: "c.avsc", schema: c }])?; "" } catch { AvscError { reason } => reason }
     assert twice == "x.S is defined one way in a.avsc and another in c.avsc"
 }
 
 test "in: names become Blood names, with the Avro name kept where they differ" {
-    assert snake_case("customerId") == "customer_id" && snake_case("HTTPStatus") == "http_status"
-    assert snake_case("already_snake") == "already_snake" && snake_case("v2Name") == "v2_name"
-    assert pascal_case("order_line") == "OrderLine" && pascal_case("IN_TRANSIT") == "InTransit"
-    assert pascal_case("Order") == "Order" && pascal_case("inTransit") == "InTransit"
+    assert snake_case("customerId") == "customer_id"
+    assert snake_case("HTTPStatus") == "http_status"
+    assert snake_case("already_snake") == "already_snake"
+    assert snake_case("v2Name") == "v2_name"
+    assert pascal_case("order_line") == "OrderLine"
+    assert pascal_case("IN_TRANSIT") == "InTransit"
+    assert pascal_case("Order") == "Order"
+    assert pascal_case("inTransit") == "InTransit"
     let out = gen("{\"type\":\"record\",\"name\":\"order_line\",\"fields\":[{\"name\":\"match\",\"type\":\"int\"},{\"name\":\"fromId\",\"type\":\"int\"}]}")?
     assert out.contains("@avro.Avro(name: \"order_line\")\npub struct OrderLine {\n    pub r#match: i32\n    @avro.Avro(name: \"fromId\")\n    pub from_id: i32\n}")
 }
@@ -97,7 +102,8 @@ test "in: what the derive can't express fails, naming the field" {
 test "drift: check passes on what write wrote, and names each missing, changed or extra file" {
     provide { std.sys.MemFs } {
         write("/schemas", [order()?, status()?, order()?])?
-        assert std.sys.Fs.exists("/schemas/shop.Order.avsc")? && std.sys.Fs.exists("/schemas/shop.Status.avsc")?
+        assert std.sys.Fs.exists("/schemas/shop.Order.avsc")?
+        assert std.sys.Fs.exists("/schemas/shop.Status.avsc")?
         check("/schemas", [order()?, status()?])?
         let missing = try { check("/schemas", [order()?, status()?, parse("{\"type\":\"record\",\"name\":\"billing.Address\",\"fields\":[]}")?])?; "" } catch { AvscError { reason } => reason }
         assert missing == "the .avsc files in /schemas don't match the types (write them again with AVRO_AVSC_WRITE=1):\n  /schemas/billing.Address.avsc is missing"

@@ -109,10 +109,10 @@ fn scenario_owned_transactions_hand_the_producer_back(mut c: Client) needs { Net
     let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
     let seen = owned_loop(mut c, p, m)
     let want: Vec<str> = ["committed", "aborted", "committed"]
-    check(seen == want, "scenario_owned_transactions_hand_the_producer_back #1")?
+    check(seen == want, "the loop saw commit, abort, commit")?
     let visible = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
     let committed: Vec<str> = ["$m-0", "$m-2"]
-    check(visible == committed, "scenario_owned_transactions_hand_the_producer_back #2")?
+    check(visible == committed, "read_committed sees the committed transactions only")?
 }
 
 @tag("it", "broker")
@@ -136,6 +136,6 @@ test "memory: a fenced owned transaction takes the producer away" {
 fn scenario_a_fenced_owned_transaction_takes_the(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let m = "owned-fence-${std.sys.Clock.now()}"
     let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
-    check(fenced_outcome(mut c, p, m) == "fenced", "scenario_a_fenced_owned_transaction_takes_the #1")?
-    check(txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty(), "scenario_a_fenced_owned_transaction_takes_the #2")?
+    check(fenced_outcome(mut c, p, m) == "fenced", "the owned transaction ended fenced")?
+    check(txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty(), "nothing of the fenced transaction visible")?
 }

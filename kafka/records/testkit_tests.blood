@@ -1,0 +1,15 @@
+namespace kafka.records
+
+// Helpers shared by the kafka.records tests.
+
+/// The bytes spelled by the hex digits in `s` (test vectors).
+fn hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+/// `s` as a record key or value.
+fn some(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}

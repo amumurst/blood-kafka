@@ -803,6 +803,10 @@ blood test --fuzz 600s -k "fuzz target"              # coverage-guided, 10 minut
 
 A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
 
+Helpers shared by several test files live in one `testkit_tests.blood` per namespace: `kafka/` (memory
+broker clients, records, `check`, `it_env`, deadlines), `kafka/protocol/` (`hex`, `ver`, `hdr`) and
+`kafka/records/`.
+
 Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
 Without one they fail (naming the missing variable) instead of passing without checking anything.
 

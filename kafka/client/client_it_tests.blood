@@ -29,19 +29,6 @@ fn it_txn_topic() -> str needs { std.sys.Env } {
     std.sys.Env.var("KAFKA_IT_TXN_TOPIC") ?? "it-txn"
 }
 
-/// When an integration polling loop gives up: `seconds` from now.
-fn deadline_in(seconds: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() + seconds * 1_000_000_000
-}
-
-/// Waits a little after a poll that returned nothing. A broker already waits `max_wait_ms` for data;
-/// the memory broker answers at once, and this sleep moves its test clock towards the deadline.
-fn pause_if_idle(got_nothing: bool) needs { std.sys.Clock } {
-    if got_nothing {
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-}
-
 fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
     let servers = it_env("KAFKA_IT_BOOTSTRAP")?
     let bootstrap = try { parse_bootstrap(servers)? } catch { e => fail ClientError.Config { error: e } }
@@ -68,10 +55,6 @@ fn memory_it_client() -> Client needs { Network, std.sys.Random } fails { Client
         fail e
     }
     c
-}
-
-fn bytes(s: str) -> Option<Vec<u8>> {
-    .Some(std.bytes.of_str(s))
 }
 
 @tag("it", "broker")
@@ -103,7 +86,8 @@ fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) ne
     check(meta[0].partition == partition_for_key(std.bytes.of_str("foobar"), 3).to_i32(), "foobar on its murmur2 partition")?
     check(meta[1].partition == partition_for_key(std.bytes.of_str("k"), 3).to_i32(), "k on its murmur2 partition")?
     check(meta[0].partition != meta[1].partition, "the keys on different partitions")?
-    check(meta[2].partition == meta[0].partition && meta[2].offset == meta[0].offset + 1, "the same key on the same partition, in order")?
+    check(meta[2].partition == meta[0].partition, "the same key on the same partition")?
+    check(meta[2].offset == meta[0].offset + 1, "the same key's records in order")?
     check(meta[3].offset >= 0, "the keyless record written")?
 }
 
@@ -117,13 +101,6 @@ test "broker: producing to a missing topic fails with UnknownTopic after max_blo
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: missing.clone(), value: bytes("x") }]
         let got = try { c.produce(ProduceConfig { max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
         assert got == missing
-    }
-}
-
-fn text(v: Option<Vec<u8>>) -> str {
-    match v {
-        .Some(b) => std.text.from_utf8_lossy(b)
-        .None => "null"
     }
 }
 
@@ -200,7 +177,8 @@ fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std
     check((cons.position(t.offsets, 0) ?? -1) > 0, "Latest past the seed record")?
     cons.assign(mut c, t.offsets, .Some(parts), .Earliest)?
     let first = cons.poll(mut c)?
-    check(first.len() > 0 && first[0].offset == 0, "Earliest from offset 0")?
+    check(first.len() > 0, "Earliest reads the seed record")?
+    check(first[0].offset == 0, "Earliest from offset 0")?
 }
 
 // `it_txn_topic()` is written by tools/java-reference/txn-producer.scala: committed [c1, c2], aborted
@@ -266,7 +244,9 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
     let first = g.poll(mut c)?
     let joined = first.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty() && !r.lost
     check(g.commit(mut c, first.release())? == .Committed, "the empty first lease committed")?
-    check(joined && g.assignment().len() == 3 && g.generation_id() >= 1, "every partition assigned")?
+    check(joined, "the first poll reports joining with every partition, nothing revoked or lost")?
+    check(g.assignment().len() == 3, "every partition assigned")?
+    check(g.generation_id() >= 1, "a generation after joining")?
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("first") },
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("second") },
@@ -389,7 +369,7 @@ test "broker: shares a group with a Java consumer" {
             now.sort()
             let shown = std.text.join(now, ",")
             if shown != last {
-                let _ = dbg("blood generation ${g.generation_id()} assigned $shown")
+                test_log("blood generation ${g.generation_id()} assigned $shown")
                 last = shown
             }
             if now.len() > 0 && now.len() < 3 {
@@ -454,8 +434,8 @@ test "broker: a resent idempotent batch is not written twice" {
         let again = sequences.clone()
         let first = c.produce_as(ProduceConfig {}, records, identity, mut sequences, .None).metadata
         let second = c.produce_as(ProduceConfig {}, records, identity, mut again, .None).metadata
-        let _ = dbg("first ${first[0].offset}, resent ${second[0].offset}")
-        assert second[0].offset == first[0].offset || second[0].offset == -1
+        let resent_ok = second[0].offset == first[0].offset || second[0].offset == -1
+        std.test.assert_msg(resent_ok, "the resend answered with the first offset or -1: first ${first[0].offset}, resent ${second[0].offset}")
         let batches = raw_batches(mut c, t.produce, 1, first[0].offset)?
         let mine: Vec<kafka.records.RecordBatch> = []
         for b in batches {

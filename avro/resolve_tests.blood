@@ -95,7 +95,8 @@ test "resolution: canonical form drops aliases and defaults, the JSON keeps them
     assert r.canonical() == READER_CANONICAL
     let again = Schema.parse(r.json())?
     assert again.json() == r.json()
-    assert r.json().contains("\"aliases\":[\"shop.Order\"]") && r.json().contains("\"default\":\"Placed\"")
+    assert r.json().contains("\"aliases\":[\"shop.Order\"]")
+    assert r.json().contains("\"default\":\"Placed\"")
 }
 
 test "resolution: a derived type with aliases and defaults reads Java's writer as Java does" {
@@ -103,14 +104,27 @@ test "resolution: a derived type with aliases and defaults reads Java's writer a
     let w = Schema.parse(WRITER_SCHEMA)?
     check_reads(Purchase.avro_schema(), w)?
     let p = decode<Purchase>(w, unhex(WRITER_JAVA))?
-    assert p.id == 7 && p.customer == "c-1" && p.status == .Placed
-    assert p.n_int == 42 && p.n_long == -1 && p.n_float == 1.5 && p.n_double == 2.0 && p.flag && p.label == "hi"
-    assert p.raw.data == [0xff, 0x01] && p.tags == [1, 2]
-    assert p.line.sku == "x" && p.line.quantity == 3 && p.line.unit == "pcs"
-    assert p.maybe == .None && p.pick == .Some("s")
-    assert std.time.days_from_civil(p.day) == 20000 && p.at.ns == 1_700_000_000_000_000_000
+    assert p.id == 7
+    assert p.customer == "c-1"
+    assert p.status == .Placed
+    assert p.n_int == 42
+    assert p.n_long == -1
+    assert p.n_float == 1.5
+    assert p.n_double == 2.0
+    assert p.flag
+    assert p.label == "hi"
+    assert p.raw.data == [0xff, 0x01]
+    assert p.tags == [1, 2]
+    assert p.line.sku == "x"
+    assert p.line.quantity == 3
+    assert p.line.unit == "pcs"
+    assert p.maybe == .None
+    assert p.pick == .Some("s")
+    assert std.time.days_from_civil(p.day) == 20000
+    assert p.at.ns == 1_700_000_000_000_000_000
     assert p.price == Decimal { unscaled: 482, scale: 2 }
-    assert p.uid.text() == "0190e9a3-4b4c-7d2e-9f10-123456789abc" && p.kind == .B
+    assert p.uid.text() == "0190e9a3-4b4c-7d2e-9f10-123456789abc"
+    assert p.kind == .B
     assert encode(p)? == unhex(PURCHASE_JAVA)
     assert decode<Purchase>(w, unhex(WRITER_SHIPPED_JAVA))?.status == .Shipped
 }

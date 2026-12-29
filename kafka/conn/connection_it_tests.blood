@@ -3,17 +3,6 @@ namespace kafka
 // Integration tests, tagged `it`: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
 // Without the variable they fail rather than pass unchecked; unit runs use `blood test --skip-tag it`.
 
-/// The value of `name`. An integration test whose broker isn't configured fails instead of passing
-/// without checking anything.
-fn it_env(name: str) -> str needs { std.sys.Env } fails { ClientError } {
-    let .Some(v) = std.sys.Env.var(name) else {
-        let reason = "$name is not set (unit tests only: blood test --skip-tag it)"
-        let _ = dbg(reason.clone())
-        fail ClientError.Config { error: ConfigError { reason } }
-    }
-    v
-}
-
 fn it_bootstrap() -> (str, u16) needs { std.sys.Env } fails { ClientError } {
     let v = it_env("KAFKA_IT_BOOTSTRAP")?
     let parts = v.split(":")
@@ -110,6 +99,5 @@ test "broker: Metadata lists the broker" {
         let body = c.round_trip(v.response_header(), id, frame)?
         let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(body), v)? } catch { e => fail decode_error("metadata", move e) }
         assert r.brokers.len() >= 1
-        let _ = dbg("cluster ${r.cluster_id ?? "?"}: ${r.brokers.len()} broker(s), first ${r.brokers[0].host}:${r.brokers[0].port}, ${r.topics.len()} topic(s)")
     }
 }

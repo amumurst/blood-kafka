@@ -2,16 +2,6 @@ namespace kafka.records
 
 // The JAVA_* batches are in java_vectors_tests.blood, written by tools/java-reference/records.scala.
 
-fn hex(s: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    let _ = b.push_hex_decoded(s) ?? 0
-    b.into_vec()
-}
-
-fn some(s: str) -> Option<Vec<u8>> {
-    .Some(std.bytes.of_str(s))
-}
-
 fn sample() -> Vec<NewRecord> {
     let tp: Vec<Header> = [Header { key: "traceparent", value: some("00-abc") }]
     [
