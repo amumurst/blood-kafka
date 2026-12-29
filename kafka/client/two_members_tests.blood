@@ -1,0 +1,499 @@
+namespace kafka
+
+// Two real GroupConsumers in one group on the memory broker, interleaved by the test, so partitions are
+// handed from one member to the other: when the second joins, when one leaves, when one's session
+// times out while the other carries on. The scenario test walks through each hand-over; the model test
+// draws the interleaving (polls with every lease ending, commits, heartbeats, clock moves that let a
+// session expire, a member leaving and a new one joining, more records) and checks after every step
+// that no partition has two owners in the current generation, that committed offsets never go down
+// nor pass what was processed, and that a commit said Committed only if the broker holds it. At the
+// end a drain must deliver and commit everything, with the partitions split between the two members.
+//
+// Each seed runs TWO_MEMBER_TRIALS trials; `blood test --seeds 0:200 -k "model: two members"` runs
+// a longer campaign.
+
+const TWO_MEMBER_TRIALS: u64 = 25
+const TWO_MEMBER_STEPS: u64 = 24
+const TWO_MEMBER_PARTITIONS: i32 = 4
+
+fn two_member_config() -> GroupConfig {
+    GroupConfig { group_id: "pair", topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+}
+
+/// The partitions of `t` a member owns, as numbers, in order.
+fn owned_partitions(g: GroupConsumer) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for p in g.assignment() {
+        out.push(p.partition)
+    }
+    out.sort()
+    out
+}
+
+/// Polls `g` and commits everything it got; returns the values.
+fn take_all(mut g: GroupConsumer) -> Vec<str> needs { Kafka } fails { ClientError } {
+    let lease = g.poll()?
+    let out: Vec<str> = []
+    for i in 0..lease.len() {
+        out.push(text(lease.records[i].value))
+    }
+    let _ = g.commit(lease.done())?
+    out
+}
+
+/// What the scenario saw while a second member was in the group.
+struct Split {
+    /// What the second member got from its first poll, and owned after it.
+    first_poll: Vec<str>
+    owned_at_first: Vec<i32>
+    /// After both rejoined: each one's partitions, whether they agree on the generation, and what they got.
+    a: Vec<i32>
+    b: Vec<i32>
+    same_generation: bool
+    delivered: u64
+}
+
+/// A second member joins next to `a`, both rejoin in turn, and the second leaves again at the end.
+fn second_member_joins(mut a: GroupConsumer) -> Split needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let b = GroupConsumer.new(two_member_config())?
+    defer b.close()
+    // It joins a new generation; until the leader has rejoined and handed out the assignment it owns
+    // nothing.
+    let first_poll = take_all(mut b)?
+    let owned_at_first = owned_partitions(b)
+    std.sys.Clock.sleep(std.time.millis(3_001))
+    let from_a = take_all(mut a)?                                 // rejoins as leader
+    let from_b = take_all(mut b)?                                 // rejoins, picks up its share
+    Split { first_poll, owned_at_first, a: owned_partitions(a), b: owned_partitions(b), same_generation: a.generation_id() == b.generation_id(), delivered: from_a.len() + from_b.len() }
+}
+
+/// A new member joins next to `a` and gets its share, then stays silent past its session timeout while
+/// `a` carries on. Returns how many partitions each owned when split, and how many `a` owns at the end.
+fn silent_member(mut a: GroupConsumer) -> (u64, u64, u64) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let c = GroupConsumer.new(two_member_config())?
+    defer c.close()
+    let _ = take_all(mut c)?
+    std.sys.Clock.sleep(std.time.millis(3_001))
+    let _ = take_all(mut a)?
+    let _ = take_all(mut c)?
+    let split_a = owned_partitions(a).len()
+    let split_c = owned_partitions(c).len()
+    for _ in 0..16 {
+        std.sys.Clock.sleep(std.time.millis(3_001))
+        let _ = take_all(mut a)?
+    }
+    (split_a, split_c, owned_partitions(a).len())
+}
+
+test "two members: the partitions are split when the second joins, and move back when it leaves or times out" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", TWO_MEMBER_PARTITIONS)
+        provide { Kafka.Live(memory_config()) } {
+            for p in 0..TWO_MEMBER_PARTITIONS {
+                let _ = send_plain([memory_record(p, "a$p")])?
+            }
+            let a = GroupConsumer.new(two_member_config())?
+            defer a.close()
+            let first = take_all(mut a)?
+            assert first.len() == 4
+            assert owned_partitions(a).len() == 4
+            for p in 0..TWO_MEMBER_PARTITIONS {
+                let _ = send_plain([memory_record(p, "b$p")])?
+            }
+            let split = second_member_joins(mut a)?
+            let want_a: Vec<i32> = [0, 1]
+            let want_b: Vec<i32> = [2, 3]
+            assert split.first_poll.is_empty()
+            assert split.owned_at_first.is_empty()
+            assert split.a == want_a
+            assert split.b == want_b
+            assert split.same_generation
+            assert split.delivered == 4                                // each b-record once, none of a's again
+            for p in 0..TWO_MEMBER_PARTITIONS {
+                assert MemoryControl.committed("pair", "t", p) == 2
+            }
+            // The second member left: a takes everything back on its next heartbeat.
+            for p in 0..TWO_MEMBER_PARTITIONS {
+                let _ = send_plain([memory_record(p, "c$p")])?
+            }
+            std.sys.Clock.Test.advance(std.time.millis(3_001))
+            let rest = take_all(mut a)?
+            assert owned_partitions(a).len() == 4
+            assert rest.len() == 4
+            // The coordinator removes a member whose session timed out, so its partitions come back.
+            let (split_a, split_c, back) = silent_member(mut a)?
+            assert split_a == 2
+            assert split_c == 2
+            assert back == 4
+        }
+    }
+}
+
+@derive(Copy)
+struct PairStep {
+    kind: u64
+    /// Which member (0 or 1).
+    who: u64
+    x: u64
+    y: u64
+    w: u64
+}
+
+fn draw_pair_step(mut t: std.Tape) -> PairStep {
+    PairStep { kind: t.pick(14), who: t.pick(2), x: t.pick(3), y: t.pick(4), w: t.pick(3) }
+}
+
+struct PairModel {
+    produced: Vec<Vec<str>>
+    delivered: Vec<Vec<bool>>
+    /// The offset after the last record either member handed back as processed.
+    marked: Vec<i64>
+    committed: Vec<i64>
+    next_value: u64 = 0
+    /// How many consumers were made (a member that leaves is replaced by a new one).
+    made: u64 = 2
+    /// What each member last committed (its accepted offsets as text).
+    last_a: str = ""
+    last_b: str = ""
+    log: Vec<str> = []
+    violation: Option<str> = .None
+}
+
+fn PairModel.new() -> PairModel {
+    let produced: Vec<Vec<str>> = []
+    let delivered: Vec<Vec<bool>> = []
+    let marked: Vec<i64> = []
+    let committed: Vec<i64> = []
+    for _ in 0..TWO_MEMBER_PARTITIONS.to_u64() {
+        produced.push([])
+        delivered.push([])
+        marked.push(0)
+        committed.push(-1)
+    }
+    PairModel { produced, delivered, marked, committed }
+}
+
+fn PairModel.note(mut m: PairModel, move line: str) {
+    m.log.push(line)
+}
+
+fn PairModel.violate(mut m: PairModel, move why: str) {
+    if m.violation.is_none() {
+        m.violation = .Some(why)
+    }
+}
+
+fn PairModel.produce(mut m: PairModel, partition: i32, count: u64) needs { Kafka } {
+    for _ in 0..count {
+        let v = "v${m.next_value}"
+        m.next_value += 1
+        let sent = try send_plain([memory_record(partition, v)])
+        match move sent {
+            .Ok(_) => {
+                m.produced[partition.to_u64()].push(v)
+                m.delivered[partition.to_u64()].push(false)
+            }
+            .Err(e) => m.violate("produce failed: ${e.show()}")
+        }
+    }
+    m.note("produce p$partition x$count")
+}
+
+fn PairModel.deliver(mut m: PairModel, r: ConsumerRecord, who: str) {
+    let p = r.partition.to_u64()
+    if p >= m.produced.len() || r.offset < 0 || r.offset.to_u64() >= m.produced[p].len() {
+        m.violate("$who got a record nobody produced: p${r.partition}@${r.offset}")
+        return
+    }
+    if text(r.value) != m.produced[p][r.offset.to_u64()] {
+        m.violate("$who got p${r.partition}@${r.offset} as ${text(r.value)}")
+    }
+    m.delivered[p][r.offset.to_u64()] = true
+}
+
+/// No partition has two owners in the broker's current generation; committed offsets never go down
+/// and never pass what was processed.
+fn PairModel.check(mut m: PairModel, a: GroupConsumer, b: GroupConsumer) needs { MemoryControl } {
+    let current = MemoryControl.generation("pair")
+    if a.generation_id() == current && b.generation_id() == current {
+        for p in owned_partitions(a) {
+            if owned_partitions(b).contains(p) {
+                m.violate("p$p is owned by both members in generation $current")
+            }
+        }
+    }
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        let i = p.to_u64()
+        let c = MemoryControl.committed("pair", "t", p)
+        if c < m.committed[i] {
+            m.violate("p$p: the committed offset went down from ${m.committed[i]} to $c")
+        }
+        if c > m.marked[i] {
+            m.violate("p$p: committed $c, past what was processed (${m.marked[i]})")
+        }
+        m.committed[i] = c
+    }
+}
+
+/// A member's accepted offsets, as text.
+fn processed_key(g: GroupConsumer) -> str {
+    let parts: Vec<str> = []
+    for o in g.processed() {
+        parts.push("p${o.partition}@${o.offset}")
+    }
+    std.text.join(parts, ",")
+}
+
+/// Whether `g` has accepted progress it hasn't committed itself. (The broker's offsets can't tell: the
+/// other member may have committed past them since.)
+fn PairModel.has_new(m: PairModel, g: GroupConsumer, who: str) -> bool {
+    let key = processed_key(g)
+    let last = if who == "A" { m.last_a.clone() } else { m.last_b.clone() }
+    key != "" && key != last
+}
+
+/// After a commit said Committed: if there was progress to commit, the broker holds it, and the member
+/// was in the current generation.
+priv fn PairModel.judge_commit(mut m: PairModel, g: GroupConsumer, c: Commit, had_new: bool, stale: bool, who: str) needs { MemoryControl } {
+    if c != .Committed {
+        return
+    }
+    if who == "A" {
+        m.last_a = processed_key(g)
+    } else {
+        m.last_b = processed_key(g)
+    }
+    if !had_new {
+        return
+    }
+    if stale {
+        m.violate("$who committed new progress from generation ${g.generation_id()} after the group moved on")
+    }
+    for o in g.processed() {
+        let held = MemoryControl.committed("pair", o.topic, o.partition)
+        if held != o.offset {
+            m.violate("$who: commit said Committed, but p${o.partition} is committed at $held, not ${o.offset}")
+        }
+    }
+}
+
+/// A poll by one member, then the lease ends (`x`: done, a prefix, release) and goes back (`w`:
+/// commit, accept, retry).
+fn PairModel.lease(mut m: PairModel, mut g: GroupConsumer, s: PairStep, who: str) needs { Kafka, MemoryControl } {
+    let polled = try g.poll()
+    let lease = match move polled {
+        .Ok(l) => l
+        .Err(e) => {
+            m.note("$who poll failed: ${e.show()}")
+            return
+        }
+    }
+    let rejoined = if lease.rebalance is .Some(r) { " (rejoined: ${r.assigned.len()} assigned, ${r.revoked.len()} revoked)" } else { "" }
+    let n = lease.len()
+    for i in 0..n {
+        m.deliver(lease.records[i], who)
+    }
+    let count = match s.x {
+        0 => n
+        1 => if n == 0 { 0 } else { s.y % n + 1 }
+        _ => 0
+    }
+    if s.w < 2 {
+        for i in 0..count {
+            let r = lease.records[i]
+            if r.offset + 1 > m.marked[r.partition.to_u64()] {
+                m.marked[r.partition.to_u64()] = r.offset + 1
+            }
+        }
+    }
+    let p = if count == n { lease.done() } else if count == 0 { lease.release() } else { lease.done_through(count - 1) }
+    let head = "$who poll $n$rejoined, process $count"
+    match s.w {
+        0 => {
+            let had_new = count > 0 || m.has_new(g, who)
+            let stale = g.generation_id() != MemoryControl.generation("pair")
+            let r = try g.commit(p)
+            match r {
+                .Ok(c) => {
+                    m.note("$head, commit -> $c")
+                    m.judge_commit(g, c, had_new, stale, who)
+                }
+                .Err(e) => m.note("$head, commit failed: ${e.show()}")
+            }
+        }
+        1 => m.note("$head, accept -> ${g.accept(p)}")
+        _ => m.note("$head, retry -> ${g.retry(p)}")
+    }
+}
+
+/// One step on member `g` (named `who`). Kinds 0 to 6 are leases; 12 and 13 replace the member and
+/// are handled by the caller.
+fn PairModel.step(mut m: PairModel, mut g: GroupConsumer, s: PairStep, who: str) needs { Kafka, MemoryControl, std.sys.Clock } {
+    match s.kind {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => m.lease(mut g, s, who)
+        7 => {
+            let had_new = m.has_new(g, who)
+            let stale = g.generation_id() != MemoryControl.generation("pair")
+            let r = try g.commit_accepted()
+            match r {
+                .Ok(c) => {
+                    m.note("$who commit_accepted -> $c")
+                    m.judge_commit(g, c, had_new, stale, who)
+                }
+                .Err(e) => m.note("$who commit_accepted failed: ${e.show()}")
+            }
+        }
+        8 => {
+            let r = try g.tick()
+            match r {
+                .Ok(b) => m.note("$who tick -> $b")
+                .Err(e) => m.note("$who tick failed: ${e.show()}")
+            }
+        }
+        9 => {
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            m.note("advance 3 s")
+        }
+        10 => {
+            // Past the session timeout: whichever member the coordinator hears from next outlives the other.
+            std.sys.Clock.sleep(std.time.seconds(50))
+            m.note("advance 50 s")
+        }
+        _ => m.produce((s.x + s.y).to_i32() % TWO_MEMBER_PARTITIONS, s.y + 1)
+    }
+}
+
+/// Polls both members in turn, committing everything, until every record is committed and the two
+/// members split the partitions in one generation.
+fn PairModel.drain(mut m: PairModel, mut a: GroupConsumer, mut b: GroupConsumer) needs { Kafka, MemoryControl, std.sys.Clock } {
+    let all = PairStep { kind: 0, who: 0, x: 0, y: 0, w: 0 }
+    for round in 0..40 {
+        if m.settled(a, b) {
+            m.note("drain: settled after $round rounds")
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(3_001))
+        m.lease(mut a, all, "A")
+        m.lease(mut b, all, "B")
+        m.check(a, b)
+        if m.violation.is_some() {
+            return
+        }
+    } else {
+        m.violate("drain: not settled after 40 rounds: A owns ${owned_partitions(a)} at ${a.generation_id()}, B owns ${owned_partitions(b)} at ${b.generation_id()}, group at ${MemoryControl.generation("pair")}")
+    }
+    for p in 0..m.produced.len() {
+        for o in 0..m.produced[p].len() {
+            if !m.delivered[p][o] {
+                m.violate("p$p@$o (${m.produced[p][o]}) was never delivered")
+            }
+        }
+    }
+}
+
+fn PairModel.settled(m: PairModel, a: GroupConsumer, b: GroupConsumer) -> bool needs { MemoryControl } {
+    let current = MemoryControl.generation("pair")
+    if a.generation_id() != current || b.generation_id() != current {
+        return false
+    }
+    if owned_partitions(a).len() + owned_partitions(b).len() != TWO_MEMBER_PARTITIONS.to_u64() {
+        return false
+    }
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        if MemoryControl.committed("pair", "t", p) != m.produced[p.to_u64()].len().to_i64() {
+            return false
+        }
+    }
+    let _ = m
+    true
+}
+
+fn run_pair_model(steps: [PairStep]) -> PairModel needs { Kafka, MemoryControl, std.sys.Clock } {
+    let m = PairModel.new()
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        m.produce(p, 2)
+    }
+    let made_a = try GroupConsumer.new(two_member_config())
+    let a0 = match move made_a {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            return m
+        }
+    }
+    let made_b = try GroupConsumer.new(two_member_config())
+    let b0 = match move made_b {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            let _ = a0.close()
+            return m
+        }
+    }
+    loop (a: GroupConsumer = a0, b: GroupConsumer = b0, i: u64 = 0) {
+        if i == steps.len() || m.violation.is_some() {
+            if m.violation.is_none() {
+                m.drain(mut a, mut b)
+            }
+            let _ = a.close()
+            let _ = b.close()
+            break
+        }
+        let s = steps[i]
+        if s.kind >= 12 {
+            // The member leaves (close) and a new consumer takes its place.
+            let fresh = try GroupConsumer.new(two_member_config())
+            match move fresh {
+                .Ok(n) => {
+                    m.made += 1
+                    if s.who == 0 {
+                        m.note("A leaves, a new A starts")
+                        m.last_a = ""
+                        let _ = a.close()
+                        m.check(n, b)
+                        continue(n, b, i + 1)
+                    }
+                    m.note("B leaves, a new B starts")
+                    m.last_b = ""
+                    let _ = b.close()
+                    m.check(a, n)
+                    continue(a, n, i + 1)
+                }
+                .Err(e) => {
+                    m.violate("GroupConsumer.new failed: ${e.show()}")
+                    continue(a, b, i + 1)
+                }
+            }
+        }
+        if s.who == 0 {
+            m.step(mut a, s, "A")
+        } else {
+            m.step(mut b, s, "B")
+        }
+        m.check(a, b)
+        continue(a, b, i + 1)
+    }
+    m
+}
+
+fn pair_model_on_memory(steps: [PairStep]) -> PairModel needs { Network, MemoryControl, std.sys.Clock } {
+    MemoryControl.create_topic("t", TWO_MEMBER_PARTITIONS)
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_pair_model(steps) } }
+    match move ran {
+        .Ok(m) => m
+        .Err(e) => {
+            let m = PairModel.new()
+            m.violate("connecting failed: ${e.show()}")
+            m
+        }
+    }
+}
+
+test "model: two members hand partitions over without two owners, losing nothing" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 32_452_843 + 7, trials: TWO_MEMBER_TRIALS, name: "two-member model" }) { mut t =>
+        let steps = t.vec<PairStep>(TWO_MEMBER_STEPS) { mut t => draw_pair_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { pair_model_on_memory(steps) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}

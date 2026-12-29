@@ -8,8 +8,12 @@
 /// It is not a broker implementation. It speaks every API version this client does (or fewer, with
 /// `MemoryControl.offer_versions`, to act like an older broker), keeps
 /// record batches as the client wrote them, and runs consumer groups the simple way: JoinGroup
-/// completes at once, so the one real member is always the leader, and "ghost" members added with
-/// `MemoryControl.add_member` only exist to be assigned partitions. Transactions are coordinated
+/// completes at once, the first real member leads, and "ghost" members added with
+/// `MemoryControl.add_member` only exist to be assigned partitions. Several real members work too:
+/// a join counts the others in with what they last sent, they learn of the new generation from
+/// their next heartbeat and rejoin it, followers get their share once the leader has synced, and
+/// a member silent past its session timeout is removed when another one is heard from (see
+/// `MemState.join`). Transactions are coordinated
 /// like on a real broker (epochs and fencing, commit and abort markers, offsets that commit with the
 /// transaction, read_committed fetches up to the last stable offset), and so are idempotent
 /// sequence numbers (a retried batch is written once, a gap is `OUT_OF_ORDER_SEQUENCE_NUMBER`).
@@ -234,6 +238,11 @@ struct MemMember {
     /// The generation this member last joined.
     joined: i32 = -1
     assignment: Vec<u8> = []
+    /// The generation whose assignment (from the leader's SyncGroup) this member was given.
+    synced_at: i32 = -1
+    /// When the coordinator last heard from this member, and its session timeout, in clock ns.
+    seen_ns: u64 = 0
+    session_ns: u64 = 0
 }
 
 struct MemGroup {
@@ -245,6 +254,19 @@ struct MemGroup {
     committed: Vec<kafka.protocol.CommittedOffset> = []
     /// Member ids handed out with MEMBER_ID_REQUIRED, waiting for the member to join with them.
     pending: Vec<str> = []
+    /// Whether the leader has handed out the current generation's assignment.
+    synced: bool = false
+}
+
+/// The members that are clients, not ghosts.
+fn MemGroup.real_members(g: MemGroup) -> u64 {
+    let n: u64 = 0
+    for m in g.members {
+        if !m.ghost {
+            n += 1
+        }
+    }
+    n
 }
 
 @derive(Copy)
@@ -277,6 +299,8 @@ struct MemState {
     next_topic: u64 = 1
     /// Counts `Network.entropy` draws, which are deterministic.
     entropy_draws: u64 = 0
+    /// The clock when the request being served arrived.
+    now_ns: u64 = 0
     /// Links the broker closed; their requests fail.
     closed: Vec<u64> = []
     /// The versions the broker advertises and accepts.
@@ -321,7 +345,11 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
         let id = link.id
-        let outcome = state.with_mutex { s => s.serve(id, frame) }
+        let now = std.sys.Clock.now()
+        let outcome = state.with_mutex { s =>
+            s.now_ns = now
+            s.serve(id, frame)
+        }
         match move outcome {
             .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
             .Delayed { frame: reply, delay_ms } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply, delay_ms }) }
@@ -1108,6 +1136,7 @@ fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s
 /// JoinGroup completes at once: a new generation with every member, led by the first real one.
 fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.JoinGroupResponse {
     let fresh_id = "member-${s.next_member}"
+    s.heard_from(req.group_id, req.member_id)
     let g = s.take_group(req.group_id)
     if err == .Some(.MemberIdRequired) && req.member_id == "" {
         // As a broker from Kafka 2.2 on does: hand out the id and expect the member to join with it.
@@ -1125,22 +1154,37 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Opt
             break true
         }
     } else { false }
+    let own_synced = for m in g.members {
+        if m.member_id == req.member_id && !m.ghost {
+            break m.synced_at
+        }
+    } else { -1 }
     let handed_out = req.member_id != "" && g.pending.contains(req.member_id)
     g.pending.retain { id => id != req.member_id }
     let member_id = if req.member_id != "" && (known || handed_out) { req.member_id.clone() } else { fresh_id }
     let metadata: Vec<u8> = if req.protocols.is_empty() { [] } else { req.protocols[0].metadata.clone() }
     let protocol_name = if req.protocols.is_empty() { "" } else { req.protocols[0].name.clone() }
+    let session_ns: u64 = if req.session_timeout_ms > 0 { req.session_timeout_ms.to_u64() * 1_000_000 } else { 0 }
     if known {
         for m in mut g.members {
             if m.member_id == member_id {
                 m.metadata = metadata.clone()
+                m.session_ns = session_ns
             }
         }
     } else {
-        g.members.push(MemMember { member_id: member_id.clone(), group_instance_id: req.group_instance_id.clone(), metadata: metadata.clone() })
+        g.members.push(MemMember { member_id: member_id.clone(), group_instance_id: req.group_instance_id.clone(), metadata: metadata.clone(), seen_ns: s.now_ns, session_ns })
     }
-    g.generation += 1
-    g.rebalancing = false
+    // JoinGroup completes at once. With one real member every join starts a generation. With more,
+    // the coordinator acts as if the others rejoined right away with what they last sent: a known
+    // member that hasn't got the current generation's assignment yet joins that generation instead
+    // of starting another, so members rejoining one after the other settle on one generation.
+    let bump = g.real_members() < 2 || !known || g.rebalancing || own_synced == g.generation
+    if bump {
+        g.generation += 1
+        g.rebalancing = false
+        g.synced = false
+    }
     let leader = for m in g.members {
         if !m.ghost {
             break m.member_id.clone()
@@ -1150,7 +1194,9 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Opt
     let generation = g.generation
     let members: Vec<kafka.protocol.JoinGroupMember> = []
     for m in mut g.members {
-        m.joined = generation
+        if bump || m.member_id == member_id {
+            m.joined = generation
+        }
         if leader == member_id {
             members.push(kafka.protocol.JoinGroupMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), metadata: m.metadata.clone() })
         }
@@ -1163,26 +1209,56 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Opt
     r
 }
 
+/// The leader's SyncGroup hands out the generation's assignment. A follower that syncs before the
+/// leader has gets nothing for now; its next heartbeat tells it to rejoin and pick its share up.
 fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.SyncGroupResponse {
     let code = if err.is_some() { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, false) }
     if code.is_some() {
         return kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error: code, assignment: [] }
     }
     let g = s.take_group(req.group_id)
-    for a in req.assignments {
-        for m in mut g.members {
-            if m.member_id == a.member_id {
-                m.assignment = a.assignment.clone()
+    if req.member_id == g.leader {
+        for a in req.assignments {
+            for m in mut g.members {
+                if m.member_id == a.member_id {
+                    m.assignment = a.assignment.clone()
+                }
             }
         }
+        g.synced = true
     }
-    let mine = for m in g.members {
-        if m.member_id == req.member_id {
-            break m.assignment.clone()
-        }
-    } else { Vec.new() }
+    let generation = g.generation
+    let mine: Vec<u8> = if !g.synced { Vec.new() } else {
+        for m in mut g.members {
+            if m.member_id == req.member_id {
+                m.synced_at = generation
+                break m.assignment.clone()
+            }
+        } else { Vec.new() }
+    }
     s.put_group(g)
     kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error: .None, protocol_type: req.protocol_type.clone(), protocol_name: req.protocol_name.clone(), assignment: mine }
+}
+
+/// The coordinator heard from `member_id`. With more than one real member, members whose session timed
+/// out since they were last heard from are removed first, as a real coordinator does, and the group
+/// rebalances. (With one, sessions never time out here, so tests can move the clock freely.)
+fn MemState.heard_from(mut s: MemState, group_id: str, member_id: str) {
+    let g = s.take_group(group_id)
+    let now = s.now_ns
+    if g.real_members() >= 2 {
+        let before = g.members.len()
+        g.members.retain { m => m.ghost || m.member_id == member_id || m.session_ns == 0 || m.seen_ns + m.session_ns >= now }
+        if g.members.len() < before {
+            g.rebalancing = true
+        }
+    }
+    for m in mut g.members {
+        if m.member_id == member_id {
+            m.seen_ns = now
+        }
+    }
+    s.put_group(g)
 }
 
 /// A scripted UNKNOWN_MEMBER_ID or ILLEGAL_GENERATION makes the coordinator forget the member, so the
@@ -1198,18 +1274,32 @@ fn MemState.forget_refused(mut s: MemState, group_id: str, member_id: str, err: 
 }
 
 /// The error a member's request gets: unknown member, stale generation, or (for heartbeats) a rebalance.
+/// A member the coordinator counted into a newer generation (another member started it, and this one
+/// is taken to have rejoined) is told a rebalance is in progress, as in a real group completing its
+/// rebalance, so it rejoins with its id; its commits from the older generation are refused. With more
+/// than one real member, a heartbeat from a member that hasn't got its share of the current generation
+/// yet gets the same answer.
 fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str, generation_id: i32, report_rebalance: bool) -> Option<kafka.protocol.ErrorCode> {
+    s.heard_from(group_id, member_id)
     let g = s.take_group(group_id)
     let member = for m in g.members {
         if m.member_id == member_id && !m.ghost {
             break true
         }
     } else { false }
+    let synced_at = for m in g.members {
+        if m.member_id == member_id {
+            break m.synced_at
+        }
+    } else { -1 }
+    let several = g.real_members() >= 2
     let code = if !member {
         .Some(.UnknownMemberId)
     } else if generation_id != g.generation {
-        .Some(.IllegalGeneration)
+        if generation_id < g.generation { .Some(.RebalanceInProgress) } else { .Some(.IllegalGeneration) }
     } else if report_rebalance && g.rebalancing {
+        .Some(.RebalanceInProgress)
+    } else if report_rebalance && several && g.synced && synced_at != g.generation {
         .Some(.RebalanceInProgress)
     } else {
         .None
