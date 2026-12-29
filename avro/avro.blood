@@ -58,11 +58,57 @@ pub struct AvroAttrs {
     pub fallback: bool = false
 }
 
-@deriver(avro.derive_avro, attrs: avro.AvroAttrs, outputs: ["default", "const {T}_AVRO_DEFAULTS_FIT"], uses: [avro.internal.field_schema, avro.internal.field_schema_with, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol, avro.internal.defaults_fit])
+@deriver(avro.derive_avro, attrs: avro.AvroAttrs, outputs: ["default", "const {T}_AVRO_SCHEMA", "const {T}_AVRO_DEFAULTS_FIT"], uses: [avro.Schema, avro.internal.field_schema, avro.internal.field_schema_with, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol, avro.internal.defaults_fit, avro.internal.field_opts, avro.internal.write_field, avro.internal.read_field, avro.internal.put_index, avro.internal.get_index])
 pub trait Avro {
     fn avro_schema() -> Schema;
     fn to_avro(x: Self) -> Value;
     fn from_avro(v: Value) -> Self from {} fails { AvroError };
+    /// Appends `x`'s binary encoding to `out`, with the schema of `Self` refined by a field's
+    /// `opts`. Derived types and this package's own write the bytes straight from the value; a
+    /// hand-written impl may go through `to_avro` with `avro.write_via_value`.
+    fn write_avro(x: Self, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError };
+    /// Reads one value at `at` in `bytes`, written with the schema of `Self` refined by `opts`, and
+    /// moves `at` past it. Derived types and this package's own read straight from the bytes; a
+    /// hand-written impl may go through `from_avro` with `avro.read_via_value`.
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Self from {} fails { AvroError };
+}
+
+/// `write_avro` through `to_avro` and the generic writer, for a hand-written impl.
+pub fn write_via_value<T: Avro>(x: T, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+    let s = opts.applied(T.avro_schema())
+    write_node(s, s.root, T.to_avro(x), mut out, "")?
+}
+
+/// `read_avro` through the generic reader and `from_avro`, for a hand-written impl.
+pub fn read_via_value<T: Avro>(opts: FieldOpts, bytes: [u8], mut at: u64) -> T fails { AvroError } {
+    let s = opts.applied(T.avro_schema())
+    T.from_avro(read_node(s, s.root, bytes, mut at, 0)?)?
+}
+
+/// How a record field's `@avro.Avro(..)` refines the schema of its type: `precision` and `scale`
+/// for decimals (0 for the type's own), the `unit` of timestamps and times of day, and `null_last`
+/// for an `Option` whose default isn't null, written `[T, "null"]`. A type's own schema has none.
+@derive(Copy, Eq)
+pub struct FieldOpts {
+    pub precision: u32 = 0
+    pub scale: u32 = 0
+    pub unit: Option<Unit> = .None
+    pub null_last: bool = false
+}
+
+/// `s` refined by the options.
+pub fn FieldOpts.applied(o: FieldOpts, s: Schema) -> Schema {
+    let out = s.clone()
+    if o.precision > 0 { out = out.with_decimal(o.precision, o.scale) }
+    if o.unit is .Some { value: u } { out = out.with_unit(u) }
+    if o.null_last { out = null_last(out, "") }
+    out
+}
+
+/// The options for what's inside an `Option` or `Vec`: the same units and decimals, but the union
+/// order applies only to the field's own `Option`.
+priv fn FieldOpts.inner(o: FieldOpts) -> FieldOpts {
+    FieldOpts { precision: o.precision, scale: o.scale, unit: o.unit, null_last: false }
 }
 
 /// `bytes`: a `Vec<u8>` is an `array` of ints, like any other `Vec`.
@@ -83,6 +129,12 @@ impl Avro for bool {
             other => fail mismatch("boolean", other)
         }
     }
+    fn write_avro(x: bool, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        out.push_byte(if x { 1u8 } else { 0u8 })
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> bool fails { AvroError } {
+        get_bool(bytes, mut at)?
+    }
 }
 
 impl Avro for i32 {
@@ -93,6 +145,12 @@ impl Avro for i32 {
             .Int { value } => value
             other => fail mismatch("int", other)
         }
+    }
+    fn write_avro(x: i32, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        put_long(mut out, x.to_i64())
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> i32 fails { AvroError } {
+        get_int(bytes, mut at)?
     }
 }
 
@@ -106,6 +164,12 @@ impl Avro for i64 {
             other => fail mismatch("long", other)
         }
     }
+    fn write_avro(x: i64, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        put_long(mut out, x)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> i64 fails { AvroError } {
+        get_long(bytes, mut at)?
+    }
 }
 
 impl Avro for f32 {
@@ -118,6 +182,12 @@ impl Avro for f32 {
             .Long { value } => value.to_f32()
             other => fail mismatch("float", other)
         }
+    }
+    fn write_avro(x: f32, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        out.push_u32_le(std.f32.to_bits(x))
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> f32 fails { AvroError } {
+        get_float(bytes, mut at)?
     }
 }
 
@@ -133,6 +203,12 @@ impl Avro for f64 {
             other => fail mismatch("double", other)
         }
     }
+    fn write_avro(x: f64, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        out.push_u64_le(std.f64.to_bits(x))
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> f64 fails { AvroError } {
+        get_double(bytes, mut at)?
+    }
 }
 
 impl Avro for str {
@@ -147,6 +223,13 @@ impl Avro for str {
             other => fail mismatch("string", other)
         }
     }
+    fn write_avro(x: str, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let b: [u8] = x
+        put_bytes(mut out, b)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> str fails { AvroError } {
+        get_str(bytes, mut at)?
+    }
 }
 
 impl Avro for Bytes {
@@ -158,6 +241,12 @@ impl Avro for Bytes {
             .String { value } => Bytes { data: std.bytes.of_str(value) }
             other => fail mismatch("bytes", other)
         }
+    }
+    fn write_avro(x: Bytes, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        put_bytes(mut out, x.data)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Bytes fails { AvroError } {
+        Bytes { data: get_bytes(bytes, mut at)? }
     }
 }
 
@@ -174,6 +263,20 @@ impl<T: Avro> Avro for Option<T> {
             .Null => .None
             other => .Some(T.from_avro(other)?)
         }
+    }
+    fn write_avro(x: Option<T>, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        match x {
+            .Some(v) => {
+                out.push_byte(if opts.null_last { 0u8 } else { 2u8 })
+                T.write_avro(v, opts.inner(), mut out)?
+            }
+            .None => out.push_byte(if opts.null_last { 2u8 } else { 0u8 })
+        }
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Option<T> fails { AvroError } {
+        let i = get_long(bytes, mut at)?
+        if i != 0 && i != 1 { fail AvroError { reason: "$i is not a branch of a union of 2" } }
+        if (i == 0) == opts.null_last { .Some(T.read_avro(opts.inner(), bytes, mut at)?) } else { .None }
     }
 }
 
@@ -198,6 +301,30 @@ impl<T: Avro> Avro for Vec<T> {
             }
             other => fail mismatch("array", other)
         }
+    }
+    fn write_avro(x: Vec<T>, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        if x.len() > 0 {
+            put_long(mut out, x.len().to_i64())
+            let inner = opts.inner()
+            for i in 0u64..x.len() {
+                try { T.write_avro(x[i], inner, mut out)? } catch { e => fail AvroError { reason: "[$i]: ${e.reason}" } }
+            }
+        }
+        out.push_byte(0u8)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Vec<T> fails { AvroError } {
+        let out: Vec<T> = []
+        let inner = opts.inner()
+        loop {
+            let n = get_block(bytes, mut at)?
+            if n == 0 { break }
+            if n > bytes.len() - at + 1024 { fail AvroError { reason: "an array block of $n items doesn't fit the bytes left" } }
+            for _ in 0u64..n {
+                let i = out.len()
+                out.push(try { T.read_avro(inner, bytes, mut at)? } catch { e => fail AvroError { reason: "[$i]: ${e.reason}" } })
+            }
+        }
+        out
     }
 }
 
@@ -247,11 +374,11 @@ pub fn avro.internal.enum_schema(name: str, symbols: Vec<str>, fallback: str, al
     s.with_default_symbol(fallback) ?? s
 }
 
-/// Whether every default in `T`'s schema fits its type. A derived type evaluates this in a
-/// constant, `<T>_AVRO_DEFAULTS_FIT`, so a default that doesn't fit stops the build there; the
+/// Whether every default in a derived type's schema `s` fits its type. The type evaluates this in
+/// a constant, `<T>_AVRO_DEFAULTS_FIT`, so a default that doesn't fit stops the build there; the
 /// deriver has already checked the defaults of fields whose types it knows, with a clearer message.
-pub fn avro.internal.defaults_fit<T: Avro>() -> bool {
-    let fits = try { check_defaults(T.avro_schema(), .Strict)?; true } catch { AvroError { .. } => false }
+pub fn avro.internal.defaults_fit(s: Schema) -> bool {
+    let fits = try { check_defaults(s, .Strict)?; true } catch { AvroError { .. } => false }
     assert fits
     fits
 }
@@ -290,6 +417,20 @@ impl Avro for Decimal {
             other => fail mismatch("decimal", other)
         }
     }
+    fn write_avro(x: Decimal, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let precision: u32 = if opts.precision > 0 { opts.precision } else { 18 }
+        let scale: u32 = if opts.precision > 0 { opts.scale } else { 0 }
+        let n = rescale(x.unscaled, x.scale, scale)?
+        if digits(n) > precision { fail AvroError { reason: "${digits(n)} digits don't fit a precision of $precision" } }
+        put_bytes(mut out, twos_complement(n))
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Decimal fails { AvroError } {
+        let scale: u32 = if opts.precision > 0 { opts.scale } else { 0 }
+        let n = get_len(bytes, mut at)?
+        let unscaled = from_twos_complement(bytes[at..at + n])?
+        at += n
+        Decimal { unscaled, scale }
+    }
 }
 
 impl Avro for std.Uuid {
@@ -300,6 +441,15 @@ impl Avro for std.Uuid {
             .Uuid { value } => value
             other => fail mismatch("uuid", other)
         }
+    }
+    fn write_avro(x: std.Uuid, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let text = x.text()
+        let b: [u8] = text
+        put_bytes(mut out, b)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.Uuid fails { AvroError } {
+        let text = get_str(bytes, mut at)?
+        try { std.Uuid.parse(text)? } catch { std.Malformed { .. } => fail AvroError { reason: "$text isn't a uuid" } }
     }
 }
 
@@ -315,6 +465,16 @@ impl Avro for std.time.Date {
             other => fail mismatch("date", other)
         }
     }
+    fn write_avro(x: std.time.Date, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let days = std.time.days_from_civil(x)
+        if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail AvroError { reason: "$days days is out of range for a date" } }
+        put_long(mut out, days)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.time.Date fails { AvroError } {
+        let days = get_int(bytes, mut at)?.to_i64()
+        if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { fail AvroError { reason: "$days days is out of range" } }
+        std.time.civil_from_days(days)
+    }
 }
 
 /// `timestamp-millis` unless the field says `@avro.Avro(unit: "micros")` or `"nanos"`.
@@ -326,6 +486,12 @@ impl Avro for std.time.Timestamp {
             .Timestamp { value, unit, local: false } => std.time.Timestamp { ns: convert_unit(value, unit, .Nanos)? }
             other => fail mismatch("timestamp", other)
         }
+    }
+    fn write_avro(x: std.time.Timestamp, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        put_long(mut out, convert_unit(x.ns, .Nanos, opts.unit ?? .Millis)?)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.time.Timestamp fails { AvroError } {
+        std.time.Timestamp { ns: convert_unit(get_long(bytes, mut at)?, opts.unit ?? .Millis, .Nanos)? }
     }
 }
 
@@ -346,6 +512,15 @@ priv fn time_of_day(n: i64) -> std.time.TimeOfDay fails { AvroError } {
     std.time.TimeOfDay { hour: std.time.Hour(h), minute: std.time.Minute(m), second: std.time.Second(s), nano: std.time.Nano(nano) }
 }
 
+/// A time of day's unit: Avro has no nanosecond time of day, so those are micros.
+priv fn time_unit(opts: FieldOpts) -> Unit {
+    match opts.unit {
+        .Some(.Nanos) => .Micros
+        .Some(u) => u
+        .None => .Millis
+    }
+}
+
 /// `time-millis` unless the field says `@avro.Avro(unit: "micros")`.
 impl Avro for std.time.TimeOfDay {
     fn avro_schema() -> Schema { Schema.logical(.Time { unit: .Millis }, Schema.int()) }
@@ -355,6 +530,17 @@ impl Avro for std.time.TimeOfDay {
             .Time { value, unit } => time_of_day(convert_unit(value, unit, .Nanos)?)?
             other => fail mismatch("time", other)
         }
+    }
+    fn write_avro(x: std.time.TimeOfDay, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let unit = time_unit(opts)
+        let n = convert_unit(nanos_of_day(x), .Nanos, unit)?
+        if unit == .Millis && (n < 0 || n > std.i32.MAX.to_i64()) { fail AvroError { reason: "$n isn't a time of day in millis" } }
+        put_long(mut out, n)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.time.TimeOfDay fails { AvroError } {
+        let unit = time_unit(opts)
+        let n = if unit == .Millis { get_int(bytes, mut at)?.to_i64() } else { get_long(bytes, mut at)? }
+        time_of_day(convert_unit(n, unit, .Nanos)?)?
     }
 }
 
@@ -392,32 +578,22 @@ impl Avro for std.time.DateTime {
             other => fail mismatch("local timestamp", other)
         }
     }
+    fn write_avro(x: std.time.DateTime, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let .Timestamp { value, unit, .. } = std.time.DateTime.to_avro(x) else { return }
+        put_long(mut out, convert_unit(value, unit, opts.unit ?? .Millis)?)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.time.DateTime fails { AvroError } {
+        std.time.DateTime.from_avro(.Timestamp { value: get_long(bytes, mut at)?, unit: opts.unit ?? .Millis, local: true })?
+    }
 }
 
-/// A record field's schema with the field's `@avro.Avro(..)` applied: `precision`, `scale` and
-/// `unit` to the logical types in it (0 and "" for unset), `default` (JSON, "" for none) and
-/// `aliases`.
-pub fn avro.internal.field_schema_with<T: Avro>(name: str, precision: i64, scale: i64, unit: str, default: str, aliases: Vec<str>) -> NamedSchema {
+/// A record field's schema with the field's `@avro.Avro(..)` applied: `opts` (units, decimals and
+/// the union order), `default` (JSON, "" for none) and `aliases`.
+pub fn avro.internal.field_schema_with<T: Avro>(name: str, opts: FieldOpts, default: str, aliases: Vec<str>) -> NamedSchema {
     let f = avro.internal.field_schema<T>(name)
-    let schema = refined(f.schema, precision, scale, unit)
-    if default == "" {
-        return NamedSchema { name: f.name, schema, default: f.default, aliases: aliases.clone() }
-    }
-    NamedSchema { name: f.name, schema: null_last(schema, default), default: .Some(default.clone()), aliases: aliases.clone() }
-}
-
-/// `s` with a field's `precision`, `scale` and `unit` applied to its logical types.
-priv fn refined(s: Schema, precision: i64, scale: i64, unit: str) -> Schema {
-    let out = s.clone()
-    if precision > 0 {
-        out = out.with_decimal(precision.to_u32(), scale.to_u32())
-    }
-    match unit {
-        "millis" => out.with_unit(.Millis)
-        "micros" => out.with_unit(.Micros)
-        "nanos" => out.with_unit(.Nanos)
-        _ => out
-    }
+    let schema = opts.applied(f.schema)
+    let d: Option<str> = if default == "" { f.default } else { .Some(default.clone()) }
+    NamedSchema { name: f.name, schema, default: d, aliases: aliases.clone() }
 }
 
 /// An `Option` field's `["null", T]` as `[T, "null"]` when its default isn't null: before Avro 1.12

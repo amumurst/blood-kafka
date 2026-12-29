@@ -265,8 +265,37 @@ values, so `AvroKeyTopic<i64, V>` reads `"int"` keys too. `kafka_avro/permutatio
 
 `avro` also works without Kafka: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
 `Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, `avro.Value`
-for data without a Blood type, and `avro.read_as(reader, writer, bytes)` to resolve such data against another schema. Values go through `avro.Value` on the way to bytes, which costs an allocation per
-field. Writing straight from the type would be faster.
+for data without a Blood type, and `avro.read_as(reader, writer, bytes)` to resolve such data against another schema.
+
+### Speed: the direct path
+
+`encode` writes a derived type's bytes straight into the output (`Avro.write_avro`), and `decode` reads them
+straight into the type (`Avro.read_avro`) when the writer's schema is the type's own: the same types, names, fields
+and symbols in the same order (`avro.same_shape`; defaults and aliases don't count). Only data written with another
+schema goes through `avro.Value` and resolution. A derived type's schema is built once, while compiling, into a
+constant `<T>_AVRO_SCHEMA`, so `T.avro_schema()` costs nothing. `kafka.avro` writes records straight into the
+registry frame, and reads them directly whenever the schema behind the record's id is the reader's own.
+
+`blood bench -k avro` (`avro/bench_tests.blood`), on an `Order` with three lines, median per call (two runs on
+one laptop, so roughly):
+
+| | direct | through `avro.Value` |
+|---|---|---|
+| encode | 65 ns | 810 ns |
+| read the bytes into the type | 60 ns | 790 ns (`read` + `from_avro`) |
+| `decode` with the type's own schema as the writer's (compares the schemas first) | 170 ns | 1.7 µs (resolving) |
+
+Before, `encode` also built the schema on every call: about 2.3 µs. `avro/direct_tests.blood` checks on random
+values that both paths write the same bytes and read the same values, and the Java vectors run through the direct
+path.
+
+`write_avro` and `read_avro` are required: a trait default body trips a compiler fault in Blood 0.0.19
+(`inconsistent check input`). A hand-written impl that has no faster way can go through `to_avro` and `from_avro`:
+
+```blood
+fn write_avro(x: Money, opts: avro.FieldOpts, mut out: std.bytes.Bytes) fails { avro.AvroError } { avro.write_via_value(x, opts, mut out)? }
+fn read_avro(opts: avro.FieldOpts, bytes: [u8], mut at: u64) -> Money fails { avro.AvroError } { avro.read_via_value(opts, bytes, mut at)? }
+```
 
 ### `.avsc` files
 

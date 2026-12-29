@@ -17,6 +17,15 @@ pub fn frame(id: i32, body: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
+/// `x` framed with schema `id`, written straight into the frame with `T`'s own schema.
+priv fn framed<T: avro.Avro>(id: i32, x: T) -> Vec<u8> fails { avro.AvroError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_u32_be(id.to_u32())
+    T.write_avro(x, avro.FieldOpts {}, mut b)?
+    b.into_vec()
+}
+
 /// The schema id of framed `bytes`.
 pub fn frame_id(bytes: [u8]) -> i32 fails { avro.AvroError } {
     if bytes.len() < 5 {
@@ -41,15 +50,13 @@ pub fn AvroTopic.value_subject<K, V>(t: AvroTopic<K, V>) -> str {
 /// Registers `V`'s schema under the topic's value subject and returns a writer for it. Fails with
 /// `RegistryError.Rejected` if the schema isn't compatible with the subject's latest version.
 pub fn AvroTopic.writer<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>) -> AvroWriter<K, V> needs { Registry } fails { RegistryError } {
-    let schema = V.avro_schema()
-    let id = Registry.register(t.value_subject(), schema)?
-    AvroWriter { topic: t.name.clone(), schema, id }
+    let id = Registry.register(t.value_subject(), V.avro_schema())?
+    AvroWriter { topic: t.name.clone(), id }
 }
 
 /// Writes `V`s with a registered schema. Only `AvroTopic.writer` makes one.
 pub struct AvroWriter<K, V> {
     pub topic: str
-    priv schema: avro.Schema
     priv id: i32
 }
 
@@ -59,7 +66,7 @@ pub fn AvroWriter.schema_id<K, V>(w: AvroWriter<K, V>) -> i32 {
 }
 
 priv fn AvroWriter.value<K, V: avro.Avro>(w: AvroWriter<K, V>, value: V) -> Vec<u8> fails { avro.AvroError } {
-    frame(w.id, avro.write(w.schema, V.to_avro(value))?)
+    framed(w.id, value)?
 }
 
 /// A record with `key` and `value`. Fails only if a hand-written `avro.Avro` gives a value that
@@ -144,19 +151,15 @@ pub fn AvroKeyTopic.value_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
 
 /// Registers `K`'s and `V`'s schemas and returns a writer for them.
 pub fn AvroKeyTopic.writer<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>) -> AvroKeyWriter<K, V> needs { Registry } fails { RegistryError } {
-    let key_schema = K.avro_schema()
-    let key_id = Registry.register(t.key_subject(), key_schema)?
-    let value_schema = V.avro_schema()
-    let value_id = Registry.register(t.value_subject(), value_schema)?
-    AvroKeyWriter { topic: t.name.clone(), key_schema, key_id, value_schema, value_id }
+    let key_id = Registry.register(t.key_subject(), K.avro_schema())?
+    let value_id = Registry.register(t.value_subject(), V.avro_schema())?
+    AvroKeyWriter { topic: t.name.clone(), key_id, value_id }
 }
 
 /// Writes Avro keys and values with registered schemas. Only `AvroKeyTopic.writer` makes one.
 pub struct AvroKeyWriter<K, V> {
     pub topic: str
-    priv key_schema: avro.Schema
     priv key_id: i32
-    priv value_schema: avro.Schema
     priv value_id: i32
 }
 
@@ -169,19 +172,19 @@ pub fn AvroKeyWriter.value_schema_id<K, V>(w: AvroKeyWriter<K, V>) -> i32 {
 }
 
 priv fn AvroKeyWriter.key<K: avro.Avro, V>(w: AvroKeyWriter<K, V>, key: K) -> Vec<u8> fails { avro.AvroError } {
-    frame(w.key_id, avro.write(w.key_schema, K.to_avro(key))?)
+    framed(w.key_id, key)?
 }
 
 /// A record with `key` and `value`. Fails only for a hand-written `avro.Avro` whose value doesn't
 /// fit its own schema.
 pub fn AvroKeyWriter.record<K: avro.Avro, V: avro.Avro>(w: AvroKeyWriter<K, V>, key: K, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
     let k = w.key(key)?
-    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(frame(w.value_id, avro.write(w.value_schema, V.to_avro(value))?)) }
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(framed(w.value_id, value)?) }
 }
 
 /// A record without a key.
 pub fn AvroKeyWriter.unkeyed<K, V: avro.Avro>(w: AvroKeyWriter<K, V>, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
-    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(frame(w.value_id, avro.write(w.value_schema, V.to_avro(value))?)) }
+    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(framed(w.value_id, value)?) }
 }
 
 /// A record with `key` and no value: on a compacted topic, it deletes the key.

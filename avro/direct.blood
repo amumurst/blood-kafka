@@ -1,0 +1,114 @@
+/// The direct path: a type writes its binary encoding straight into the output and reads straight
+/// from the bytes, without building an `avro.Value` in between. It applies whenever the bytes are
+/// written with the type's own schema; data written with another schema goes through `read_as`,
+/// which resolves it against the type's schema first.
+namespace avro
+
+priv fn get_bool(bytes: [u8], mut at: u64) -> bool fails { AvroError } {
+    if at >= bytes.len() { fail truncated("a boolean") }
+    let b = bytes[at]
+    at += 1
+    match b {
+        0 => false
+        1 => true
+        _ => fail AvroError { reason: "a boolean is 0 or 1, not $b" }
+    }
+}
+
+priv fn get_float(bytes: [u8], mut at: u64) -> f32 fails { AvroError } {
+    if bytes.len() - at < 4 { fail truncated("a float") }
+    let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+    at += 4
+    v
+}
+
+priv fn get_double(bytes: [u8], mut at: u64) -> f64 fails { AvroError } {
+    if bytes.len() - at < 8 { fail truncated("a double") }
+    let v = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+    at += 8
+    v
+}
+
+priv fn get_str(bytes: [u8], mut at: u64) -> str fails { AvroError } {
+    let n = get_len(bytes, mut at)?
+    let text = try { std.bytes.to_str(bytes[at..at + n])? } catch {
+        std.Malformed { .. } => fail AvroError { reason: "a string isn't UTF-8" }
+    }
+    at += n
+    text
+}
+
+/// The options for a field from its `@avro.Avro(..)`: `unit` is 0 for none, then 1, 2, 3 for
+/// millis, micros and nanos; `null_last` when an `Option` field's default isn't null.
+pub fn avro.internal.field_opts(precision: i64, scale: i64, unit: i64, null_last: bool) -> FieldOpts {
+    let u: Option<Unit> = match unit {
+        1 => .Some(.Millis)
+        2 => .Some(.Micros)
+        3 => .Some(.Nanos)
+        _ => .None
+    }
+    FieldOpts { precision: precision.to_u32(), scale: scale.to_u32(), unit: u, null_last }
+}
+
+/// Field `name`, `x`, of a record being written; a failure says which field.
+pub fn avro.internal.write_field<T: Avro>(name: str, x: T, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+    try { T.write_avro(x, opts, mut out)? } catch { e => fail AvroError { reason: "$name: ${e.reason}" } }
+}
+
+/// Field `name` of a record being read; a failure says which field.
+pub fn avro.internal.read_field<T: Avro>(name: str, opts: FieldOpts, bytes: [u8], mut at: u64) -> T fails { AvroError } {
+    try { T.read_avro(opts, bytes, mut at)? } catch { e => fail AvroError { reason: "$name: ${e.reason}" } }
+}
+
+/// An enum's symbol index.
+pub fn avro.internal.put_index(i: u64, mut out: std.bytes.Bytes) {
+    put_long(mut out, i.to_i64())
+}
+
+/// An enum's symbol index, which must be below `count`.
+pub fn avro.internal.get_index(name: str, count: u64, bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+    let i = get_long(bytes, mut at)?
+    if i < 0 || i.to_u64() >= count {
+        fail AvroError { reason: "$i is not a symbol index of $name" }
+    }
+    i.to_u64()
+}
+
+/// Whether bytes written with `writer` read as `reader` byte for byte: the same types, names,
+/// fields and symbols in the same order, so resolving would change nothing. Defaults and aliases
+/// don't count; they only matter when the two differ.
+pub fn same_shape(reader: Schema, writer: Schema) -> bool {
+    let seen: Vec<(u64, u64)> = []
+    shape_eq(reader, reader.root, writer, writer.root, mut seen)
+}
+
+priv fn shape_eq(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>) -> bool {
+    for p in seen {
+        if p.0 == ra && p.1 == wa { return true }
+    }
+    match (r.nodes[ra], w.nodes[wa]) {
+        (.Null, .Null) | (.Boolean, .Boolean) | (.Int, .Int) | (.Long, .Long) | (.Float, .Float) | (.Double, .Double) => true
+        (.Bytes, .Bytes) | (.String, .String) => true
+        (.Array { items: a }, .Array { items: b }) => shape_eq(r, a, w, b, mut seen)
+        (.Map { values: a }, .Map { values: b }) => shape_eq(r, a, w, b, mut seen)
+        (.Logical { kind: a, base: ab }, .Logical { kind: b, base: bb }) => a == b && shape_eq(r, ab, w, bb, mut seen)
+        (.Fixed { name: a, size: asz, .. }, .Fixed { name: b, size: bsz, .. }) => a == b && asz == bsz
+        (.Enum { name: a, symbols: asy, .. }, .Enum { name: b, symbols: bsy, .. }) => a == b && asy == bsy
+        (.Union { branches: a }, .Union { branches: b }) => {
+            if a.len() != b.len() { return false }
+            for i in 0u64..a.len() {
+                if !shape_eq(r, a[i], w, b[i], mut seen) { return false }
+            }
+            true
+        }
+        (.Record { name: a, fields: af, .. }, .Record { name: b, fields: bf, .. }) => {
+            if a != b || af.len() != bf.len() { return false }
+            seen.push((ra, wa))
+            for i in 0u64..af.len() {
+                if af[i].name != bf[i].name || !shape_eq(r, af[i].node, w, bf[i].node, mut seen) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}

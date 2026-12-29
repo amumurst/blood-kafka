@@ -1,0 +1,161 @@
+// The direct path (write_avro / read_avro) against the Value path (to_avro + write, read +
+// from_avro): the same bytes and the same values. The Java vectors in the other tests go through
+// the direct path too, since encode and decode take it.
+namespace avro
+
+/// Mostly decimals that fit a precision of 9 at scale 2; one in ten has more digits or a scale
+/// that would round, which both paths must refuse.
+priv fn random_decimal(mut t: std.Tape) -> Decimal {
+    if t.pick(10) == 0 {
+        return Decimal { unscaled: t.int_span(-99_999_999_999, 99_999_999_999), scale: t.uint_span(0, 4).to_u32() }
+    }
+    Decimal { unscaled: t.int_span(-9_999_999, 9_999_999), scale: t.uint_span(0, 2).to_u32() }
+}
+
+priv fn random_purchase(mut t: std.Tape) -> Purchase {
+    let n_tags = t.uint_span(0, 4)
+    let tags: Vec<i32> = []
+    for _ in 0u64..n_tags { tags.push(t.draw<i32>()) }
+    Purchase {
+        id: t.draw<i64>()
+        customer: t.utf8(12)
+        status: if t.bool() { .Placed } else { .Shipped }
+        n_int: t.draw<i32>()
+        n_long: t.draw<i64>()
+        n_float: t.draw<f32>()
+        n_double: t.draw<f64>()
+        flag: t.bool()
+        label: t.ascii(8)
+        raw: Bytes { data: t.bytes(8) }
+        tags
+        line: LineV2 { sku: t.utf8(6), quantity: t.draw<i32>(), unit: t.ascii(3) }
+        maybe: if t.bool() { .Some(t.utf8(5)) } else { .None }
+        pick: if t.bool() { .Some(t.utf8(5)) } else { .None }
+        day: std.time.civil_from_days(t.int_span(-200_000, 200_000))
+        at: std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000, 4_000_000_000_000_000_000) }
+        price: random_decimal(mut t)
+        uid: std.Uuid { hi: t.draw<u64>(), lo: t.draw<u64>() }
+        kind: if t.bool() { .A } else { .B }
+    }
+}
+
+priv fn random_event(mut t: std.Tape) -> Event fails { AvroError } {
+    Event {
+        day: std.time.civil_from_days(t.int_span(-200_000, 200_000))
+        at: std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000, 4_000_000_000_000_000_000) }
+        at_us: std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000, 4_000_000_000_000_000_000) }
+        local: std.time.utc(std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000, 4_000_000_000_000_000_000) })
+        clock: time_of_day(t.int_span(0, NANOS_PER_DAY - 1))?
+        clock_us: time_of_day(t.int_span(0, NANOS_PER_DAY - 1))?
+        id: std.Uuid { hi: t.draw<u64>(), lo: t.draw<u64>() }
+        price: random_decimal(mut t)
+    }
+}
+
+priv fn value_path_read<T: Avro>(s: Schema, bytes: [u8]) -> T fails { AvroError } {
+    T.from_avro(read(s, bytes)?)?
+}
+
+/// Both paths write `x` the same, or both refuse it; and both read the bytes back to values that
+/// write those bytes again.
+priv fn paths_agree<T: Avro>(x: T) -> bool {
+    let s = T.avro_schema()
+    let direct = try encode(x)
+    let via_value = try write(s, T.to_avro(x))
+    match (direct, via_value) {
+        (.Ok(a), .Ok(b)) => {
+            if a != b { return false }
+            let fast = try decode_own<T>(a)
+            let slow = try value_path_read<T>(s, a)
+            match (fast, slow) {
+                (.Ok(f), .Ok(g)) => (encode(f) ?? []) == a && (encode(g) ?? []) == a
+                _ => false
+            }
+        }
+        (.Err(_), .Err(_)) => true
+        _ => false
+    }
+}
+
+test "direct path: random records write the bytes the Value path writes, and read back the same" {
+    verify.property(verify.TrialOptions { seed: 2026, trials: 500 }) { mut t =>
+        paths_agree(random_purchase(mut t))
+    }
+    verify.property(verify.TrialOptions { seed: 1229, trials: 500 }) { mut t =>
+        let e = try random_event(mut t)
+        match e {
+            .Ok(ev) => paths_agree(ev)
+            .Err(_) => true
+        }
+    }
+}
+
+test "direct path: decode takes it for the type's own schema, and resolves any other" {
+    let o = Order { id: 7, customer: "c-1", status: .Shipped, lines: [Line { sku: "a", quantity: 2 }], note: .Some("x") }
+    let bytes = encode(o)?
+    assert same_shape(Order.avro_schema(), Schema.parse(Order.avro_schema().json())?)
+    assert !same_shape(Order.avro_schema(), OrderV1.avro_schema())
+    assert decode<Order>(Schema.parse(Order.avro_schema().json())?, bytes)?.note == .Some("x")
+    // Trailing and truncated bytes fail on the direct path as on the other.
+    let extra = bytes.clone()
+    extra.push(0)
+    let r = try { let _ = decode<Order>(Order.avro_schema(), extra)?; "" } catch { e => e.reason }
+    assert r == "1 bytes left over after the value"
+    for n in 0u64..bytes.len() {
+        let cut = try { let _ = decode<Order>(Order.avro_schema(), bytes[0..n])?; "" } catch { e => e.reason }
+        assert cut != ""
+    }
+}
+
+test "direct path: an Option field with a non-null default is written [T, \"null\"]" {
+    let p = Purchase { id: 1, customer: "c", status: .Placed, n_int: 0, n_long: 0, n_float: 0.0, n_double: 0.0, flag: false, label: "", raw: Bytes { data: [] }, tags: [], line: LineV2 { sku: "", quantity: 0, unit: "" }, maybe: .None, pick: .None, day: std.time.civil_from_days(0), at: std.time.Timestamp { ns: 0 }, price: Decimal { unscaled: 0, scale: 2 }, uid: std.Uuid { hi: 0, lo: 0 }, kind: .A }
+    assert paths_agree(p)
+    let none = encode(p)?
+    p.pick = .Some("z")
+    assert paths_agree(p)
+    assert encode(p)?.len() == none.len() + 2
+}
+
+/// A hand-written impl, through the Value path.
+@derive(Copy)
+pub struct Cents {
+    pub n: i64
+}
+
+impl Avro for Cents {
+    fn avro_schema() -> Schema { Schema.long() }
+    fn to_avro(x: Cents) -> Value { .Long { value: x.n } }
+    fn from_avro(v: Value) -> Cents fails { AvroError } {
+        match v {
+            .Long { value } => Cents { n: value }
+            other => fail AvroError { reason: "expected long, got ${other.kind()}" }
+        }
+    }
+    fn write_avro(x: Cents, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } { write_via_value(x, opts, mut out)? }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Cents fails { AvroError } { read_via_value(opts, bytes, mut at)? }
+}
+
+@derive(avro.Avro)
+pub struct Till {
+    pub id: i64
+    @avro.Avro(default: "5")
+    pub total: Cents
+    @avro.Avro(default: "7")
+    pub tip: Option<Cents>
+}
+
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "avro.Till")
+pub struct TillV1 {
+    pub id: i64
+}
+
+test "direct path: a hand-written impl inside a derived type, with defaults the deriver can't see" {
+    assert Till.avro_schema().json() == "{\"name\":\"avro.Till\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"total\",\"type\":\"long\",\"default\":5},{\"name\":\"tip\",\"type\":[\"long\",\"null\"],\"default\":7}]}"
+    assert paths_agree(Till { id: 1, total: Cents { n: 250 }, tip: .Some(Cents { n: 30 }) })
+    assert paths_agree(Till { id: 1, total: Cents { n: 250 }, tip: .None })
+    let old = decode<Till>(TillV1.avro_schema(), encode(TillV1 { id: 3 })?)?
+    assert old.id == 3 && old.total.n == 5
+    let .Some(tip) = old.tip else { assert false; return }
+    assert tip.n == 7
+}

@@ -1,0 +1,82 @@
+// `blood bench -k avro`: the direct path against the Value path, on an order with three lines
+// and on the wide `Purchase`.
+namespace avro
+
+priv fn bench_order() -> Order {
+    Order { id: 12345, customer: "customer-42", status: .Shipped, lines: [Line { sku: "sku-1", quantity: 2 }, Line { sku: "sku-2", quantity: 1 }, Line { sku: "sku-3", quantity: 7 }], note: .Some("leave at the door") }
+}
+
+pub fn bench_avro_encode_order_direct(mut b: std.perf.Bencher) -> u64 {
+    let o = bench_order()
+    let n: u64 = 0
+    while b.step() {
+        n += (encode(o) ?? []).len()
+    }
+    n
+}
+
+pub fn bench_avro_encode_order_value(mut b: std.perf.Bencher) -> u64 {
+    let o = bench_order()
+    let n: u64 = 0
+    while b.step() {
+        n += (write(Order.avro_schema(), Order.to_avro(o)) ?? []).len()
+    }
+    n
+}
+
+pub fn bench_avro_decode_order_direct(mut b: std.perf.Bencher) -> u64 {
+    let bytes = encode(bench_order()) ?? []
+    let n: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        let o = try Order.read_avro(FieldOpts {}, bytes, mut at)
+        if o is .Ok { value } { n += value.lines.len() }
+    }
+    n
+}
+
+pub fn bench_avro_decode_order_value(mut b: std.perf.Bencher) -> u64 {
+    let bytes = encode(bench_order()) ?? []
+    let s = Order.avro_schema()
+    let n: u64 = 0
+    while b.step() {
+        let o = try value_path_read<Order>(s, bytes)
+        if o is .Ok { value } { n += value.lines.len() }
+    }
+    n
+}
+
+/// `decode` with the type's own schema as the writer: builds the type's schema and compares it
+/// with the writer's on every call, then reads directly.
+pub fn bench_avro_decode_order_full(mut b: std.perf.Bencher) -> u64 {
+    let bytes = encode(bench_order()) ?? []
+    let s = Order.avro_schema()
+    let n: u64 = 0
+    while b.step() {
+        let o = try decode<Order>(s, bytes)
+        if o is .Ok { value } { n += value.lines.len() }
+    }
+    n
+}
+
+/// `decode` without the direct path: the generic resolving reader and `from_avro`.
+pub fn bench_avro_decode_order_resolving(mut b: std.perf.Bencher) -> u64 {
+    let bytes = encode(bench_order()) ?? []
+    let s = Order.avro_schema()
+    let n: u64 = 0
+    while b.step() {
+        let o = try resolving_read<Order>(s, bytes)
+        if o is .Ok { value } { n += value.lines.len() }
+    }
+    n
+}
+
+priv fn resolving_read<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
+    T.from_avro(read_as(T.avro_schema(), writer, bytes)?)?
+}
+
+pub fn bench_avro_schema_of_derived_type(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n += Order.avro_schema().root() }
+    n
+}

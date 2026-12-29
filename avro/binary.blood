@@ -2,15 +2,30 @@
 /// they were written with (the writer's schema), and only then turned into a Blood type.
 namespace avro
 
-/// `x` as Avro binary, with `T`'s own schema.
+/// `x` as Avro binary, with `T`'s own schema, written straight from the value.
 pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { AvroError } {
-    write(T.avro_schema(), T.to_avro(x))?
+    let out = std.bytes.Bytes.new()
+    T.write_avro(x, FieldOpts {}, mut out)?
+    out.into_vec()
 }
 
-/// Bytes written with schema `writer`, read as a `T`: resolved against `T`'s schema first, so
-/// fields are matched by name or alias and those the writer didn't have read as their defaults.
+/// Bytes written with schema `writer`, read as a `T`. When `writer` is `T`'s own schema (see
+/// `same_shape`), straight from the bytes; otherwise resolved against `T`'s schema first, so fields
+/// are matched by name or alias and those the writer didn't have read as their defaults.
 pub fn decode<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
-    T.from_avro(read_as(T.avro_schema(), writer, bytes)?)?
+    let reader = T.avro_schema()
+    if same_shape(reader, writer) { return decode_own<T>(bytes)? }
+    T.from_avro(read_as(reader, writer, bytes)?)?
+}
+
+/// Bytes written with `T`'s own schema, read straight into a `T`.
+priv fn decode_own<T: Avro>(bytes: [u8]) -> T fails { AvroError } {
+    let at: u64 = 0
+    let v = T.read_avro(FieldOpts {}, bytes, mut at)?
+    if at != bytes.len() {
+        fail AvroError { reason: "${bytes.len() - at} bytes left over after the value" }
+    }
+    v
 }
 
 /// `v` as Avro binary with schema `s`; fails if `v` doesn't fit `s`.
