@@ -53,6 +53,9 @@ jobs:
             blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
             blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
+      - name: blood pkg fetch
+        run: blood pkg fetch
+
       - name: blood check
         run: blood check
 
