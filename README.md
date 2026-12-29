@@ -695,7 +695,7 @@ So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactio
 
 The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
 provides it next to the host services: `provide { std.sys.Host, Network.Live } { ... }`. Tests can provide
-`Network.Memory` instead, an in-process single-node broker. With it and the std test clock, client code runs
+`Network.Memory` instead, an in-process broker (one node unless a test adds more). With it and the std test clock, client code runs
 without sockets or containers, deterministically:
 
 ```blood
@@ -713,23 +713,36 @@ test "a rebalance during a lease is seen, and the commit still lands" {
 ```
 
 `MemoryControl` scripts what's hard to provoke on a real cluster:
-- `drop_next(api)` drops the connection on the next request for that API.
+- `drop_next(api)` drops the connection on the next request for that API, before it is applied.
+- `drop_reply_next(api)` applies the next one, then drops the connection: the write happened but the reply was
+  lost, the case idempotence exists for.
 - `error_next(api, code)` answers the next one with an error code.
+- `delay_next(api, by)` applies and answers the next one, but the reply takes `by` of `std.sys.Clock` time.
+  Under `std.sys.Clock.Test` the wait is instant and moves the test clock; past the client's request timeout
+  the client sees a timeout (and the write still happened).
+- `fault_after(api, skip, fault)` hits a later request: `skip` requests for that API pass untouched first.
+  `fault` is a `MemoryFault` (`.Drop`, `.DropReply`, `.Error { code }`, `.Delay { ms }`). Faults for one API
+  queue up in the order scripted and each fires once; `pending_faults()` counts those not fired yet.
+- `add_node()` adds a node (node `n` listens on `memory_port(n)`); `move_leader(topic, partition, node)` and
+  `move_coordinator(group_or_transactional_id, node)` move work to it. Metadata and FindCoordinator show the
+  moves, and the old node answers `NOT_LEADER_OR_FOLLOWER` or `NOT_COORDINATOR`, as a real cluster does.
 - `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
 - `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it
   and fences the producer.
 
-It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`, and
-`version_used` (the version of an API's last request). The memory broker negotiates like a real one. By default
+It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`, `batch_count`,
+`end_offset`, `leader_of`, `coordinator_of`, and `version_used` (the version of an API's last request). The memory broker negotiates like a real one. By default
 it offers every version this client speaks (`memory_versions()`). `offer_versions(ranges)` narrows that, e.g.
 `offer_versions(oldest_versions())` acts like Kafka 2.1 (see `kafka/memory/versions_tests.blood`). It covers
 producing, fetching, offsets, consumer groups and transactions (fencing, commit and abort markers, offsets
-committed with the transaction, read_committed fetches), and CreateTopics and DeleteTopics, but not
-sequence-number checks. See `kafka/memory/broker_tests.blood`.
+committed with the transaction, read_committed fetches), idempotent sequence numbers (a retried batch with the
+same producer id, epoch and sequence is answered with its first offset and not written again; a gap, or a new
+epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), and CreateTopics and DeleteTopics. See
+`kafka/memory/broker_tests.blood` and `kafka/memory/faults_tests.blood`.
 
 Admin requests get real answers, so `create_topics`, `validate_topics` and `delete_topics` work in tests:
-`TOPIC_ALREADY_EXISTS`, `INVALID_PARTITIONS`, `INVALID_REPLICATION_FACTOR` (it has one broker, so one replica
-at most), `INVALID_TOPIC_EXCEPTION` for bad names, and `-1` for the defaults (one partition, one replica).
+`TOPIC_ALREADY_EXISTS`, `INVALID_PARTITIONS`, `INVALID_REPLICATION_FACTOR` (one replica per node at
+most), `INVALID_TOPIC_EXCEPTION` for bad names, and `-1` for the defaults (one partition, one replica).
 Validating checks the same without creating anything. Deleting drops the records and the groups' committed
 offsets, and metadata no longer lists the topic. See `kafka/client/admin_tests.blood`.
 

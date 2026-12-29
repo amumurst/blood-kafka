@@ -1,8 +1,9 @@
-/// An in-process, single-node Kafka broker behind the `Network` service, for tests:
+/// An in-process Kafka cluster behind the `Network` service, for tests:
 /// `provide { Network.Memory, std.sys.Clock.Test, std.sys.Random.Live } { ... }` runs client code
 /// against it with no sockets, no containers and no waiting. `MemoryControl` creates topics and scripts
-/// what's hard to provoke on a real cluster: dropped connections, error codes, other members joining the
-/// group, members expiring.
+/// what's hard to provoke on a real cluster: dropped connections, lost replies, slow replies, error
+/// codes, leaders and coordinators moving between nodes, other members joining the group, members
+/// expiring.
 ///
 /// It is not a broker implementation. It speaks every API version this client does (or fewer, with
 /// `MemoryControl.offer_versions`, to act like an older broker), keeps
@@ -10,24 +11,63 @@
 /// completes at once, so the one real member is always the leader, and "ghost" members added with
 /// `MemoryControl.add_member` only exist to be assigned partitions. Transactions are coordinated
 /// like on a real broker (epochs and fencing, commit and abort markers, offsets that commit with the
-/// transaction, read_committed fetches up to the last stable offset), but sequence numbers aren't
-/// checked. CreateTopics and DeleteTopics are answered as a one-broker cluster would.
+/// transaction, read_committed fetches up to the last stable offset), and so are idempotent
+/// sequence numbers (a retried batch is written once, a gap is `OUT_OF_ORDER_SEQUENCE_NUMBER`).
+/// CreateTopics and DeleteTopics are answered as a cluster of its size would.
+///
+/// It starts with one node, `MEMORY_NODE`. `MemoryControl.add_node` adds more; each node is
+/// `MEMORY_HOST` on its own port, and a request sent to a node that doesn't lead the partition or
+/// coordinate the group or transactional id is refused (`NOT_LEADER_OR_FOLLOWER`, `NOT_COORDINATOR`),
+/// as on a real cluster.
 namespace kafka
 
-/// The memory broker's node id, host and port.
+/// The memory broker's first node: its id, host and port. Node `n` listens on `MEMORY_PORT + n - 1`.
 pub const MEMORY_NODE: i32 = 1
 pub const MEMORY_HOST: str = "memory"
 pub const MEMORY_PORT: u16 = 9092
 
+/// The port memory node `node` listens on.
+pub fn memory_port(node: i32) -> u16 {
+    (MEMORY_PORT.to_i32() + node - MEMORY_NODE).to_u16()
+}
+
+/// What a scripted fault does to the request it hits.
+@derive(Copy, Eq)
+pub enum MemoryFault {
+    /// Close the connection before the request is applied: nothing happened.
+    Drop
+    /// Apply the request, then close the connection: the write happened but the reply is lost.
+    DropReply
+    /// Answer with this error code (for every topic or partition in the request) without applying it.
+    Error { code: i16 }
+    /// Apply the request and answer, but the reply takes `ms` of `std.sys.Clock` time to arrive. Past
+    /// the client's request timeout the client sees a timeout and the reply is lost.
+    Delay { ms: u64 }
+}
+
 /// Scripts the memory broker. Only meaningful under `provide { Network.Memory }`.
+///
+/// Faults for one API queue up in the order they are scripted, and each fires once. A fault's `skip`
+/// counts the requests for that API that pass untouched before it fires, once the faults ahead of it
+/// in the queue have fired.
 pub service MemoryControl {
     fn create_topic(name: str, partitions: i32);
     /// The next request for `api_key` closes its connection instead of being answered.
     fn drop_next(api_key: i16);
+    /// The next request for `api_key` is applied, then its connection is closed: the reply is lost.
+    fn drop_reply_next(api_key: i16);
     /// The next request for `api_key` is answered with `error_code` (for every topic or partition in
     /// it). Supported for Metadata, FindCoordinator, JoinGroup, SyncGroup, Heartbeat, OffsetCommit,
     /// OffsetFetch, ListOffsets, Fetch, Produce, CreateTopics, DeleteTopics and the transaction APIs.
     fn error_next(api_key: i16, error_code: i16);
+    /// The next request for `api_key` is applied and answered, but the reply takes `by` (of
+    /// `std.sys.Clock` time) to arrive. Longer than the client's request timeout, and the client
+    /// times out.
+    fn delay_next(api_key: i16, by: std.time.Duration);
+    /// `fault` hits a later request for `api_key`: `skip` requests pass untouched first.
+    fn fault_after(api_key: i16, skip: u64, fault: MemoryFault);
+    /// Faults scripted and not fired yet.
+    fn pending_faults() -> u64;
     /// A member that only exists to be assigned partitions. Starts a rebalance.
     fn add_member(group_id: str, member_id: str, topics: Vec<str>);
     /// Starts a rebalance: heartbeats answer REBALANCE_IN_PROGRESS until the member rejoins.
@@ -50,6 +90,23 @@ pub service MemoryControl {
     /// An API left out isn't served at all. The default is `memory_versions()`; `oldest_versions()`
     /// acts like Kafka 2.1. Connections already open keep what they agreed on.
     fn offer_versions(ranges: Vec<kafka.protocol.ApiVersionRange>);
+    /// Adds a node to the cluster and returns its id. It listens on `memory_port(id)`, shows up in
+    /// metadata, and leads and coordinates nothing until something is moved to it.
+    fn add_node() -> i32;
+    /// Makes `node` the leader of the partition and bumps its leader epoch. The old leader answers
+    /// `NOT_LEADER_OR_FOLLOWER` from now on; metadata shows the new one.
+    fn move_leader(topic: str, partition: i32, node: i32);
+    /// Makes `node` the coordinator of a group id or transactional id. The old coordinator answers
+    /// `NOT_COORDINATOR` from now on; FindCoordinator names the new one.
+    fn move_coordinator(key: str, node: i32);
+    /// The node leading the partition, or -1 if there is no such partition.
+    fn leader_of(topic: str, partition: i32) -> i32;
+    /// The node coordinating a group id or transactional id.
+    fn coordinator_of(key: str) -> i32;
+    /// How many record batches the partition holds, transaction markers included.
+    fn batch_count(topic: str, partition: i32) -> u64;
+    /// The partition's next offset (its high watermark), or -1 if there is no such partition.
+    fn end_offset(topic: str, partition: i32) -> i64;
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -67,12 +124,38 @@ struct MemAborted {
     last_offset: i64
 }
 
+/// A batch an idempotent producer wrote, remembered to recognise a retry of it.
+@derive(Copy)
+struct MemSeqBatch {
+    first_sequence: i32
+    /// The sequence after the batch's last record.
+    next_sequence: i32
+    base_offset: i64
+}
+
+/// What a partition knows about one idempotent producer, as a real broker keeps it: its epoch, the
+/// sequence it expects next, and its last five batches.
+struct MemProducer {
+    producer_id: i64
+    epoch: i16
+    next_sequence: i32
+    /// A ring of the last `MEM_RECENT_BATCHES` batches; `slot` is where the next one goes once it is full.
+    recent: Vec<MemSeqBatch> = []
+    slot: u64 = 0
+}
+
+/// How many recent batches per producer a partition remembers, as on a real broker.
+const MEM_RECENT_BATCHES: u64 = 5
+
 struct MemPartition {
     /// Record batches as produced, with their base offsets assigned.
     batches: Vec<Vec<u8>> = []
     next_offset: i64 = 0
     open: Vec<MemOpen> = []
     aborted: Vec<MemAborted> = []
+    leader: i32 = MEMORY_NODE
+    leader_epoch: i32 = 0
+    producers: Vec<MemProducer> = []
 }
 
 /// The partition's last stable offset: the first offset of its earliest open transaction, or the end.
@@ -149,13 +232,16 @@ struct MemGroup {
 @derive(Copy)
 struct MemFault {
     api_key: i16
-    /// -1 drops the connection; otherwise the error code to answer with.
-    error_code: i16
+    /// Requests for `api_key` still to pass untouched before this fault fires.
+    skip: u64
+    fault: MemoryFault
 }
 
 struct MemResponse {
     link: u64
     frame: Vec<u8>
+    /// How long the reply takes to arrive, in milliseconds of `std.sys.Clock` time.
+    delay_ms: u64 = 0
 }
 
 struct MemState {
@@ -175,29 +261,34 @@ struct MemState {
     closed: Vec<u64> = []
     /// The versions the broker advertises and accepts.
     offered: Vec<kafka.protocol.ApiVersionRange> = memory_versions()
+    /// The cluster's node ids, in the order they were added.
+    nodes: Vec<i32> = [MEMORY_NODE]
+    /// The node each link is connected to.
+    links: Map<u64, i32> = Map.new()
+    /// Group ids and transactional ids coordinated by a node other than `MEMORY_NODE`.
+    coordinators: Map<str, i32> = Map.new()
 }
 
 /// What `send` makes of a request.
 enum MemOutcome {
     Reply { frame: Vec<u8> }
+    /// A reply that takes `delay_ms` to arrive.
+    Delayed { frame: Vec<u8>, delay_ms: u64 }
     /// acks=0 produce.
     Silent
     Drop
 }
 
 /// Needs the socket services only to close a live link if one is ever handed to it; it opens none.
-pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Poll } {
+/// Needs the clock for slow replies (`MemoryControl.delay_next`): waiting for one sleeps.
+pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState {})
 
     fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError } {
         let _ = options
-        if host != MEMORY_HOST || port != MEMORY_PORT {
-            fail ConnectionError.Resolve { host: host.clone(), reason: "the memory broker is $MEMORY_HOST:$MEMORY_PORT" }
-        }
-        let id = state.with_mutex { s =>
-            let id = s.next_link
-            s.next_link += 1
-            id
+        let opened = state.with_mutex { s => s.open_link(host, port) }
+        let .Some(id) = opened else {
+            fail ConnectionError.Resolve { host: host.clone(), reason: "no memory node listens on port $port of $MEMORY_HOST" }
         }
         Link { host: host.clone(), port, node_id, memory_id: id }
     }
@@ -207,6 +298,7 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
         let outcome = state.with_mutex { s => s.serve(id, frame) }
         match move outcome {
             .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
+            .Delayed { frame: reply, delay_ms } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply, delay_ms }) }
             .Silent => {}
             .Drop => {
                 state.with_mutex { s => s.closed.push(id) }
@@ -216,10 +308,18 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
-        let _ = timeout_ms
         let id = link.memory_id
         let next = state.with_mutex { s => s.take_response(id) }
-        let .Some(frame) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
+        let .Some(response) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
+        let MemResponse { link: _, frame, delay_ms } = response
+        if delay_ms > timeout_ms {
+            // The reply would come after the deadline: wait out the deadline, and it is lost.
+            std.sys.Clock.sleep(std.time.millis(clamp_ms(timeout_ms)))
+            fail ConnectionError.TimedOut { op: "reading from the memory broker" }
+        }
+        if delay_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(clamp_ms(delay_ms)))
+        }
         let d = kafka.wire.Decoder.new(frame.view_of()[4..frame.len()])
         let got = try { kafka.protocol.read_response_header(mut d, header)? } catch {
             e => fail ConnectionError.Protocol { reason: "memory broker response header: ${e.show()}" }
@@ -247,11 +347,28 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn drop_next(api_key: i16) {
-        state.with_mutex { s => s.faults.push(MemFault { api_key, error_code: -1 }) }
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip: 0, fault: .Drop }) }
+    }
+
+    fn drop_reply_next(api_key: i16) {
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip: 0, fault: .DropReply }) }
     }
 
     fn error_next(api_key: i16, error_code: i16) {
-        state.with_mutex { s => s.faults.push(MemFault { api_key, error_code }) }
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip: 0, fault: .Error { code: error_code } }) }
+    }
+
+    fn delay_next(api_key: i16, by: std.time.Duration) {
+        let ms: u64 = if by.ns <= 0 { 0 } else { by.ns.to_u64() / 1_000_000 }
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip: 0, fault: .Delay { ms } }) }
+    }
+
+    fn fault_after(api_key: i16, skip: u64, fault: MemoryFault) {
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip, fault }) }
+    }
+
+    fn pending_faults() -> u64 {
+        state.with_mutex { s => s.faults.len() }
     }
 
     fn add_member(group_id: str, member_id: str, topics: Vec<str>) {
@@ -339,6 +456,117 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     fn offer_versions(ranges: Vec<kafka.protocol.ApiVersionRange>) {
         state.with_mutex { s => s.offered = ranges.clone() }
     }
+
+    fn add_node() -> i32 {
+        state.with_mutex { s =>
+            let last = s.nodes[s.nodes.len() - 1]
+            s.nodes.push(last + 1)
+            last + 1
+        }
+    }
+
+    fn move_leader(topic: str, partition: i32, node: i32) {
+        state.with_mutex { s => s.move_leader(topic, partition, node) }
+    }
+
+    fn move_coordinator(key: str, node: i32) {
+        state.with_mutex { s => s.coordinators.insert(key.clone(), node) }
+    }
+
+    fn leader_of(topic: str, partition: i32) -> i32 {
+        state.with_mutex { s =>
+            match s.partition_view(topic, partition) {
+                .Some(mp) => mp.leader
+                .None => -1
+            }
+        }
+    }
+
+    fn coordinator_of(key: str) -> i32 {
+        state.with_mutex { s => s.coordinator(key) }
+    }
+
+    fn batch_count(topic: str, partition: i32) -> u64 {
+        state.with_mutex { s =>
+            match s.partition_view(topic, partition) {
+                .Some(mp) => mp.batches.len()
+                .None => 0
+            }
+        }
+    }
+
+    fn end_offset(topic: str, partition: i32) -> i64 {
+        state.with_mutex { s =>
+            match s.partition_view(topic, partition) {
+                .Some(mp) => mp.next_offset
+                .None => -1
+            }
+        }
+    }
+}
+
+/// Milliseconds as an `i64` for `std.time.millis`, saturating.
+fn clamp_ms(ms: u64) -> i64 {
+    if ms > std.i64.MAX.to_u64() / 1_000_000 { std.i64.MAX / 1_000_000 } else { ms.to_i64() }
+}
+
+/// A new link to the node listening on `port`, if `host` is the memory broker and a node listens there.
+fn MemState.open_link(mut s: MemState, host: str, port: u16) -> Option<u64> {
+    if host != MEMORY_HOST {
+        return .None
+    }
+    let node = for n in s.nodes {
+        if memory_port(n) == port {
+            break n
+        }
+    } else { -1 }
+    if node < 0 {
+        return .None
+    }
+    let id = s.next_link
+    s.next_link += 1
+    s.links.insert(id, node)
+    .Some(id)
+}
+
+/// The node coordinating a group id or transactional id.
+fn MemState.coordinator(s: MemState, key: str) -> i32 {
+    s.coordinators.lookup(key) ?? MEMORY_NODE
+}
+
+/// `err` if it is an error, else `NOT_COORDINATOR` when `node` doesn't coordinate `key`.
+fn MemState.coordinator_error(s: MemState, node: i32, key: str, err: i16) -> i16 {
+    if err != kafka.protocol.NONE {
+        err
+    } else if s.coordinator(key) != node {
+        kafka.protocol.NOT_COORDINATOR
+    } else {
+        kafka.protocol.NONE
+    }
+}
+
+/// `NOT_LEADER_OR_FOLLOWER` when the partition exists and `node` doesn't lead it, else `NONE`.
+fn MemState.leader_error(s: MemState, node: i32, topic: str, partition: i32) -> i16 {
+    match s.partition_view(topic, partition) {
+        .Some(mp) if mp.leader != node => kafka.protocol.NOT_LEADER_OR_FOLLOWER
+        _ => kafka.protocol.NONE
+    }
+}
+
+fn MemState.move_leader(mut s: MemState, topic: str, partition: i32, node: i32) {
+    for t in mut s.topics {
+        if t.name != topic {
+            continue
+        }
+        let index: i32 = 0
+        for mp in mut t.partitions {
+            if index == partition {
+                mp.leader = node
+                mp.leader_epoch += 1
+            }
+            index += 1
+        }
+    }
 }
 
 fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
@@ -389,7 +617,7 @@ fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopicsReque
         }
         let partitions = if t.partitions == -1 { 1 } else { t.partitions }
         let id: [u8; 16] = if req.validate_only { [0; 16] } else { s.create_topic(t.name, partitions) }
-        out.push(kafka.protocol.CreatedTopic { name: t.name.clone(), topic_id: id, error_code: kafka.protocol.NONE, error_message: .None, partitions, replication_factor: 1 })
+        out.push(kafka.protocol.CreatedTopic { name: t.name.clone(), topic_id: id, error_code: kafka.protocol.NONE, error_message: .None, partitions, replication_factor: if t.replication_factor == -1 { 1 } else { t.replication_factor } })
     }
     out
 }
@@ -423,9 +651,10 @@ fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic], t: k
     if t.replication_factor == 0 || t.replication_factor < -1 {
         return MemRefusal { code: kafka.protocol.INVALID_REPLICATION_FACTOR, message: .Some("Replication factor must be larger than 0, or -1 to use the default value.") }
     }
-    if t.replication_factor > 1 {
+    let brokers = s.nodes.len()
+    if t.replication_factor.to_i64() > brokers.to_i64() {
         let rf = t.replication_factor
-        return MemRefusal { code: kafka.protocol.INVALID_REPLICATION_FACTOR, message: .Some("Unable to replicate the partition $rf time(s): The target replication factor of $rf cannot be reached because only 1 broker(s) are registered.") }
+        return MemRefusal { code: kafka.protocol.INVALID_REPLICATION_FACTOR, message: .Some("Unable to replicate the partition $rf time(s): The target replication factor of $rf cannot be reached because only $brokers broker(s) are registered.") }
     }
     MemRefusal { code: kafka.protocol.NONE, message: .None }
 }
@@ -494,7 +723,7 @@ fn MemState.put_group(mut s: MemState, move g: MemGroup) {
     s.groups.insert(g.group_id.clone(), g)
 }
 
-fn MemState.take_response(mut s: MemState, link: u64) -> Option<Vec<u8>> {
+fn MemState.take_response(mut s: MemState, link: u64) -> Option<MemResponse> {
     let found = for i in 0..s.responses.len() {
         if s.responses[i].link == link {
             break Option<u64>.Some(i)
@@ -502,12 +731,12 @@ fn MemState.take_response(mut s: MemState, link: u64) -> Option<Vec<u8>> {
     } else { .None }
     let .Some(i) = found else { return .None }
     let rest: Vec<MemResponse> = []
-    let out: Option<Vec<u8>> = .None
+    let out: Option<MemResponse> = .None
     let all = std.mem.take(mut s.responses)
     let at: u64 = 0
     for r in move all {
         if at == i {
-            out = .Some(r.frame)
+            out = .Some(r)
         } else {
             rest.push(r)
         }
@@ -517,15 +746,25 @@ fn MemState.take_response(mut s: MemState, link: u64) -> Option<Vec<u8>> {
     out
 }
 
-/// The fault scripted for the next `api_key` request, if any (consumed).
-fn MemState.fault(mut s: MemState, api_key: i16) -> Option<i16> {
+/// The fault that hits this `api_key` request, if any: the first one queued for the API, once it
+/// has let its `skip` requests pass (consumed when it fires).
+fn MemState.fault(mut s: MemState, api_key: i16) -> Option<MemoryFault> {
     let found = for i in 0..s.faults.len() {
         if s.faults[i].api_key == api_key {
             break Option<u64>.Some(i)
         }
     } else { .None }
     let .Some(i) = found else { return .None }
-    let code = s.faults[i].error_code
+    if s.faults[i].skip > 0 {
+        for f in mut s.faults {
+            if f.api_key == api_key {
+                f.skip -= 1
+                break
+            }
+        }
+        return .None
+    }
+    let fault = s.faults[i].fault
     let kept: Vec<MemFault> = []
     let all = std.mem.take(mut s.faults)
     let at: u64 = 0
@@ -536,15 +775,16 @@ fn MemState.fault(mut s: MemState, api_key: i16) -> Option<i16> {
         at += 1
     }
     s.faults = kept
-    .Some(code)
+    .Some(fault)
 }
 
 fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
     if s.closed.contains(link) || frame.len() < 4 {
         return .Drop
     }
+    let node = s.links.lookup(link) ?? MEMORY_NODE
     let d = kafka.wire.Decoder.new(frame[4..frame.len()])
-    let r = try s.dispatch(link, mut d)
+    let r = try s.dispatch(node, mut d)
     match move r {
         .Ok(outcome) => outcome
         // A request this broker can't parse: a real broker would close the connection too.
@@ -552,17 +792,35 @@ fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
     }
 }
 
-fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.WireError } {
-    let _ = link
+/// Counts the request, applies the fault scripted for it (if any) and serves it on `node`.
+fn MemState.dispatch(mut s: MemState, node: i32, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.WireError } {
     let h = kafka.protocol.decode_request_header(mut d)?
     let count = (s.counts.lookup(h.api_key) ?? 0) + 1
     s.counts.insert(h.api_key, count)
     s.used.insert(h.api_key, h.api_version)
     let fault = s.fault(h.api_key)
-    if fault is .Some(-1) {
-        return .Drop
+    match fault {
+        .None => s.answer(node, h, mut d, kafka.protocol.NONE)?
+        .Some(MemoryFault.Drop) => .Drop
+        .Some(MemoryFault.Error { code }) => s.answer(node, h, mut d, code)?
+        .Some(MemoryFault.DropReply) => {
+            // Applied as usual; only the reply is lost.
+            let _ = s.answer(node, h, mut d, kafka.protocol.NONE)?
+            .Drop
+        }
+        .Some(MemoryFault.Delay { ms }) => {
+            let outcome = s.answer(node, h, mut d, kafka.protocol.NONE)?
+            match move outcome {
+                .Reply { frame } => .Delayed { frame, delay_ms: ms }
+                other => other
+            }
+        }
     }
-    let err = fault ?? kafka.protocol.NONE
+}
+
+/// Applies a request on `node` and builds what goes back. `err`, if not `NONE`, is answered instead
+/// of applying the request.
+fn MemState.answer(mut s: MemState, node: i32, h: kafka.protocol.RequestHeader, mut d: kafka.wire.Decoder, err: i16) -> MemOutcome fails { kafka.wire.WireError } {
     let id = h.correlation_id
     let key = h.api_key
     if key == kafka.protocol.API_VERSIONS.key {
@@ -582,29 +840,37 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     }
     if key == kafka.protocol.FIND_COORDINATOR.key {
         let .Some(v) = h.version<kafka.protocol.FindCoordinatorApi>(s.offered) else { return .Drop }
-        let _ = kafka.protocol.decode_find_coordinator_request(mut d, v)?
-        let r = kafka.protocol.FindCoordinatorResponse { throttle_time_ms: 0, error_code: err, error_message: .None, node_id: MEMORY_NODE, host: MEMORY_HOST, port: MEMORY_PORT.to_i32() }
+        let req = kafka.protocol.decode_find_coordinator_request(mut d, v)?
+        let coordinator = s.coordinator(req.key)
+        let r = kafka.protocol.FindCoordinatorResponse { throttle_time_ms: 0, error_code: err, error_message: .None, node_id: coordinator, host: MEMORY_HOST, port: memory_port(coordinator).to_i32() }
         return .Reply { frame: kafka.protocol.encode_find_coordinator_response(v, id, r) }
     }
     if key == kafka.protocol.JOIN_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.JoinGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_join_group_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_join_group_response(v, id, s.join(req, err)) }
+        let code = s.coordinator_error(node, req.group_id, err)
+        return .Reply { frame: kafka.protocol.encode_join_group_response(v, id, s.join(req, code)) }
     }
     if key == kafka.protocol.SYNC_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.SyncGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_sync_group_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_sync_group_response(v, id, s.sync(req, err)) }
+        let code = s.coordinator_error(node, req.group_id, err)
+        return .Reply { frame: kafka.protocol.encode_sync_group_response(v, id, s.sync(req, code)) }
     }
     if key == kafka.protocol.HEARTBEAT.key {
         let .Some(v) = h.version<kafka.protocol.HeartbeatApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_heartbeat_request(mut d, v)?
-        let code = if err != kafka.protocol.NONE { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, true) }
+        let routed = s.coordinator_error(node, req.group_id, err)
+        let code = if routed != kafka.protocol.NONE { routed } else { s.membership_error(req.group_id, req.member_id, req.generation_id, true) }
         return .Reply { frame: kafka.protocol.encode_heartbeat_response(v, id, code) }
     }
     if key == kafka.protocol.LEAVE_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.LeaveGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_leave_group_request(mut d, v)?
+        let code = s.coordinator_error(node, req.group_id, err)
+        if code != kafka.protocol.NONE {
+            return .Reply { frame: kafka.protocol.encode_leave_group_response(v, id, code) }
+        }
         let g = s.take_group(req.group_id)
         for m in req.members {
             g.members.retain { x => x.member_id != m.member_id }
@@ -618,27 +884,29 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     if key == kafka.protocol.OFFSET_COMMIT.key {
         let .Some(v) = h.version<kafka.protocol.OffsetCommitApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_offset_commit_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_offset_commit_response(v, id, s.commit(req, err)) }
+        let code = s.coordinator_error(node, req.group_id, err)
+        return .Reply { frame: kafka.protocol.encode_offset_commit_response(v, id, s.commit(req, code)) }
     }
     if key == kafka.protocol.OFFSET_FETCH.key {
         let .Some(v) = h.version<kafka.protocol.OffsetFetchApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_offset_fetch_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(v, id, s.offset_fetch(req, err)) }
+        let code = s.coordinator_error(node, req.group_id, err)
+        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(v, id, s.offset_fetch(req, code)) }
     }
     if key == kafka.protocol.LIST_OFFSETS.key {
         let .Some(v) = h.version<kafka.protocol.ListOffsetsApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_list_offsets_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_list_offsets_response(v, id, s.list_offsets(req, err)) }
+        return .Reply { frame: kafka.protocol.encode_list_offsets_response(v, id, s.list_offsets(node, req, err)) }
     }
     if key == kafka.protocol.FETCH.key {
         let .Some(v) = h.version<kafka.protocol.FetchApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_fetch_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_fetch_response(v, id, s.fetch(req, err)) }
+        return .Reply { frame: kafka.protocol.encode_fetch_response(v, id, s.fetch(node, req, err)) }
     }
     if key == kafka.protocol.PRODUCE.key {
         let .Some(v) = h.version<kafka.protocol.ProduceApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_produce_request(mut d, v)?
-        let r = s.produce(req, err)
+        let r = s.produce(node, req, err)
         if req.acks == 0 {
             return .Silent
         }
@@ -647,28 +915,38 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     if key == kafka.protocol.INIT_PRODUCER_ID.key {
         let .Some(v) = h.version<kafka.protocol.InitProducerIdApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_init_producer_id_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_init_producer_id_response(v, id, s.init_producer_id(req)) }
+        // An idempotent producer may ask any node; a transactional one asks its coordinator.
+        let code = match req.transactional_id {
+            .Some(tid) => s.coordinator_error(node, tid, err)
+            .None => err
+        }
+        return .Reply { frame: kafka.protocol.encode_init_producer_id_response(v, id, s.init_producer_id(req, code)) }
     }
     if key == kafka.protocol.ADD_PARTITIONS_TO_TXN.key {
         let .Some(v) = h.version<kafka.protocol.AddPartitionsToTxnApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_add_partitions_to_txn_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_add_partitions_to_txn_response(v, id, s.add_partitions(req, err)) }
+        let code = s.coordinator_error(node, req.transactional_id, err)
+        return .Reply { frame: kafka.protocol.encode_add_partitions_to_txn_response(v, id, s.add_partitions(req, code)) }
     }
     if key == kafka.protocol.ADD_OFFSETS_TO_TXN.key {
         let .Some(v) = h.version<kafka.protocol.AddOffsetsToTxnApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_add_offsets_to_txn_request(mut d, v)?
-        let code = if err != kafka.protocol.NONE { err } else { s.add_offsets(req) }
+        let routed = s.coordinator_error(node, req.transactional_id, err)
+        let code = if routed != kafka.protocol.NONE { routed } else { s.add_offsets(req) }
         return .Reply { frame: kafka.protocol.encode_txn_error_response(v, id, code) }
     }
     if key == kafka.protocol.TXN_OFFSET_COMMIT.key {
         let .Some(v) = h.version<kafka.protocol.TxnOffsetCommitApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_txn_offset_commit_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_txn_offset_commit_response(v, id, s.txn_offset_commit(req, err)) }
+        // Sent to the group's coordinator, not the transaction's.
+        let code = s.coordinator_error(node, req.group_id, err)
+        return .Reply { frame: kafka.protocol.encode_txn_offset_commit_response(v, id, s.txn_offset_commit(req, code)) }
     }
     if key == kafka.protocol.END_TXN.key {
         let .Some(v) = h.version<kafka.protocol.EndTxnApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_end_txn_request(mut d, v)?
-        let code = if err != kafka.protocol.NONE { err } else { s.end_txn_request(req) }
+        let routed = s.coordinator_error(node, req.transactional_id, err)
+        let code = if routed != kafka.protocol.NONE { routed } else { s.end_txn_request(req) }
         return .Reply { frame: kafka.protocol.encode_txn_error_response(v, id, code) }
     }
     if key == kafka.protocol.CREATE_TOPICS.key {
@@ -727,8 +1005,9 @@ fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: i16)
             .Some(_) if err != kafka.protocol.NONE => err
             .Some(t) => {
                 for p in 0..t.partitions.len() {
-                    let one: Vec<i32> = [MEMORY_NODE]
-                    parts.push(kafka.protocol.PartitionMetadata { error_code: kafka.protocol.NONE, partition: p.to_i32(), leader_id: MEMORY_NODE, leader_epoch: 0, replicas: one.clone(), isr: one, offline_replicas: [] })
+                    let mp = t.partitions[p]
+                    let one: Vec<i32> = [mp.leader]
+                    parts.push(kafka.protocol.PartitionMetadata { error_code: kafka.protocol.NONE, partition: p.to_i32(), leader_id: mp.leader, leader_epoch: mp.leader_epoch, replicas: one.clone(), isr: one, offline_replicas: [] })
                 }
                 kafka.protocol.NONE
             }
@@ -736,7 +1015,7 @@ fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: i16)
         }
         topics.push(kafka.protocol.TopicMetadata { error_code: code, name: name.clone(), is_internal: false, partitions: parts })
     }
-    let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: MEMORY_NODE, host: MEMORY_HOST, port: MEMORY_PORT.to_i32(), rack: .None }]
+    let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: n, host: MEMORY_HOST, port: memory_port(n).to_i32(), rack: .None } for n in s.nodes]
     kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }
 }
 
@@ -898,13 +1177,15 @@ fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest
     kafka.protocol.OffsetFetchResponse { throttle_time_ms: 0, offsets, error_code: err }
 }
 
-fn MemState.list_offsets(s: MemState, req: kafka.protocol.ListOffsetsRequest, err: i16) -> kafka.protocol.ListOffsetsResponse {
+fn MemState.list_offsets(s: MemState, node: i32, req: kafka.protocol.ListOffsetsRequest, err: i16) -> kafka.protocol.ListOffsetsResponse {
     let topics: Vec<kafka.protocol.ListOffsetsTopicResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.ListOffsetsPartitionResponse> = []
         for p in t.partitions {
+            let led = s.leader_error(node, t.topic, p.partition)
             let (code, offset): (i16, i64) = match s.partition_view(t.topic, p.partition) {
                 .Some(_) if err != kafka.protocol.NONE => (err, -1)
+                .Some(_) if led != kafka.protocol.NONE => (led, -1)
                 .Some(mp) => {
                     let end = if req.isolation_level == kafka.protocol.READ_COMMITTED { mp.stable_offset() } else { mp.next_offset }
                     (kafka.protocol.NONE, if p.timestamp == kafka.protocol.LATEST_TIMESTAMP { end } else { 0 })
@@ -933,14 +1214,14 @@ fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Option<vi
 /// Every stored batch that holds offsets at or past the fetch offset, at least one, up to the
 /// partition's byte limit. Under read_committed only batches before the last stable offset, plus the
 /// aborted transactions the consumer must skip. Never waits: an empty answer comes back at once.
-fn MemState.fetch(s: MemState, req: kafka.protocol.FetchRequest, err: i16) -> kafka.protocol.FetchResponse {
+fn MemState.fetch(s: MemState, node: i32, req: kafka.protocol.FetchRequest, err: i16) -> kafka.protocol.FetchResponse {
     let committed_only = req.isolation_level == kafka.protocol.READ_COMMITTED
     let topics: Vec<kafka.protocol.FetchTopicResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.FetchPartitionResponse> = []
         for p in t.partitions {
             let records = kafka.wire.Encoder.new()
-            let code: i16 = err
+            let code: i16 = if err != kafka.protocol.NONE { err } else { s.leader_error(node, t.topic, p.partition) }
             let hw: i64 = -1
             let lso: i64 = -1
             let aborted: Vec<kafka.protocol.AbortedTransaction> = []
@@ -987,15 +1268,20 @@ fn batch_next_offset(b: [u8]) -> i64 {
     base + delta.to_i64() + 1
 }
 
-fn MemState.produce(mut s: MemState, req: kafka.protocol.ProduceRequest, err: i16) -> kafka.protocol.ProduceResponse {
+fn MemState.produce(mut s: MemState, node: i32, req: kafka.protocol.ProduceRequest, err: i16) -> kafka.protocol.ProduceResponse {
     let topics: Vec<kafka.protocol.TopicProduceResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.PartitionProduceResponse> = []
         for p in t.partitions {
             let (producer_id, epoch) = batch_producer(p.records)
-            let check = match req.transactional_id {
-                .Some(tid) => s.txn_produce_error(tid, t.topic, p.partition, producer_id, epoch)
-                .None => kafka.protocol.NONE
+            let led = s.leader_error(node, t.topic, p.partition)
+            let check = if led != kafka.protocol.NONE {
+                led
+            } else {
+                match req.transactional_id {
+                    .Some(tid) => s.txn_produce_error(tid, t.topic, p.partition, producer_id, epoch)
+                    .None => kafka.protocol.NONE
+                }
             }
             let txn_producer: i64 = if req.transactional_id.is_some() { producer_id } else { -1 }
             let (code, base): (i16, i64) = if err != kafka.protocol.NONE {
@@ -1024,7 +1310,7 @@ fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], t
         let index: i32 = 0
         for mp in mut t.partitions {
             if index == partition {
-                result = append_batches(mut mp, records)
+                result = append_checked(mut mp, records)
                 let already = for o in mp.open {
                     if o.producer_id == txn_producer {
                         break true
@@ -1039,6 +1325,142 @@ fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], t
     }
     s.topics = topics
     result
+}
+
+/// `append_batches` for a Produce: each batch from an idempotent producer (producer id 0 or more) must
+/// carry the sequence the partition expects next. A retry of one of the producer's last five batches
+/// is not written again: it is answered with the offset it got the first time. A gap, or a new epoch
+/// that doesn't start at sequence 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`; an epoch older than the one
+/// the partition has seen is `INVALID_PRODUCER_EPOCH`. A producer the partition hasn't seen may
+/// start at any sequence, as on Kafka 2.5 and newer.
+fn append_checked(mut mp: MemPartition, records: [u8]) -> (i16, i64) {
+    let first: i64 = -1
+    let at: u64 = 0
+    while at + 12 <= records.len() {
+        let d = kafka.wire.Decoder.new(records[at..records.len()])
+        let _ = d.i64() ?? 0
+        let length = (d.i32() ?? 0).to_u64()
+        let end = at + 12 + length
+        if end > records.len() {
+            return (kafka.protocol.CORRUPT_MESSAGE, -1)
+        }
+        let batch = records[at..end]
+        let header = batch_sequence(batch)
+        let verdict = mp.check_sequence(header)
+        let offset = match verdict {
+            .Duplicate { base_offset } => base_offset
+            .Refused { code } => return (code, -1)
+            .Accepted => {
+                let (code, base) = append_batches(mut mp, batch)
+                if code != kafka.protocol.NONE {
+                    return (code, -1)
+                }
+                mp.remember(header, base)
+                base
+            }
+        }
+        if first < 0 {
+            first = offset
+        }
+        at = end
+    }
+    (kafka.protocol.NONE, if first < 0 { mp.next_offset } else { first })
+}
+
+/// The idempotence fields of a batch header: producer id (bytes 43..51), epoch (51..53), base
+/// sequence (53..57) and record count (57..61).
+@derive(Copy)
+struct MemBatchSequence {
+    producer_id: i64
+    epoch: i16
+    first_sequence: i32
+    count: i32
+}
+
+fn batch_sequence(b: [u8]) -> MemBatchSequence {
+    let d = kafka.wire.Decoder.new(b)
+    d.skip(43) ?? ()
+    let producer_id = d.i64() ?? -1
+    let epoch = d.i16() ?? -1
+    let first_sequence = d.i32() ?? -1
+    let count = d.i32() ?? 0
+    MemBatchSequence { producer_id, epoch, first_sequence, count }
+}
+
+/// The sequence after a batch of `count` records starting at `first`. Sequences wrap from `i32.MAX` to 0.
+fn sequence_after(first: i32, count: i32) -> i32 {
+    ((first.to_i64() + count.to_i64()) % (std.i32.MAX.to_i64() + 1)).to_i32()
+}
+
+/// What a partition makes of an idempotent batch's sequence.
+@derive(Copy)
+enum MemSequenceVerdict {
+    Accepted
+    /// A retry of a batch already written at `base_offset`.
+    Duplicate { base_offset: i64 }
+    Refused { code: i16 }
+}
+
+fn MemPartition.check_sequence(mp: MemPartition, b: MemBatchSequence) -> MemSequenceVerdict {
+    if b.producer_id < 0 {
+        return .Accepted
+    }
+    let found = for i in 0..mp.producers.len() {
+        if mp.producers[i].producer_id == b.producer_id {
+            break Option<u64>.Some(i)
+        }
+    } else { .None }
+    let .Some(i) = found else { return .Accepted }
+    let st = mp.producers[i]
+    if b.epoch < st.epoch {
+        return .Refused { code: kafka.protocol.INVALID_PRODUCER_EPOCH }
+    }
+    if b.epoch > st.epoch {
+        // A new epoch starts its sequences over.
+        if b.first_sequence == 0 {
+            return .Accepted
+        }
+        return .Refused { code: kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER }
+    }
+    let next = sequence_after(b.first_sequence, b.count)
+    for r in st.recent {
+        if r.first_sequence == b.first_sequence && r.next_sequence == next {
+            return .Duplicate { base_offset: r.base_offset }
+        }
+    }
+    if b.first_sequence != st.next_sequence {
+        return .Refused { code: kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER }
+    }
+    .Accepted
+}
+
+/// Records an accepted idempotent batch written at `base_offset`.
+fn MemPartition.remember(mut mp: MemPartition, b: MemBatchSequence, base_offset: i64) {
+    if b.producer_id < 0 {
+        return
+    }
+    let next = sequence_after(b.first_sequence, b.count)
+    let entry = MemSeqBatch { first_sequence: b.first_sequence, next_sequence: next, base_offset }
+    let updated = for st in mut mp.producers {
+        if st.producer_id == b.producer_id {
+            if st.epoch != b.epoch {
+                st.epoch = b.epoch
+                st.recent = []
+                st.slot = 0
+            }
+            st.next_sequence = next
+            if st.recent.len() < MEM_RECENT_BATCHES {
+                st.recent.push(entry)
+            } else {
+                st.recent.set(st.slot, entry) ?? ()
+                st.slot = (st.slot + 1) % MEM_RECENT_BATCHES
+            }
+            break true
+        }
+    } else { false }
+    if !updated {
+        mp.producers.push(MemProducer { producer_id: b.producer_id, epoch: b.epoch, next_sequence: next, recent: [entry] })
+    }
 }
 
 fn append_batches(mut mp: MemPartition, records: [u8]) -> (i16, i64) {
@@ -1099,7 +1521,10 @@ fn MemState.txn_error(mut s: MemState, transactional_id: str, producer_id: i64, 
 
 /// A new idempotent producer id, or for a transactional id: the same producer id at the next epoch,
 /// after aborting whatever the previous epoch left open. That fences the previous producer.
-fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProducerIdRequest) -> kafka.protocol.InitProducerIdResponse {
+fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProducerIdRequest, err: i16) -> kafka.protocol.InitProducerIdResponse {
+    if err != kafka.protocol.NONE {
+        return kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error_code: err, producer_id: -1, producer_epoch: -1 }
+    }
     let .Some(tid) = req.transactional_id else {
         let producer_id = if req.producer_id >= 0 { req.producer_id } else { s.next_producer_id }
         if req.producer_id < 0 {
