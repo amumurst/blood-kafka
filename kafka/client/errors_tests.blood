@@ -1,0 +1,218 @@
+namespace kafka
+
+// How the client reacts to broker error codes, with the codes injected by the memory broker. See
+// `kafka.protocol.Reaction` for the classes.
+
+fn broker_code(r: Result<Membership, ClientError>) -> i16 {
+    match r {
+        .Err(ClientError.Broker { error, .. }) => error.code
+        _ => kafka.protocol.NONE
+    }
+}
+
+test "memory: a commit to a moved coordinator is retried there, not refused as a rebalance" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let l = g.poll(mut c)?
+        let lookups = MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key)
+        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, kafka.protocol.NOT_COORDINATOR)
+        assert g.commit(mut c, l.done())? == .Committed
+        assert MemoryControl.committed("g", "t", 0) == 1
+        assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == lookups + 1
+        assert MemoryControl.generation("g") == 1
+    }
+}
+
+test "memory: a commit while the coordinator loads is retried" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let l = g.poll(mut c)?
+        let commits = MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key)
+        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        assert g.commit(mut c, l.done())? == .Committed
+        assert MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key) == commits + 2
+        assert MemoryControl.committed("g", "t", 0) == 1
+    }
+}
+
+test "memory: a heartbeat the coordinator can't take yet keeps the membership" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let l = g.poll(mut c)?
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        let loading = try l.keep_alive(mut c)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.NOT_COORDINATOR)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        let moved = try l.keep_alive(mut c)
+        let _ = g.accept(l.release())
+        assert loading is .Ok(Membership.Stable)
+        assert moved is .Ok(Membership.Stable)
+        let next = g.poll(mut c)?
+        let rejoined = next.rebalance.is_some()
+        let _ = g.accept(next.release())
+        assert !rejoined
+        assert MemoryControl.generation("g") == 1
+    }
+}
+
+test "memory: a static member whose instance id was taken fails instead of rejoining" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let l = g.poll(mut c)?
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.FENCED_INSTANCE_ID)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        let fenced = try l.keep_alive(mut c)
+        let _ = g.accept(l.release())
+        assert broker_code(fenced) == kafka.protocol.FENCED_INSTANCE_ID
+    }
+}
+
+test "memory: a join sent to a moved coordinator finds it again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, kafka.protocol.NOT_COORDINATOR)
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == 2
+        assert MemoryControl.generation("g") == 1
+    }
+}
+
+test "memory: committed offsets are read again while the coordinator loads, not reset" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        assert commit_first_and_leave(mut c)?
+
+        MemoryControl.error_next(kafka.protocol.OFFSET_FETCH.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        defer next.close(mut c)
+        let l = next.poll(mut c)?
+        let values: Vec<str> = []
+        for i in 0..l.len() {
+            values.push(text(l.records[i].value))
+        }
+        let _ = next.commit(mut c, l.done())?
+        let want: Vec<str> = ["b"]
+        assert values == want
+    }
+}
+
+test "memory: a list offsets refused by a moved leader is retried on the next poll" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let cons = Consumer.new(ConsumerConfig {})
+        cons.assign(mut c, "t", .None, .Earliest)?
+        let refreshes = MemoryControl.requests(kafka.protocol.METADATA.key)
+        MemoryControl.error_next(kafka.protocol.LIST_OFFSETS.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        let first = cons.poll(mut c)?
+        assert first.is_empty()
+        assert MemoryControl.requests(kafka.protocol.METADATA.key) == refreshes + 1
+        let second = cons.poll(mut c)?
+        assert second.len() == 1
+    }
+}
+
+test "memory: a corrupt fetch fails the poll instead of fetching the same bytes forever" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let cons = Consumer.new(ConsumerConfig {})
+        cons.assign(mut c, "t", .None, .Offset { offset: 0 })?
+        MemoryControl.error_next(kafka.protocol.FETCH.key, kafka.protocol.CORRUPT_MESSAGE)
+        let r = try cons.poll(mut c)
+        assert r is .Err(ClientError.Records { error: kafka.records.RecordsError.Corrupt { base_offset: 0, .. } })
+    }
+}
+
+test "memory: a topic the broker refuses fails with its error instead of looking unknown" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.TOPIC_AUTHORIZATION_FAILED)
+        let r = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
+        assert r is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. })
+        // Leader elections and topics being created stay retriable.
+        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
+        let again = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
+        assert again is .Err(ClientError.UnknownTopic { .. })
+        assert c.produce(ProduceConfig {}, [memory_record(0, "a")])?.len() == 1
+    }
+}
+
+test "memory: a transaction the coordinator says to abort is aborted, and the producer goes on" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        let p = txn_producer(mut c, "abortable")?
+        defer p.close(mut c)
+        MemoryControl.error_next(kafka.protocol.ADD_PARTITIONS_TO_TXN.key, kafka.protocol.TRANSACTION_ABORTABLE)
+        let failed = try p.transaction(mut c) { p, c, t =>
+            let _ = p.send(mut c, t, [txn_record(0, "first")])?
+        }
+        let after = p.state()
+        p.transaction(mut c) { p, c, t =>
+            let _ = p.send(mut c, t, [txn_record(0, "second")])?
+        }?
+        assert failed is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 120 }, .. })
+        assert after != .Fenced
+        let want: Vec<str> = ["second"]
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "second")? == want
+        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "first")?.is_empty()
+    }
+}
+
+test "memory: a fenced answer from the coordinator fences the producer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        let p = txn_producer(mut c, "fenced")?
+        defer p.close(mut c)
+        MemoryControl.error_next(kafka.protocol.END_TXN.key, kafka.protocol.PRODUCER_FENCED)
+        let r = try p.transaction(mut c) { p, c, t =>
+            let _ = p.send(mut c, t, [txn_record(1, "fenced")])?
+        }
+        let next = try p.begin(mut c)
+        let refused = match move next {
+            .Ok(t) => {
+                let _ = try p.abort(mut c, t)
+                false
+            }
+            .Err(_) => true
+        }
+        assert r.is_err() && refused
+        assert p.state() == .Fenced
+        assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 1
+    }
+}

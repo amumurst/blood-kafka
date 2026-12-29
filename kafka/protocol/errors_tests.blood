@@ -3,9 +3,64 @@ namespace kafka.protocol
 test "error codes map to names and retry classes" {
     assert KafkaError { code: 6 }.name() == "NOT_LEADER_OR_FOLLOWER"
     assert KafkaError { code: 1 }.name() == "OFFSET_OUT_OF_RANGE"
+    assert KafkaError { code: -1 }.name() == "UNKNOWN_SERVER_ERROR"
     assert KafkaError { code: 999 }.name() == "ERROR_999"
     assert KafkaError { code: 6 }.is_retriable()
     assert KafkaError { code: 6 }.needs_metadata_refresh()
     assert !KafkaError { code: 29 }.is_retriable()
     assert !KafkaError { code: 16 }.needs_metadata_refresh()
+    assert KafkaError { code: 16 }.needs_coordinator_refresh()
+}
+
+test "every code of Kafka 3.9 round-trips, and codes outside it are unknown" {
+    let known: u64 = 0
+    for n in 0..=128u64 {
+        let code = n.to_i16() - 1
+        let kind = ErrorCode.of(code)
+        if kind is .Unknown { .. } {
+            // 0 is no error, and 99 is unassigned.
+            assert code == 0 || code == 99
+            continue
+        }
+        known += 1
+        assert kind.code() == code
+        assert kind.name() != "ERROR_$code"
+    }
+    assert known == 127
+    assert ErrorCode.of(128) == .Unknown { code: 128 }
+    assert ErrorCode.of(128).reaction() == .Fail
+}
+
+test "each code lands in one reaction, as in the Java client" {
+    let counts: Map<str, u64> = Map.new()
+    for n in 0..=128u64 {
+        let r = ErrorCode.of(n.to_i16() - 1).reaction()
+        let key = std.text.show(r)
+        let seen = (counts.lookup(key) ?? 0) + 1
+        counts.insert(key, seen)
+    }
+    assert counts.lookup("Reaction.Retry") == .Some(17)
+    assert counts.lookup("Reaction.RefreshMetadata") == .Some(14)
+    assert counts.lookup("Reaction.RefreshCoordinator") == .Some(2)
+    assert counts.lookup("Reaction.Rejoin") == .Some(5)
+    assert counts.lookup("Reaction.Fence") == .Some(3)
+    assert counts.lookup("Reaction.Abort") == .Some(5)
+    // 81 codes, plus 0 and 99, which are unknown.
+    assert counts.lookup("Reaction.Fail") == .Some(83)
+
+    assert KafkaError { code: COORDINATOR_LOAD_IN_PROGRESS }.reaction() == .Retry
+    assert KafkaError { code: NETWORK_EXCEPTION }.reaction() == .RefreshMetadata
+    assert KafkaError { code: NOT_CONTROLLER }.reaction() == .RefreshMetadata
+    assert KafkaError { code: UNKNOWN_LEADER_EPOCH }.reaction() == .Retry
+    assert KafkaError { code: NOT_COORDINATOR }.reaction() == .RefreshCoordinator
+    assert KafkaError { code: REBALANCE_IN_PROGRESS }.reaction() == .Rejoin
+    assert KafkaError { code: UNKNOWN_MEMBER_ID }.reaction() == .Rejoin
+    // A static member whose instance id another member took: fatal, as in Java.
+    assert KafkaError { code: FENCED_INSTANCE_ID }.reaction() == .Fail
+    assert KafkaError { code: PRODUCER_FENCED }.reaction() == .Fence
+    assert KafkaError { code: INVALID_PRODUCER_EPOCH }.reaction() == .Fence
+    assert KafkaError { code: TRANSACTION_ABORTABLE }.reaction() == .Abort
+    assert KafkaError { code: INVALID_TXN_STATE }.reaction() == .Abort
+    assert KafkaError { code: TOPIC_AUTHORIZATION_FAILED }.reaction() == .Fail
+    assert KafkaError { code: UNKNOWN_SERVER_ERROR }.reaction() == .Fail
 }

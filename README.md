@@ -339,6 +339,27 @@ Why both exist:
 
 Both share one implementation, and a producer can switch between them between transactions.
 
+## Broker errors
+
+Every error code of Kafka 3.9 is a variant of `kafka.protocol.ErrorCode`, and `ErrorCode.reaction` puts each one
+in exactly one class. The match has no wildcard, so a code added without a class doesn't compile. The classes
+follow the Java client's exceptions:
+
+| Reaction | What the client does | Examples |
+|---|---|---|
+| `Retry` | sends the request again after a backoff | `REQUEST_TIMED_OUT`, `COORDINATOR_LOAD_IN_PROGRESS`, `NOT_ENOUGH_REPLICAS`, `CONCURRENT_TRANSACTIONS` |
+| `RefreshMetadata` | reloads metadata (leaders, topics, controller), then retries | `NOT_LEADER_OR_FOLLOWER`, `UNKNOWN_TOPIC_OR_PARTITION`, `NOT_CONTROLLER` |
+| `RefreshCoordinator` | looks up the group or transaction coordinator again, then retries | `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE` |
+| `Rejoin` | the group member rejoins; a commit is refused with `.Rebalancing` | `REBALANCE_IN_PROGRESS`, `ILLEGAL_GENERATION`, `UNKNOWN_MEMBER_ID` |
+| `Fence` | the transactional producer is fenced for good | `PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH` |
+| `Abort` | the transaction must be aborted; the producer goes on | `TRANSACTION_ABORTABLE`, `OUT_OF_ORDER_SEQUENCE_NUMBER` |
+| `Fail` | the error goes to the caller | authorization errors, `FENCED_INSTANCE_ID`, `MESSAGE_TOO_LARGE`, unknown codes |
+
+Retries stop after `ClientConfig.retries`. A few requests handle a code their own way first: a fetch resets an
+`OFFSET_OUT_OF_RANGE` position (per `OffsetReset`) and fails on `CORRUPT_MESSAGE` (fetching again returns the
+same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a join retries
+`MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(exists_ok: true)` accepts `TOPIC_ALREADY_EXISTS`.
+
 ## Testing without a broker
 
 The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application

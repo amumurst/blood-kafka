@@ -23,8 +23,9 @@ pub service MemoryControl {
     fn create_topic(name: str, partitions: i32);
     /// The next request for `api_key` closes its connection instead of being answered.
     fn drop_next(api_key: i16);
-    /// The next request for `api_key` is answered with `error_code`. Supported for FindCoordinator,
-    /// JoinGroup, Heartbeat, OffsetCommit, Fetch, Produce and the transaction APIs.
+    /// The next request for `api_key` is answered with `error_code` (for every topic or partition in
+    /// it). Supported for Metadata, FindCoordinator, JoinGroup, SyncGroup, Heartbeat, OffsetCommit,
+    /// OffsetFetch, ListOffsets, Fetch, Produce and the transaction APIs.
     fn error_next(api_key: i16, error_code: i16);
     /// A member that only exists to be assigned partitions. Starts a rebalance.
     fn add_member(group_id: str, member_id: str, topics: Vec<str>);
@@ -424,7 +425,7 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     }
     if key == kafka.protocol.METADATA.key {
         let req = kafka.protocol.decode_metadata_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_metadata_response(id, s.metadata(req)) }
+        return .Reply { frame: kafka.protocol.encode_metadata_response(id, s.metadata(req, err)) }
     }
     if key == kafka.protocol.FIND_COORDINATOR.key {
         let req = kafka.protocol.decode_find_coordinator_request(mut d)?
@@ -438,7 +439,7 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     }
     if key == kafka.protocol.SYNC_GROUP.key {
         let req = kafka.protocol.decode_sync_group_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_sync_group_response(id, s.sync(req)) }
+        return .Reply { frame: kafka.protocol.encode_sync_group_response(id, s.sync(req, err)) }
     }
     if key == kafka.protocol.HEARTBEAT.key {
         let req = kafka.protocol.decode_heartbeat_request(mut d)?
@@ -463,11 +464,11 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     }
     if key == kafka.protocol.OFFSET_FETCH.key {
         let req = kafka.protocol.decode_offset_fetch_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(id, s.offset_fetch(req)) }
+        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(id, s.offset_fetch(req, err)) }
     }
     if key == kafka.protocol.LIST_OFFSETS.key {
         let req = kafka.protocol.decode_list_offsets_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_list_offsets_response(id, s.list_offsets(req)) }
+        return .Reply { frame: kafka.protocol.encode_list_offsets_response(id, s.list_offsets(req, err)) }
     }
     if key == kafka.protocol.FETCH.key {
         let req = kafka.protocol.decode_fetch_request(mut d)?
@@ -522,7 +523,7 @@ fn api_versions() -> kafka.protocol.ApiVersionsResponse {
     kafka.protocol.ApiVersionsResponse { error_code: kafka.protocol.NONE, apis, throttle_time_ms: 0 }
 }
 
-fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest) -> kafka.protocol.MetadataResponse {
+fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: i16) -> kafka.protocol.MetadataResponse {
     let names: Vec<str> = match req.topics {
         .Some(ts) => ts.clone()
         .None => {
@@ -537,6 +538,7 @@ fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest) -> kafka.
     for name in names {
         let parts: Vec<kafka.protocol.PartitionMetadata> = []
         let code = match s.topic_view(name) {
+            .Some(_) if err != kafka.protocol.NONE => err
             .Some(t) => {
                 for p in 0..t.partitions.len() {
                     let one: Vec<i32> = [MEMORY_NODE]
@@ -610,8 +612,8 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: i16
     r
 }
 
-fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest) -> kafka.protocol.SyncGroupResponse {
-    let code = s.membership_error(req.group_id, req.member_id, req.generation_id, false)
+fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: i16) -> kafka.protocol.SyncGroupResponse {
+    let code = if err != kafka.protocol.NONE { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, false) }
     if code != kafka.protocol.NONE {
         return kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: code, assignment: [] }
     }
@@ -689,7 +691,7 @@ fn set_committed(mut g: MemGroup, topic: str, partition: i32, offset: i64) {
     }
 }
 
-fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest) -> kafka.protocol.OffsetFetchResponse {
+fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest, err: i16) -> kafka.protocol.OffsetFetchResponse {
     let g = s.take_group(req.group_id)
     let offsets: Vec<kafka.protocol.CommittedOffset> = []
     match req.topics {
@@ -707,15 +709,16 @@ fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest
         }
     }
     s.put_group(g)
-    kafka.protocol.OffsetFetchResponse { throttle_time_ms: 0, offsets, error_code: kafka.protocol.NONE }
+    kafka.protocol.OffsetFetchResponse { throttle_time_ms: 0, offsets, error_code: err }
 }
 
-fn MemState.list_offsets(s: MemState, req: kafka.protocol.ListOffsetsRequest) -> kafka.protocol.ListOffsetsResponse {
+fn MemState.list_offsets(s: MemState, req: kafka.protocol.ListOffsetsRequest, err: i16) -> kafka.protocol.ListOffsetsResponse {
     let topics: Vec<kafka.protocol.ListOffsetsTopicResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.ListOffsetsPartitionResponse> = []
         for p in t.partitions {
             let (code, offset): (i16, i64) = match s.partition_view(t.topic, p.partition) {
+                .Some(_) if err != kafka.protocol.NONE => (err, -1)
                 .Some(mp) => {
                     let end = if req.isolation_level == kafka.protocol.READ_COMMITTED { mp.stable_offset() } else { mp.next_offset }
                     (kafka.protocol.NONE, if p.timestamp == kafka.protocol.LATEST_TIMESTAMP { end } else { 0 })

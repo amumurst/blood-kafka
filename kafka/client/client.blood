@@ -60,6 +60,8 @@ pub linear struct Client {
     priv conns: Vec<Link>
     priv brokers: Map<i32, BrokerAddress>
     priv topics: Map<str, TopicInfo>
+    /// The error code of each topic the last metadata response refused.
+    priv topic_errors: Map<str, i16>
     priv next_id: i32
     /// The controller from the last metadata response; admin requests go to it.
     priv controller: i32
@@ -75,7 +77,7 @@ fn decode_error(context: str, move e: kafka.wire.WireError) -> ClientError {
 
 /// Connects to the first reachable bootstrap server and loads the broker list.
 pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Random } fails { ClientError } {
-    let c = Client { config, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), next_id: 1, controller: -1 }
+    let c = Client { config, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: -1 }
     let empty: Vec<str> = []
     try { c.refresh_metadata(empty)? } catch {
         e => {
@@ -208,8 +210,10 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
     for t in r.topics {
         if t.error_code != kafka.protocol.NONE {
             let _ = c.topics.remove(t.name)
+            c.topic_errors.insert(t.name.clone(), t.error_code)
             continue
         }
+        let _ = c.topic_errors.remove(t.name)
         let parts: Vec<PartitionInfo> = []
         for p in t.partitions {
             parts.push(PartitionInfo { partition: p.partition, leader: p.leader_id, leader_epoch: p.leader_epoch })
@@ -232,9 +236,17 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network, std.s
     }
     c.refresh_metadata(missing)?
     for t in missing {
-        if !c.topics.contains(t) {
-            fail ClientError.UnknownTopic { topic: t.clone() }
+        if c.topics.contains(t) {
+            continue
         }
+        // A topic that may still appear (being created, leader elected) is unknown, so worth retrying;
+        // one the broker refuses for good (not authorized, invalid name) fails with the broker's error.
+        let code = c.topic_errors.lookup(t) ?? kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
+        let error = kafka.protocol.KafkaError { code }
+        if !error.is_retriable() {
+            fail ClientError.Broker { context: "metadata for topic $t", error, message: .None }
+        }
+        fail ClientError.UnknownTopic { topic: t.clone() }
     }
 }
 

@@ -313,20 +313,41 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
         group_instance_id: g.group.group_instance_id.clone(),
         topics,
     }
-    let id = c.correlation_id()
-    let frame = kafka.protocol.encode_offset_commit_request(id, c.config.client_id, req)
-    let body = g.call_coordinator(mut c, kafka.protocol.OFFSET_COMMIT, id, frame)?
-    let results = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(body))? } catch {
-        e => fail decode_error("offset commit response", move e)
-    }
-    for r in results {
-        if r.error_code == kafka.protocol.NONE {
-            continue
+    let attempt: u32 = 0
+    loop {
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_offset_commit_request(id, c.config.client_id, req)
+        let sent = try g.call_coordinator(mut c, kafka.protocol.OFFSET_COMMIT, id, frame)
+        let code = match move sent {
+            .Ok(body) => {
+                let results = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(body))? } catch {
+                    e => fail decode_error("offset commit response", move e)
+                }
+                first_error(results)
+            }
+            .Err(e) => {
+                if !e.is_retriable() || attempt >= c.config.retries {
+                    fail e
+                }
+                kafka.protocol.NETWORK_EXCEPTION
+            }
         }
-        if g.lost_membership(r.error_code) {
+        if code == kafka.protocol.NONE {
+            break
+        }
+        // Rejoin codes refuse the commit; a moved or loading coordinator only delays it.
+        if g.lost_membership(code) {
             return .Rebalancing
         }
-        fail ClientError.Broker { context: "commit ${r.topic}-${r.partition}", error: kafka.protocol.KafkaError { code: r.error_code }, message: .None }
+        let err = kafka.protocol.KafkaError { code }
+        if err.needs_coordinator_refresh() {
+            g.live.coordinator = -1
+        }
+        if !err.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "commit offsets of ${g.group.group_id}", error: err, message: .None }
+        }
+        attempt += 1
+        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
     }
     g.uncommitted = false
     .Committed
@@ -428,19 +449,24 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
     if code == kafka.protocol.NONE {
         return .Stable
     }
-    if code == kafka.protocol.REBALANCE_IN_PROGRESS {
-        lv.rebalancing = true
-        return .Rebalancing
+    let err = kafka.protocol.KafkaError { code }
+    match err.reaction() {
+        .Rejoin => {
+            if code == kafka.protocol.REBALANCE_IN_PROGRESS {
+                lv.rebalancing = true
+            } else {
+                lv.lost = true
+            }
+            .Rebalancing
+        }
+        // The membership stands: the next heartbeat goes to the coordinator found again.
+        .RefreshCoordinator => {
+            lv.coordinator = -1
+            .Stable
+        }
+        .Retry | .RefreshMetadata => .Stable
+        .Fence | .Abort | .Fail => fail ClientError.Broker { context: "heartbeat", error: err, message: .None }
     }
-    if code == kafka.protocol.ILLEGAL_GENERATION || code == kafka.protocol.UNKNOWN_MEMBER_ID || code == kafka.protocol.FENCED_INSTANCE_ID {
-        lv.lost = true
-        return .Rebalancing
-    }
-    if code == kafka.protocol.NOT_COORDINATOR || code == kafka.protocol.COORDINATOR_NOT_AVAILABLE {
-        lv.coordinator = -1
-        return .Stable
-    }
-    fail ClientError.Broker { context: "heartbeat", error: kafka.protocol.KafkaError { code }, message: .None }
 }
 
 /// Applies what a heartbeat learned: a rebalance means rejoining, a loss means rejoining as a new member.
@@ -581,25 +607,33 @@ fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { Network, std
     g.live.generation_id = -1
 }
 
-/// Reacts to an error code that means this member must rejoin. Returns whether it did.
+/// Reacts to an error code that means this member must rejoin (`Reaction.Rejoin`). Returns whether it
+/// was one. A rebalance keeps the member id; the others mean the membership is gone.
 fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
-    if code == kafka.protocol.REBALANCE_IN_PROGRESS {
-        g.joined = false
-        return true
+    let err = kafka.protocol.KafkaError { code }
+    if err.reaction() != .Rejoin {
+        return false
     }
-    if code == kafka.protocol.ILLEGAL_GENERATION || code == kafka.protocol.UNKNOWN_MEMBER_ID || code == kafka.protocol.FENCED_INSTANCE_ID {
-        g.joined = false
+    g.joined = false
+    if code != kafka.protocol.REBALANCE_IN_PROGRESS {
         g.live.lost = true
         g.live.member_id = ""
         g.live.generation_id = -1
+    }
+    true
+}
+
+/// Reacts to a coordinator's error code during a join. Returns whether to send the request again:
+/// after a rejoin code, a coordinator lookup, or a backoff.
+fn GroupConsumer.retry_join(mut g: GroupConsumer, code: i16) -> bool {
+    if g.lost_membership(code) {
         return true
     }
-    if code == kafka.protocol.NOT_COORDINATOR || code == kafka.protocol.COORDINATOR_NOT_AVAILABLE {
+    let err = kafka.protocol.KafkaError { code }
+    if err.needs_coordinator_refresh() {
         g.live.coordinator = -1
-        g.joined = false
-        return true
     }
-    false
+    err.is_retriable()
 }
 
 /// Takes in what a lease's heartbeats learned while the consumer was lent out.
@@ -648,8 +682,7 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
             continue
         }
         if join.error_code != kafka.protocol.NONE {
-            let join_err = kafka.protocol.KafkaError { code: join.error_code }
-            if g.lost_membership(join.error_code) || join_err.is_retriable() {
+            if g.retry_join(join.error_code) {
                 std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64()))
                 continue
             }
@@ -663,8 +696,7 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(mut c, join)? } else { [] }
         let sync = g.send_sync(mut c, assignments)?
         if sync.error_code != kafka.protocol.NONE {
-            let sync_err = kafka.protocol.KafkaError { code: sync.error_code }
-            if g.lost_membership(sync.error_code) || sync_err.is_retriable() {
+            if g.retry_join(sync.error_code) {
                 continue
             }
             fail ClientError.Broker { context: "sync group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: sync.error_code }, message: .None }
@@ -760,15 +792,7 @@ fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment
     for tp in assignment.partitions {
         fetch.push(kafka.protocol.OffsetFetchTopic { topic: tp.topic.clone(), partitions: tp.partitions.clone() })
     }
-    let id = c.correlation_id()
-    let frame = kafka.protocol.encode_offset_fetch_request(id, c.config.client_id, g.group.group_id, .Some(fetch))
-    let body = g.call_coordinator(mut c, kafka.protocol.OFFSET_FETCH, id, frame)?
-    let committed = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
-        e => fail decode_error("offset fetch response", move e)
-    }
-    if committed.error_code != kafka.protocol.NONE {
-        fail ClientError.Broker { context: "fetch committed offsets", error: kafka.protocol.KafkaError { code: committed.error_code }, message: .None }
-    }
+    let committed = g.fetch_committed(mut c, fetch)?
     let reset: StartFrom = match g.consumer.config.reset {
         .Latest => .Latest
         _ => .Earliest
@@ -783,6 +807,47 @@ fn GroupConsumer.take_assignment(mut g: GroupConsumer, mut c: Client, assignment
             parts.push(p)
         }
     }
+}
+
+/// OffsetFetch for the assigned partitions. Retries while the coordinator moves or loads, or while
+/// a transaction's offsets are pending. A partition error fails rather than reading as "no committed
+/// offset", which would reset the position.
+fn GroupConsumer.fetch_committed(mut g: GroupConsumer, mut c: Client, fetch: [kafka.protocol.OffsetFetchTopic]) -> kafka.protocol.OffsetFetchResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let id = c.correlation_id()
+        let frame = kafka.protocol.encode_offset_fetch_request(id, c.config.client_id, g.group.group_id, .Some(fetch.to_vec()))
+        let body = g.call_coordinator(mut c, kafka.protocol.OFFSET_FETCH, id, frame)?
+        let r = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
+            e => fail decode_error("offset fetch response", move e)
+        }
+        let code = offset_fetch_error(r)
+        if code == kafka.protocol.NONE {
+            return r
+        }
+        let err = kafka.protocol.KafkaError { code }
+        if err.needs_coordinator_refresh() {
+            g.live.coordinator = -1
+        }
+        if !err.is_retriable() || attempt >= c.config.retries {
+            fail ClientError.Broker { context: "fetch committed offsets of ${g.group.group_id}", error: err, message: .None }
+        }
+        attempt += 1
+        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+    }
+}
+
+/// The response's error code, or else the first partition's.
+fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> i16 {
+    if r.error_code != kafka.protocol.NONE {
+        return r.error_code
+    }
+    for o in r.offsets {
+        if o.error_code != kafka.protocol.NONE {
+            return o.error_code
+        }
+    }
+    kafka.protocol.NONE
 }
 
 fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {

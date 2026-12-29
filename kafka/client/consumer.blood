@@ -133,8 +133,7 @@ pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> n
 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
 fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Network, std.sys.Random } fails { ClientError } {
-    cons.resolve_positions(mut c)?
-    let stale: Vec<str> = []
+    let stale = cons.resolve_positions(mut c)?
     let nodes: Vec<i32> = []
     for p in cons.positions {
         let leader = c.leader(p.topic, p.partition) ?? -1
@@ -222,7 +221,12 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
                 cons.take_records(t.topic, p, mut out)?
             } else if p.error_code == kafka.protocol.OFFSET_OUT_OF_RANGE {
                 cons.reset_position(t.topic, p.partition)?
-            } else if err.needs_metadata_refresh() || err.is_retriable() {
+            } else if p.error_code == kafka.protocol.CORRUPT_MESSAGE {
+                // Retriable for a producer, but fetching again returns the same bytes: fail as for a
+                // batch that doesn't pass its CRC here.
+                let at = cons.position(t.topic, p.partition) ?? -1
+                fail ClientError.Records { error: .Corrupt { base_offset: at, reason: "the broker reports ${err.name()} for ${t.topic}-${p.partition}" } }
+            } else if err.is_retriable() {
                 if !stale.contains(t.topic) {
                     stale.push(t.topic.clone())
                 }
@@ -304,13 +308,16 @@ fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
     key.len() >= 4 && key[2] == 0 && key[3] == 0
 }
 
-/// Resolves `.None` positions with ListOffsets, one request per leader.
-fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { Network, std.sys.Random } fails { ClientError } {
+/// Resolves `.None` positions with ListOffsets, one request per leader. Returns topics whose metadata
+/// is stale: their positions stay unresolved until a later poll. Partitions without a leader are left
+/// for the caller, which refreshes their metadata.
+fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+    let stale: Vec<str> = []
     let nodes: Vec<i32> = []
     for p in cons.positions {
         if p.offset.is_none() {
-            let leader = c.leader(p.topic, p.partition)?
-            if !nodes.contains(leader) {
+            let leader = c.leader(p.topic, p.partition) ?? -1
+            if leader >= 0 && !nodes.contains(leader) {
                 nodes.push(leader)
             }
         }
@@ -346,11 +353,19 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) needs { Network
         }
         for t in resp.topics {
             for lp in t.partitions {
-                if lp.error_code != kafka.protocol.NONE {
-                    fail ClientError.Broker { context: "list offsets ${t.topic}-${lp.partition}", error: kafka.protocol.KafkaError { code: lp.error_code }, message: .None }
+                if lp.error_code == kafka.protocol.NONE {
+                    cons.seek(t.topic, lp.partition, lp.offset)
+                    continue
                 }
-                cons.seek(t.topic, lp.partition, lp.offset)
+                let err = kafka.protocol.KafkaError { code: lp.error_code }
+                if !err.is_retriable() {
+                    fail ClientError.Broker { context: "list offsets ${t.topic}-${lp.partition}", error: err, message: .None }
+                }
+                if !stale.contains(t.topic) {
+                    stale.push(t.topic.clone())
+                }
             }
         }
     }
+    stale
 }

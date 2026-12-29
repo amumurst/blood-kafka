@@ -210,10 +210,10 @@ fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, mut c: Clie
     }
 }
 
-/// Errors after which the producer can't continue: a newer instance owns the transactional id.
+/// Errors after which the producer can't continue (`Reaction.Fence`): a newer instance owns the
+/// transactional id, or this one may not use it. `Reaction.Abort` codes only fail the transaction.
 fn is_fatal_txn_error(code: i16) -> bool {
-    code == kafka.protocol.PRODUCER_FENCED || code == kafka.protocol.INVALID_PRODUCER_EPOCH
-        || code == kafka.protocol.TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+    kafka.protocol.KafkaError { code }.reaction() == .Fence
 }
 
 fn txn_config_error(reason: str) -> ClientError {
@@ -393,7 +393,7 @@ fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Cli
 /// The first failing code in a per-partition response, preferring one that isn't
 /// OPERATION_NOT_ATTEMPTED (which only says another partition failed).
 fn first_error(results: [kafka.protocol.PartitionError]) -> i16 {
-    let not_attempted: i16 = 55
+    let not_attempted = kafka.protocol.OPERATION_NOT_ATTEMPTED
     let fallback = kafka.protocol.NONE
     for r in results {
         if r.error_code == kafka.protocol.NONE {
@@ -479,10 +479,10 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
         if code == kafka.protocol.NONE {
             return
         }
-        if code == kafka.protocol.NOT_COORDINATOR || code == kafka.protocol.COORDINATOR_NOT_AVAILABLE || code == kafka.protocol.NETWORK_EXCEPTION {
+        let err = kafka.protocol.KafkaError { code }
+        if err.needs_coordinator_refresh() || code == kafka.protocol.NETWORK_EXCEPTION {
             group_coordinator = -1
         }
-        let err = kafka.protocol.KafkaError { code }
         if !err.is_retriable() || tries >= c.config.retries {
             fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error: err, message: .None }
         }
@@ -534,16 +534,20 @@ fn TransactionalProducer.request(mut p: TransactionalProducer, mut c: Client, ap
 /// are used up; otherwise forgets a moved coordinator and waits before the next attempt.
 fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: i16, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
     let err = kafka.protocol.KafkaError { code }
-    if is_fatal_txn_error(code) {
-        p.state = .Fenced
-        p.fatal = code
-        fail ClientError.Broker { context: "$context for ${p.transactional_id}", error: err, message: .None }
+    let failed = ClientError.Broker { context: "$context for ${p.transactional_id}", error: err, message: .None }
+    match err.reaction() {
+        .Fence => {
+            p.state = .Fenced
+            p.fatal = code
+            fail failed
+        }
+        .RefreshCoordinator => p.coordinator = -1
+        .Retry | .RefreshMetadata => {}
+        // The caller marks the transaction failed, so it must be aborted.
+        .Rejoin | .Abort | .Fail => fail failed
     }
-    if code == kafka.protocol.NOT_COORDINATOR || code == kafka.protocol.COORDINATOR_NOT_AVAILABLE {
-        p.coordinator = -1
-    }
-    if !err.is_retriable() || attempt >= c.config.retries {
-        fail ClientError.Broker { context: "$context for ${p.transactional_id}", error: err, message: .None }
+    if attempt >= c.config.retries {
+        fail failed
     }
     std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * (attempt.to_i64() + 1)))
 }
