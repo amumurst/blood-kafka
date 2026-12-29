@@ -28,4 +28,33 @@ impl<V: Avro> Avro for std.Map<str, V> {
             other => fail mismatch("map", other)
         }
     }
+    fn write_avro(x: std.Map<str, V>, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
+        let keys = x.keys_view()
+        let values = x.values_view()
+        if keys.len() > 0 {
+            put_long(mut out, keys.len().to_i64())
+            let inner = opts.inner()
+            for i in 0u64..keys.len() {
+                let k: [u8] = keys[i]
+                put_bytes(mut out, k)
+                try { V.write_avro(values[i], inner, mut out)? } catch { e => fail AvroError { reason: "[${keys[i]}]: ${e.reason}" } }
+            }
+        }
+        out.push_byte(0u8)
+    }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> std.Map<str, V> fails { AvroError } {
+        let out = std.Map.new<str, V>()
+        let inner = opts.inner()
+        loop {
+            let n = get_block(bytes, mut at)?
+            if n == 0 { break }
+            if n > bytes.len() - at + 1024 { fail AvroError { reason: "a map block of $n entries doesn't fit the bytes left" } }
+            for _ in 0u64..n {
+                let key = get_str(bytes, mut at)?
+                let value = try { V.read_avro(inner, bytes, mut at)? } catch { e => fail AvroError { reason: "[$key]: ${e.reason}" } }
+                out.insert(key, value)
+            }
+        }
+        out
+    }
 }
