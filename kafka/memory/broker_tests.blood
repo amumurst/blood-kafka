@@ -196,14 +196,12 @@ test "memory: a transaction the coordinator timed out is aborted, and its produc
         provide { Kafka.Live(memory_config()) } {
             let p = txn_producer("timed-out")?
             defer p.close()
-            let t = p.begin()?
-            let sent = try p.send(t, [txn_record(0, "late")])
-            let open = MemoryControl.transaction_open("timed-out")
-            MemoryControl.expire_transaction("timed-out")
-            let r = try p.commit(t)
-            assert sent.is_ok()
-            assert open
-            assert r is .Err(ClientError.Broker { .. })
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [txn_record(0, "late")])?
+                assert MemoryControl.transaction_open("timed-out")
+                MemoryControl.expire_transaction("timed-out")
+            } }
+            assert r is .Fenced { error: ClientError.Broker { .. } }
             assert p.state() == .Fenced
             assert !MemoryControl.transaction_open("timed-out")
             assert txn_values(Isolation.ReadCommitted, "late")?.is_empty()
@@ -220,9 +218,10 @@ test "memory: a commit the coordinator can't take yet is retried" {
             let p = txn_producer("retried")?
             defer p.close()
             MemoryControl.error_next(kafka.protocol.END_TXN.key, .CoordinatorNotAvailable)
-            p.transaction { p, t =>
+            let r = p.transaction { p, t => try {
                 let _ = p.send(t, [txn_record(1, "retried")])?
-            }?
+            } }
+            assert r is .Committed
             assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
             let want: Vec<str> = ["retried"]
             assert txn_values(Isolation.ReadCommitted, "retried")? == want
@@ -245,14 +244,16 @@ test "memory: a member that expired mid-transaction can't commit its progress, s
             let done = l.done()
             // The session times out while the batch is being processed.
             MemoryControl.expire_members("ctp")
-            let r = try p.transaction { p, t =>
+            let r = p.transaction_with(mut g, done) { p, t => try {
                 let _ = p.send(t, [txn_record(1, "out")])?
-                p.send_progress(t, g, done)?
-            }
-            // The rejoin delivers the input again, to whichever member owns the partition then.
-            let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }
+            } }
             assert n == 1
-            assert r is .Err(ClientError.Broker { .. })
+            assert r is .Aborted { reason: ClientError.Broker { .. } }
+            // The progress was handed back as undone, so the rejoin delivers the input again.
+            let again = g.poll()?
+            let redelivered = again.len()
+            let _ = g.retry(again.done())
+            assert redelivered == 1
             assert MemoryControl.committed("ctp", TXN_TOPIC, 0) == -1
             assert txn_values(Isolation.ReadCommitted, "out")?.is_empty()
             assert !MemoryControl.transaction_open("ctp-zombie")

@@ -36,25 +36,23 @@ fn txn_values(isolation: Isolation, marker: str) -> Vec<str> needs { Kafka } fai
     found
 }
 
-@derive(Copy)
-struct Deliberate {}
+/// The reason a test's transaction body gives to abort on purpose.
+fn deliberate() -> ClientError {
+    ClientError.Config { error: ConfigError { reason: "deliberate" } }
+}
 
 fn txn_producer(id: str) -> TransactionalProducer needs { Kafka } fails { ClientError } {
     TransactionalProducer.init(TxnConfig { transactional_id: id.clone() })?
 }
 
-/// Runs a transaction whose body sends `records` and then fails on purpose. True if it was aborted.
-fn failing_transaction(mut p: TransactionalProducer, records: [ProducerRecord]) -> bool needs { Kafka } fails { ClientError } {
-    try {
-        p.transaction { p, t =>
-            let _ = p.send(t, records)?
-            fail Deliberate {}
-        }?
-        false
-    } catch {
-        Deliberate {} => true
-        _ => ?
-    }
+/// Runs a transaction whose body sends `records` and then aborts on purpose. True if it was aborted
+/// for that reason.
+fn failing_transaction(mut p: TransactionalProducer, records: [ProducerRecord]) -> bool needs { Kafka } {
+    let r = p.transaction { p, t => try {
+        let _ = p.send(t, records)?
+        fail deliberate()
+    } }
+    r is .Aborted { reason: ClientError.Config { .. } }
 }
 
 @tag("it", "broker")
@@ -78,31 +76,29 @@ test "memory: committed records become visible together, aborted ones never do" 
     }
 }
 
-/// The checks of "committed records become visible together, aborted ones never do", against whichever broker `c` talks to.
+/// The checks of "committed records become visible together, aborted ones never do", against whichever broker `Kafka` talks to.
 fn scenario_committed_records_become_visible_together_aborted() needs { Kafka, std.sys.Clock } fails { ClientError } {
     let m = "txn-${std.sys.Clock.now()}-"
     let p = txn_producer("blood-it-$m")?
     defer p.close()
     check(p.state() == .Ready, "a new transactional producer is Ready")?
 
-    // The scoped form commits when the body returns...
-    p.transaction { p, t =>
+    // A transaction commits when the body returns .Ok...
+    let first = p.transaction { p, t => try {
         let sent = p.send(t, [txn_record(0, "${m}c1"), txn_record(1, "${m}c2")])?
         check(sent.len() == 2, "one result per record in the transaction")?
         check(sent[0].partition == 0, "c1 on partition 0")?
         check(sent[1].partition == 1, "c2 on partition 1")?
         // Not committed yet: a read_committed consumer can't see them.
         check(txn_values(Isolation.ReadCommitted, m)?.is_empty(), "records of an open transaction hidden from read_committed")?
-    }?
-    // ...and aborts when it fails.
-    check(failing_transaction(mut p, [txn_record(0, "${m}a1")])?, "a failing scoped transaction aborts")?
+    } }
+    check(first is .Committed, "a transaction whose body returns commits")?
+    // ...and aborts when it returns .Err.
+    check(failing_transaction(mut p, [txn_record(0, "${m}a1")]), "a failing transaction aborts")?
     check(p.state() == .Ready, "Ready again after the abort")?
-
-    // The token form: begin hands out a Txn that only commit or abort take back.
-    let t = p.begin()?
-    let sent = try p.send(t, [txn_record(1, "${m}c3")])
-    p.commit(t)?
-    check(sent.is_ok(), "a send with a begun Txn succeeds")?
+    // The producer goes on after an abort.
+    let third = p.transaction { p, t => try { let _ = p.send(t, [txn_record(1, "${m}c3")])? } }
+    check(third is .Committed, "a transaction after an aborted one commits")?
 
     let committed = txn_values(Isolation.ReadCommitted, m)?
     let want: Vec<str> = ["${m}c1", "${m}c2", "${m}c3"]
@@ -133,98 +129,83 @@ test "memory: a second producer with the same transactional id fences the first"
     }
 }
 
-/// The checks of "a second producer with the same transactional id fences the first", against whichever broker `c` talks to.
+/// The checks of "a second producer with the same transactional id fences the first", against whichever broker `Kafka` talks to.
 fn scenario_a_second_producer_with_the_same() needs { Kafka, std.sys.Clock } fails { ClientError } {
     let m = "fence-${std.sys.Clock.now()}-"
     let first = txn_producer("blood-it-$m")?
     defer first.close()
-    let t = first.begin()?
-    let sent = try first.send(t, [txn_record(0, "${m}zombie")])
-    // The newer instance takes over the id and aborts the open transaction.
-    let takeover = try txn_producer("blood-it-$m")
-    let r = try first.commit(t)
-    let second = match move takeover {
-        .Ok(p) => p
-        .Err(e) => fail e
-    }
-    defer second.close()
-    check(sent.is_ok(), "the zombie's send went out before the takeover")?
-    check(r.is_err(), "the zombie's commit is refused after the takeover")?
+    let r = first.transaction { p, t => try {
+        let _ = p.send(t, [txn_record(0, "${m}zombie")])?
+        // A newer instance takes over the id and aborts the open transaction.
+        let takeover = txn_producer("blood-it-$m")?
+        let _ = takeover.close()
+    } }
+    check(r is .Fenced { .. }, "the zombie's commit ends Fenced after the takeover")?
     check(first.state() == .Fenced, "the zombie is Fenced")?
-    let again = try first.begin()
-    let refused = match move again {
-        .Ok(t2) => {
-            first.abort(t2)?
-            false
-        }
-        .Err(_) => true
-    }
-    check(refused, "a fenced producer cannot begin again")?
+    let again = first.transaction { p, t => try { let _ = p.send(t, [txn_record(0, "${m}again")])? } }
+    check(again is .Fenced { .. }, "every later transaction of a fenced producer ends Fenced")?
 
-    second.transaction { p, t =>
-        let _ = p.send(t, [txn_record(0, "${m}live")])?
-    }?
+    let second = txn_producer("blood-it-$m")?
+    defer second.close()
+    let live = second.transaction { p, t => try { let _ = p.send(t, [txn_record(0, "${m}live")])? } }
+    check(live is .Committed, "the newest producer commits")?
     let seen = txn_values(Isolation.ReadCommitted, m)?
     let want: Vec<str> = ["${m}live"]
     check(seen == want, "read_committed sees only the new producer's record")?
 }
 
 @tag("it", "broker")
-test "txn broker: offsets sent with a transaction are committed only if it commits" {
+test "txn broker: progress a later poll superseded aborts the transaction, and commits nothing" {
     provide { std.sys.Host, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
             txn_topic()?
-            scenario_offsets_sent_with_a_transaction_are()?
+            scenario_stale_progress_aborts()?
         }
     }
 }
 
-test "memory: offsets sent with a transaction are committed only if it commits" {
+test "memory: progress a later poll superseded aborts the transaction, and commits nothing" {
     provide { std.sys.Clock.Test, Network.Memory } {
         provide { Kafka.Live(memory_config()) } {
             txn_topic()?
-            scenario_offsets_sent_with_a_transaction_are()?
+            scenario_stale_progress_aborts()?
         }
     }
 }
 
-/// The checks of "offsets sent with a transaction are committed only if it commits", against whichever broker `c` talks to.
-fn scenario_offsets_sent_with_a_transaction_are() needs { Kafka, std.sys.Clock } fails { ClientError } {
-    let m = "offsets-${std.sys.Clock.now()}"
-    let group = "it-txn-group-$m"
+/// The checks of "progress a later poll superseded aborts the transaction, and commits nothing", against whichever broker `Kafka` talks to.
+fn scenario_stale_progress_aborts() needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let m = "stale-${std.sys.Clock.now()}"
+    let group = "it-txn-stale-$m"
+    let input: Vec<ProducerRecord> = [ProducerRecord { topic: TXN_TOPIC, partition: .Some(1), key: bytes(m), value: bytes("$m-in") }]
+    let meta = send_plain(input)?
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics: [TXN_TOPIC], consumer: ConsumerConfig { max_wait: std.time.millis(100), isolation: .ReadCommitted } })?
+    defer g.close()
     let p = txn_producer("blood-it-$m")?
     defer p.close()
 
-    let aborted = try {
-        p.transaction { p, t =>
-            let _ = p.send(t, [txn_record(0, "$m-aborted")])?
-            p.send_offsets(t, group, -1, "", [PartitionOffset { topic: TXN_TOPIC, partition: 1, offset: 5 }])?
-            fail Deliberate {}
-        }?
-        false
-    } catch {
-        Deliberate {} => true
-        _ => ?
-    }
-    check(aborted, "the failing transaction aborted")?
-    check(committed_offset(group, TXN_TOPIC, 1)? == -1, "offsets sent with an aborted transaction not committed")?
-
-    p.transaction { p, t =>
-        let _ = p.send(t, [txn_record(0, "$m-committed")])?
-        p.send_offsets(t, group, -1, "", [PartitionOffset { topic: TXN_TOPIC, partition: 1, offset: 7 }])?
-    }?
-    // The coordinator applies the offsets when the commit marker lands, which can lag a little.
-    let deadline = deadline_in(10)
-    let committed = loop {
-        let o = committed_offset(group, TXN_TOPIC, 1)?
-        if o >= 0 || std.sys.Clock.now() >= deadline {
-            break o
+    let first = until_marker(mut g, m)?
+    // Polling again before the transaction supersedes `first`, and delivers its records again.
+    let polled = try until_marker(mut g, m)
+    let current = match move polled {
+        .Ok(done) => done
+        .Err(e) => {
+            let _ = g.retry(first)
+            fail e
         }
-        std.sys.Clock.sleep(std.time.millis(100))
     }
-    check(committed == 7, "offsets sent with a committed transaction committed")?
+    let stale = p.transaction_with(mut g, first) { p, t => try { let _ = p.send(t, [txn_record(0, "$m-out-stale")])? } }
+    let after_stale = try committed_offset(group, TXN_TOPIC, 1)
+    let fresh = p.transaction_with(mut g, current) { p, t => try { let _ = p.send(t, [txn_record(0, "$m-out-current")])? } }
+    check(stale is .Aborted { reason: ClientError.Config { .. } }, "a transaction with superseded progress aborts")?
+    check(after_stale? == -1, "no offset committed by the aborted transaction")?
+    check(fresh is .Committed, "the transaction with the current progress commits")?
+    check(committed_after(group, 1, 10)? > meta[0].offset, "the committed transaction committed the input's offset")?
+    let out = txn_values(Isolation.ReadCommitted, "$m-out")?
+    let want: Vec<str> = ["$m-out-current"]
+    check(out == want, "read_committed sees only the committed output")?
 }
 
 @tag("it", "broker")
@@ -248,7 +229,7 @@ test "memory: a Txn of another producer is refused" {
     }
 }
 
-/// The checks of "a Txn of another producer is refused", against whichever broker `c` talks to.
+/// The checks of "a Txn of another producer is refused", against whichever broker `Kafka` talks to.
 fn scenario_a_txn_of_another_producer_is() needs { Kafka, std.sys.Clock } fails { ClientError } {
     let m = "foreign-${std.sys.Clock.now()}"
     let a = txn_producer("blood-it-$m-a")?
@@ -256,11 +237,14 @@ fn scenario_a_txn_of_another_producer_is() needs { Kafka, std.sys.Clock } fails 
     let b = txn_producer("blood-it-$m-b")?
     defer b.close()
     // Same serial (each is on its first transaction), different producer.
-    b.transaction { p, t => let _ = p.send(t, [txn_record(0, "$m-b")])? }?
-    let ta = a.begin()?
-    let wrong = try b.send(ta, [txn_record(0, "x")])
-    a.abort(ta)?
-    check(wrong is .Err(ClientError.Config { .. }), "a send with another producer's Txn refused as a config error")?
+    let first = b.transaction { p, t => try { let _ = p.send(t, [txn_record(0, "$m-b")])? } }
+    check(first is .Committed, "b's own transaction commits")?
+    let r = a.transaction { p, t => try {
+        let wrong = try b.send(t, [txn_record(0, "x")])
+        check(wrong is .Err(ClientError.Config { .. }), "a send with another producer's Txn refused as a config error")?
+        let _ = p.state()
+    } }
+    check(r is .Committed, "the Txn's own transaction is unharmed")?
     check(a.state() == .Ready, "the Txn's owner still Ready")?
     check(b.state() == .Ready, "the producer handed the wrong Txn still Ready")?
 }
@@ -286,7 +270,7 @@ test "memory: consume, transform, produce: an aborted transaction's input comes 
     }
 }
 
-/// The checks of "consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it", against whichever broker `c` talks to.
+/// The checks of "consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it", against whichever broker `Kafka` talks to.
 fn scenario_consume_transform_produce_an_aborted_transaction() needs { Kafka, std.sys.Clock } fails { ClientError } {
     let m = "ctp-${std.sys.Clock.now()}"
     let group = "it-txn-ctp-$m"
@@ -298,47 +282,49 @@ fn scenario_consume_transform_produce_an_aborted_transaction() needs { Kafka, st
     defer p.close()
 
     let first = until_marker(mut g, m)?
-    let outcome = try {
-        p.transaction { p, t =>
-            let _ = p.send(t, [txn_record(1, "$m-out-1")])?
-            p.send_progress(t, g, first)?
-            fail Deliberate {}
-        }?
-        "committed"
-    } catch {
-        Deliberate {} => "aborted"
-        e => e.show()
-    }
-    // Rolled back: the input is delivered again.
-    check(g.retry(first) == .Recorded, "the aborted lease handed back for retry")?
-    check(outcome == "aborted", "the failing transaction aborted")?
+    let aborted = p.transaction_with(mut g, first) { p, t => try {
+        let _ = p.send(t, [txn_record(1, "$m-out-1")])?
+        fail deliberate()
+    } }
+    check(aborted is .Aborted { reason: ClientError.Config { .. } }, "the failing transaction aborted")?
     check(committed_offset(group, TXN_TOPIC, 0)? == -1, "no offset committed by the aborted transaction")?
 
+    // Rolled back: the scope handed the lease back for retry, so the input is delivered again.
     let second = until_marker(mut g, m)?
-    let r = try p.transaction { p, t =>
-        let _ = p.send(t, [txn_record(1, "$m-out-2")])?
-        p.send_progress(t, g, second)?
-    }
-    let ok = r.is_ok()
-    let progress = if ok { g.accept(second) } else { g.retry(second) }
-    check(ok, "the second transaction committed")?
-    check(progress == .Recorded, "the committed lease accepted")?
-    let deadline = deadline_in(10)
-    let committed = loop {
-        let o = committed_offset(group, TXN_TOPIC, 0)?
-        if o >= 0 || std.sys.Clock.now() >= deadline {
-            break o
-        }
-        std.sys.Clock.sleep(std.time.millis(100))
-    }
-    check(committed > meta[0].offset, "the committed transaction committed the input's offset")?
+    let committed = p.transaction_with(mut g, second) { p, t => try { let _ = p.send(t, [txn_record(1, "$m-out-2")])? } }
+    check(committed is .Committed, "the second transaction committed")?
+    check(accepted_past(g, 0, meta[0].offset), "the committed lease accepted")?
+    check(committed_after(group, 0, 10)? > meta[0].offset, "the committed transaction committed the input's offset")?
     let out = txn_values(Isolation.ReadCommitted, "$m-out")?
     let want: Vec<str> = ["$m-out-2"]
     check(out == want, "read_committed sees only the committed output")?
 }
 
-/// Polls until a lease holds the record keyed `marker` (or 30 s pass) and returns that lease as
-/// processed. Earlier leases are accepted as they come.
+/// The offset `group` committed on `partition` of `TXN_TOPIC`, waiting up to `seconds` for one: the
+/// coordinator applies a transaction's offsets when the commit marker lands, which can lag a little.
+fn committed_after(group: str, partition: i32, seconds: u64) -> i64 needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(seconds)
+    loop {
+        let o = committed_offset(group, TXN_TOPIC, partition)?
+        if o >= 0 || std.sys.Clock.now() >= deadline {
+            break o
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Whether `g` accepted progress past `offset` on `partition` of `TXN_TOPIC`.
+fn accepted_past(g: GroupConsumer, partition: i32, offset: i64) -> bool {
+    for o in g.processed() {
+        if o.topic == TXN_TOPIC && o.partition == partition && o.offset > offset {
+            return true
+        }
+    }
+    false
+}
+
+/// Polls until a lease holds the record keyed `marker` and returns that lease as processed. Earlier
+/// leases are accepted as they come. Fails if the record doesn't come within 30 s.
 fn until_marker(mut g: GroupConsumer, marker: str) -> Processed needs { Kafka, std.sys.Clock } fails { ClientError } {
     let deadline = deadline_in(30)
     loop {
@@ -349,9 +335,10 @@ fn until_marker(mut g: GroupConsumer, marker: str) -> Processed needs { Kafka, s
                 break true
             }
         } else { false }
-        if found || std.sys.Clock.now() >= deadline {
+        if found {
             break l.done()
         }
         let _ = g.accept(l.done())
+        check(std.sys.Clock.now() < deadline, "the record keyed $marker arrives")?
     }
 }

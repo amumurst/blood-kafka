@@ -1,0 +1,18 @@
+/// Code that must not compile: each function calls a method `kafka` keeps private, which would skip the
+/// bookkeeping of the public API. `tools/compile-fail/check.sh` expects `blood check` to refuse every one.
+namespace methods
+
+/// Ending a transaction by hand could commit one whose send failed, or forget to hand back the group's
+/// progress: the scopes and `OwnedTxn` end it.
+pub fn commit_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
+    let _ = try p.commit_txn()
+}
+
+pub fn abort_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
+    let _ = try p.abort_txn()
+}
+
+/// Offsets go into a transaction only with a group's progress, which is then handed back to the group.
+pub fn offsets_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
+    let _ = try p.commit_offsets("g", -1, "", [])
+}

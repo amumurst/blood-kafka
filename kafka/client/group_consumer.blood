@@ -100,7 +100,7 @@ pub enum Commit {
 /// The outcome of `accept`.
 @derive(Copy, Eq, Show)
 pub enum Progress {
-    /// Recorded: the next `commit_accepted` (or `TransactionalProducer.send_group_offsets`) includes it.
+    /// Recorded: the next `commit_accepted` (or a `TransactionalProducer.transaction_with`) includes it.
     Recorded
     /// As `Commit.Stale`.
     Stale
@@ -286,9 +286,9 @@ pub fn GroupConsumer.commit(mut g: GroupConsumer, move p: Processed) -> Commit n
     }
 }
 
-/// Records the progress without committing, to commit several leases at once with `commit_accepted`, or
-/// with a transaction through `TransactionalProducer.send_group_offsets`. Records the lease didn't
-/// finish are fetched again.
+/// Records the progress without committing, to commit several leases at once with `commit_accepted`.
+/// Records the lease didn't finish are fetched again. (`TransactionalProducer.transaction_with` does
+/// this itself after its transaction commits.)
 pub fn GroupConsumer.accept(mut g: GroupConsumer, move p: Processed) -> Progress {
     let Processed { seq, count, live } = p
     if seq != g.seq || g.settled {

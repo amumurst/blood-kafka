@@ -16,7 +16,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   default (producer id and per-partition sequences), so its retries never duplicate records, and a send that gives
   up hands back exactly the records it didn't write (see below).
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
-  abort, consume-transform-produce with `send_group_offsets`), with the transaction as a linear token (see below).
+  abort, consume-transform-produce with `transaction_with`), with the outcome as a value (see below).
 - Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
@@ -746,64 +746,106 @@ too.
 
 ## Transactions
 
-A transaction is a linear `Txn` token. `send` and `send_offsets` require it, and only `commit` or `abort` take
-it back. The usual form is the scope, which commits when the body returns and aborts when it fails:
+`transaction` runs a body in a transaction and returns how it ended. Inside the body, a `Txn` token proves the
+transaction is open: `send` needs it. `transaction_with` also commits a group consumer's progress in the
+transaction, so the input's offsets and the output commit together or not at all, and afterwards hands that
+progress back to the group itself: accepted after a commit, retried after an abort, so the input comes back.
+This is consume-transform-produce, exactly once:
 
 ```blood
-let p = TransactionalProducer.init(TxnConfig { transactional_id: "orders-enricher" })?
-defer p.close()
-let lease = g.poll()?
-let enriched = enrich(lease.records.view_of())
-let done = lease.done()                         // linear: no `?` until it's handed back
-let r = try p.transaction { p, t =>
-    let _ = p.send(t, enriched)?
-    p.send_progress(t, g, done)?                // the consumer's offsets, committed atomically with the records
+/// Reads orders, writes them enriched, and commits both exactly once.
+fn enrich_orders(running: || -> bool) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig {
+        group_id: "orders-enricher",
+        topics: ["orders"],
+        consumer: kafka.ConsumerConfig { isolation: .ReadCommitted },
+    })?
+    defer g.close()
+    let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: "orders-enricher" })?
+    defer p.close()
+    while running() {
+        let lease = g.poll()?
+        let enriched = enrich(lease)
+        let done = lease.done()                         // linear: hand it straight to the transaction
+        let outcome = p.transaction_with(mut g, done) { p, t => try {
+            let _ = p.send(t, enriched)?
+        } }
+        match outcome {
+            .Committed => {}
+            .Aborted { reason } => log_abort(reason)   // rolled back; the input comes back on the next poll
+            .Fenced { error } => fail error            // another instance took over this transactional id
+        }
+    }
 }
-let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }   // aborted: the input comes back
+
+fn enrich(lease: kafka.Lease) -> Vec<kafka.ProducerRecord> {
+    let out: Vec<kafka.ProducerRecord> = []
+    for i in 0..lease.len() {
+        out.push(kafka.ProducerRecord { topic: "orders.enriched", key: lease.records[i].key.clone(), value: lease.records[i].value.clone() })
+    }
+    out
+}
+
+fn log_abort(reason: kafka.ClientError) { let _ = reason }
 ```
+
+Without a consumer, `p.transaction { p, t => try { ... } }` does the same for records alone. The body returns
+`Result<(), ClientError>`: `.Ok` commits, `.Err(reason)` aborts with that reason. Nothing fails out of either
+scope; every way a transaction ends is a `TxnOutcome` (`Committed`, `Aborted { reason }`, `Fenced { error }`).
 
 | Mistake | What happens |
 |---|---|
-| Sending before `init`, or outside a transaction | Compile error: `send` needs a `Txn`, and only an initialised producer hands one out |
-| Leaving a transaction open, including through `?` | Compile error (`linear_not_consumed`) |
-| Committing or aborting twice | Compile error (`use_after_move`) |
-| Ending the transaction inside the scope's body | Compile error: the body only gets a view of the `Txn` |
+| Sending before `init`, or outside a transaction | Compile error: `send` needs a `Txn`, and only a running transaction hands one out |
+| Leaving a transaction open, or ending it twice | Can't be written: the scope starts and ends it, and there is no `begin`, `commit` or `abort` to call |
+| Committing offsets without the progress they stand for | Can't be written: offsets go in only as a lease's `Processed`, with `transaction_with` |
+| Forgetting to accept or retry the progress after the transaction | Can't happen: `transaction_with` does it |
+| `?` between finishing a lease and the transaction | Compile error: `Processed` is linear, so hand it straight to `transaction_with` |
 | Forgetting `close` | Compile error; `close` aborts a failed transaction |
-| `?` between finishing a lease and the transaction's outcome | Compile error: `accept` the progress after a commit, `retry` it after an abort |
-| A token from another producer or transaction | Refused at runtime |
+| Progress a later poll superseded | `Aborted`: its records may already be another member's |
+| A token from another producer, or a transaction inside another's body | Refused at runtime: `send` fails, or the inner transaction ends `Aborted` |
+| Going on after being fenced | Runtime: every later transaction ends `Fenced` (the owned API below makes this a compile error) |
 
-After a failed transaction the next `begin` aborts what's left of it, by bumping the epoch. If another instance
-fences the producer, every later `begin` fails.
+After a failed transaction whose abort didn't get through, the next transaction aborts what's left of it first, by
+bumping the epoch.
 
 ### Owning the producer
 
-The token API above leaves the producer in scope after it's fenced; using it again fails only at runtime.
-The second API moves the producer into the transaction and hands it back through the outcome. A fenced
+The scoped API above leaves the producer in scope after it's fenced; using it again fails only at runtime.
+The second API moves the producer into the transaction and hands it back through how it `Ended`. A fenced
 producer just isn't there any more:
 
 ```blood
-loop (p: TransactionalProducer = producer) {
-    let t = match move p.open() {
-        .Open { txn } => txn
-        .NotOpened { producer, error } => { report(error); continue(producer) }
-        .Fenced { error } => break                     // no producer to misuse
-    }
-    let sent = try t.send(records)
-    match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
-        .Committed { producer } | .Aborted { producer, .. } | .Unfinished { producer, .. } => continue(producer)
-        .Fenced { .. } => break
+/// Sends each batch in its own transaction until the producer is fenced, and gives it back otherwise.
+fn send_batches(move producer: kafka.TransactionalProducer, batches: [Vec<kafka.ProducerRecord>]) -> Option<kafka.TransactionalProducer> needs { kafka.Kafka } {
+    loop (p: kafka.TransactionalProducer = producer, i: u64 = 0) {
+        if i == batches.len() { break .Some(p) }
+        let t = match move p.open() {
+            .Open { txn } => txn
+            .NotOpened { producer, .. } => continue(producer, i)     // try again
+            .Fenced { .. } => break .None                            // no producer to misuse
+        }
+        let sent = try t.send(batches[i])
+        match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
+            .Committed { producer } => continue(producer, i + 1)
+            .Aborted { producer, .. } => continue(producer, i)
+            .Fenced { .. } => break .None
+        }
     }
 }
 ```
 
+With a consumer, `t.commit_with(mut g, done)` commits the progress in the transaction and hands it back like
+`transaction_with`; to abort instead, `g.retry(done)` and `t.abort()`.
+
 Why both exist:
-- **Token API.** The producer stays a local guarded by `defer p.close()`, so `?` works around transactions.
-  Fencing is a runtime refusal. Use it when transactions are one part of a larger program.
+- **Scoped API.** The producer stays a local guarded by `defer p.close()`, so `?` works around transactions.
+  Fencing is a runtime outcome. Use it when transactions are one part of a larger program.
 - **Owned API.** Fencing is a type-level fact, and every way a transaction ends must be matched. The cost: while a
   transaction is open the producer lives inside it, so `defer` can't guard it, and every fallible step in between
   must be handled rather than `?`-ed. Use it for a dedicated loop where being fenced must end this instance's work.
 
-Both share one implementation, and a producer can switch between them between transactions.
+Both run on one implementation (starting, the group's offsets, ending, the progress bookkeeping), and a producer
+can switch between them between transactions.
 
 ## Broker errors
 
@@ -918,7 +960,10 @@ So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactio
 `g.consumer.seek(..)` on a `GroupConsumer` (around the group's lease and offset bookkeeping), or changing a
 `Producer`'s delivery or a `Consumer`'s positions doesn't compile (`sealed_field_write`). The `Kafka` service's
 raw operations (sending a frame, forgetting the controller) are private operations of the service, which only
-`kafka` itself can call, and the cluster state behind `Kafka.Live` is a private type. `tools/compile-fail/check.sh` checks that each of these is refused, and CI runs it.
+`kafka` itself can call, and the cluster state behind `Kafka.Live` is a private type. Starting, committing or
+aborting a transaction, and sending offsets into one, are `priv` methods of `TransactionalProducer`, so only the
+scopes and `OwnedTxn` do them (`dot_call` from outside). `tools/compile-fail/check.sh` checks that each of these
+is refused, and CI runs it.
 
 ## Testing without a broker
 

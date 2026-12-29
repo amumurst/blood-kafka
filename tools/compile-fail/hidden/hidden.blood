@@ -24,3 +24,9 @@ pub fn hold_the_cluster() {
 pub fn raw_acks() {
     let _ = kafka.acks_code(kafka.delivery_acks(.Leader))
 }
+
+/// Starting a transaction by hand could leave it open: only `transaction`, `transaction_with` and `open`
+/// start one, and they end it.
+pub fn begin_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
+    let _ = try kafka.open_txn(mut p)
+}

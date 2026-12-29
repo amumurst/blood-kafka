@@ -251,14 +251,12 @@ test "memory faults: a partition leader moving in the middle of a transaction" {
         provide { Kafka.Live(memory_config()) } {
             let p = TransactionalProducer.init(TxnConfig { transactional_id: "moving-leader" })?
             defer p.close()
-            let t = p.begin()?
-            let sent = try p.send(t, [memory_record(0, "a"), memory_record(1, "x")])
-            MemoryControl.move_leader("t", 0, two)
-            let again = try p.send(t, [memory_record(0, "b")])
-            let committed = try p.commit(t)
-            assert sent is .Ok(_)
-            assert again is .Ok(_)
-            assert committed is .Ok(_)
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a"), memory_record(1, "x")])?
+                MemoryControl.move_leader("t", 0, two)
+                let _ = p.send(t, [memory_record(0, "b")])?
+            } }
+            assert r is .Committed
             assert !MemoryControl.transaction_open("moving-leader")
             let want: Vec<str> = ["a", "b", "x"]
             assert values_in("t", Isolation.ReadCommitted)? == want
@@ -273,12 +271,11 @@ test "memory faults: the transaction coordinator moving before EndTxn" {
         provide { Kafka.Live(memory_config()) } {
             let p = TransactionalProducer.init(TxnConfig { transactional_id: "moving-coordinator" })?
             defer p.close()
-            let t = p.begin()?
-            let sent = try p.send(t, [memory_record(0, "a"), memory_record(1, "x")])
-            MemoryControl.move_coordinator("moving-coordinator", two)
-            let committed = try p.commit(t)
-            assert sent is .Ok(_)
-            assert committed is .Ok(_)
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a"), memory_record(1, "x")])?
+                MemoryControl.move_coordinator("moving-coordinator", two)
+            } }
+            assert r is .Committed
             assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
             assert !MemoryControl.transaction_open("moving-coordinator")
             let want: Vec<str> = ["a", "x"]
@@ -292,24 +289,27 @@ test "memory faults: the group coordinator moving before TxnOffsetCommit" {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(1, "x")])?
+            let g = joined_consumer("g")?
+            defer g.close()
             let p = TransactionalProducer.init(TxnConfig { transactional_id: "moving-group" })?
             defer p.close()
-            let t = p.begin()?
-            let sent = try p.send(t, [memory_record(0, "a")])
-            // The client looks the group coordinator up for each send_offsets, so it finds node 2 at once.
-            MemoryControl.move_coordinator("g", two)
-            let moved = try p.send_offsets(t, "g", -1, "", [PartitionOffset { topic: "t", partition: 0, offset: 1 }])
-            // The coordinator moving again between the lookup and the commit: node 2 says NOT_COORDINATOR.
-            MemoryControl.error_next(kafka.protocol.TXN_OFFSET_COMMIT.key, .NotCoordinator)
-            let offsets = try p.send_offsets(t, "g", -1, "", [PartitionOffset { topic: "t", partition: 1, offset: 5 }])
-            let committed = try p.commit(t)
-            assert sent is .Ok(_)
-            assert moved is .Ok(_)
-            assert offsets is .Ok(_)
-            assert committed is .Ok(_)
-            assert MemoryControl.requests(kafka.protocol.TXN_OFFSET_COMMIT.key) == 3
+            let l = g.poll()?
+            let n = l.len()
+            let done = l.done()
+            let r = p.transaction_with(mut g, done) { p, t => try {
+                let _ = p.send(t, [memory_record(0, "out")])?
+                // The group's offsets go after the body, and the client looks the group coordinator up
+                // for them, so it finds node 2 at once.
+                MemoryControl.move_coordinator("g", two)
+                // The coordinator moving again between the lookup and the commit: node 2 says NOT_COORDINATOR.
+                MemoryControl.error_next(kafka.protocol.TXN_OFFSET_COMMIT.key, .NotCoordinator)
+            } }
+            assert n == 2
+            assert r is .Committed
+            assert MemoryControl.requests(kafka.protocol.TXN_OFFSET_COMMIT.key) == 2
             assert MemoryControl.committed("g", "t", 0) == 1
-            assert MemoryControl.committed("g", "t", 1) == 5
+            assert MemoryControl.committed("g", "t", 1) == 1
         }
     }
 }
@@ -320,12 +320,11 @@ test "memory faults: a lost EndTxn reply is retried, and the transaction commits
         provide { Kafka.Live(memory_config()) } {
             let p = TransactionalProducer.init(TxnConfig { transactional_id: "lost-end" })?
             defer p.close()
-            let t = p.begin()?
-            let sent = try p.send(t, [memory_record(0, "a")])
-            MemoryControl.drop_reply_next(kafka.protocol.END_TXN.key)
-            let committed = try p.commit(t)
-            assert sent is .Ok(_)
-            assert committed is .Ok(_)
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a")])?
+                MemoryControl.drop_reply_next(kafka.protocol.END_TXN.key)
+            } }
+            assert r is .Committed
             // One record and one commit marker.
             assert MemoryControl.batch_count("t", 0) == 2
             let want: Vec<str> = ["a"]
@@ -359,12 +358,11 @@ test "memory faults: a transactional produce whose reply is lost is written once
         provide { Kafka.Live(memory_config()) } {
             let p = TransactionalProducer.init(TxnConfig { transactional_id: "lost-produce" })?
             defer p.close()
-            let t = p.begin()?
             MemoryControl.drop_reply_next(kafka.protocol.PRODUCE.key)
-            let sent = try p.send(t, [memory_record(0, "a"), memory_record(0, "b")])
-            let committed = try p.commit(t)
-            assert sent is .Ok(_)
-            assert committed is .Ok(_)
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a"), memory_record(0, "b")])?
+            } }
+            assert r is .Committed
             // One record batch and one commit marker.
             assert MemoryControl.batch_count("t", 0) == 2
             let want: Vec<str> = ["a", "b"]

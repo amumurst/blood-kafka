@@ -1,30 +1,31 @@
 /// Transactions that own the producer: `open` moves the `TransactionalProducer` into an `OwnedTxn`, and
-/// `commit` or `abort` hand it back through a `TxnOutcome`, except when it was fenced. Then there's no
+/// `commit` or `abort` hand it back through an `Ended`, except when it was fenced. Then there's no
 /// producer left to misuse.
 ///
 /// Why there are two APIs:
 ///
-/// - **Borrowed** (`begin`/`transaction` with a `Txn` token, in `transaction.blood`). The producer stays a
-///   local you `defer p.close()` on, so `?` works around transactions. You can't forget to end one.
-///   After fencing, though, the producer is still in scope, and only refuses at runtime (`begin` fails).
-///   Use it when transactions are one part of a larger program.
-/// - **Owned** (this file). Fencing is a variant of the outcome with no producer in it, so code that keeps
-///   using a zombie doesn't compile, and every outcome (committed, aborted, left to abort later, fenced)
-///   must be matched. The cost: while a transaction is open the producer lives inside it, so nothing
-///   guards it with `defer`, and every fallible step in between must be handled rather than `?`-ed. Use
-///   it for a dedicated processing loop where being fenced must end this instance's work.
+/// - **Scoped** (`transaction`/`transaction_with`, in `transaction.blood`). The producer stays a local
+///   you `defer p.close()` on, so `?` works around transactions, and the body can't leave one open.
+///   After fencing, though, the producer is still in scope: every later transaction only ends
+///   `TxnOutcome.Fenced` at runtime. Use it when transactions are one part of a larger program.
+/// - **Owned** (this file). Fencing is a variant of `Ended` with no producer in it, so code that keeps
+///   using a zombie doesn't compile, and every ending must be matched. The cost: while a transaction is
+///   open the producer lives inside it, so nothing guards it with `defer`, and every fallible step in
+///   between must be handled rather than `?`-ed. Use it for a dedicated processing loop where being
+///   fenced must end this instance's work.
 ///
-/// Both share one implementation, and a producer can switch between them between transactions.
+/// Both run on one implementation (starting, the group offsets, ending, the `accept`/`retry` of the
+/// progress), and a producer can switch between them between transactions.
 namespace kafka
 
-/// An open transaction that owns its producer. Must end in `commit` or `abort`.
+/// An open transaction that owns its producer. Must end in `commit`, `commit_with` or `abort`.
 pub linear struct OwnedTxn {
     priv producer: TransactionalProducer
     priv txn: Txn
 }
 
 /// The result of `TransactionalProducer.open`.
-pub linear enum Opened {
+pub enum Opened {
     Open { txn: OwnedTxn }
     /// The transaction couldn't start (for example, aborting the previous failed one didn't get through).
     /// The producer is back, unchanged.
@@ -34,13 +35,12 @@ pub linear enum Opened {
 }
 
 /// How an `OwnedTxn` ended.
-pub linear enum TxnOutcome {
+pub enum Ended {
     Committed { producer: TransactionalProducer }
-    /// Aborted: on request (`error` is `.None`), or because the commit failed (`error` says why).
-    Aborted { producer: TransactionalProducer, error: Option<ClientError> }
-    /// The transaction failed and the abort didn't get through either. The next `open` aborts it (or
-    /// the coordinator does, after `transaction_timeout`).
-    Unfinished { producer: TransactionalProducer, error: ClientError }
+    /// Rolled back: on request (`reason` is `.None`), or because the transaction failed (`reason` says
+    /// why). If the abort itself didn't get through, the producer is `MustAbort` and the next `open`
+    /// aborts first.
+    Aborted { producer: TransactionalProducer, reason: Option<ClientError> }
     /// Another producer took over the transactional id. This one is gone; the coordinator has aborted
     /// the transaction.
     Fenced { error: ClientError }
@@ -48,12 +48,12 @@ pub linear enum TxnOutcome {
 
 /// Starts a transaction that owns the producer.
 pub fn TransactionalProducer.open(move p: TransactionalProducer) -> Opened needs { Kafka } {
-    let r = try p.begin()
+    let r = try open_txn(mut p)
     match move r {
         .Ok(txn) => .Open { txn: OwnedTxn { producer: p, txn } }
         .Err(error) => {
             if p.state is .Fenced { .. } {
-                p.discard()
+                discard_producer(move p)
                 .Fenced { error }
             } else {
                 .NotOpened { producer: p, error }
@@ -62,72 +62,53 @@ pub fn TransactionalProducer.open(move p: TransactionalProducer) -> Opened needs
     }
 }
 
-/// Writes `records` as part of the transaction. After a failure, only `abort` (or `commit`, which then
-/// aborts) is left.
+/// Writes `records` as part of the transaction. After a failure, the transaction can only abort:
+/// `commit` then aborts it.
 pub fn OwnedTxn.send(mut t: OwnedTxn, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Kafka } fails { ClientError } {
     t.producer.send(t.txn, records)?
 }
 
-pub fn OwnedTxn.send_offsets(mut t: OwnedTxn, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Kafka } fails { ClientError } {
-    t.producer.send_offsets(t.txn, group_id, generation_id, member_id, offsets)?
-}
-
-pub fn OwnedTxn.send_group_offsets(mut t: OwnedTxn, g: GroupConsumer) needs { Kafka } fails { ClientError } {
-    t.producer.send_group_offsets(t.txn, g)?
-}
-
-/// As `TransactionalProducer.send_progress`: `accept` `done` after `.Committed`, `retry` it otherwise.
-pub fn OwnedTxn.send_progress(mut t: OwnedTxn, g: GroupConsumer, done: Processed) needs { Kafka } fails { ClientError } {
-    t.producer.send_progress(t.txn, g, done)?
-}
-
 /// Commits, or aborts if the transaction failed before or during the commit.
-pub fn OwnedTxn.commit(move t: OwnedTxn) -> TxnOutcome needs { Kafka } {
+pub fn OwnedTxn.commit(move t: OwnedTxn) -> Ended needs { Kafka } {
     let OwnedTxn { producer, txn } = t
     let p = producer
-    if p.state == .MustAbort {
-        p.forget(txn)
-        let reason = txn_config_error("a send in the transaction failed")
-        return p.abort_after(.Some(reason))
-    }
-    let r = try p.commit(txn)
-    match move r {
-        .Ok(_) => .Committed { producer: p }
-        .Err(e) => p.abort_after(.Some(e))
-    }
+    let outcome = finish_txn(mut p, txn, .Ok(()))
+    p.ended(outcome)
+}
+
+/// As `TransactionalProducer.transaction_with`: commits `g`'s offsets with `done` in the transaction,
+/// then hands `done` back to `g` (`accept` after `.Committed`, `retry` otherwise). To abort instead,
+/// `g.retry(done)` and `abort`.
+pub fn OwnedTxn.commit_with(move t: OwnedTxn, mut g: GroupConsumer, move done: Processed) -> Ended needs { Kafka } {
+    let OwnedTxn { producer, txn } = t
+    let p = producer
+    let sent = txn_offsets(mut p, txn, g, done)
+    let outcome = finish_txn(mut p, txn, sent)
+    hand_back(mut g, done, outcome is .Committed)
+    p.ended(outcome)
 }
 
 /// Aborts: read_committed consumers never see the transaction's records.
-pub fn OwnedTxn.abort(move t: OwnedTxn) -> TxnOutcome needs { Kafka } {
+pub fn OwnedTxn.abort(move t: OwnedTxn) -> Ended needs { Kafka } {
     let OwnedTxn { producer, txn } = t
     let p = producer
-    p.forget(txn)
-    p.abort_after(.None)
-}
-
-/// Ends a transaction that won't commit, and says how it ended.
-fn TransactionalProducer.abort_after(move p: TransactionalProducer, move cause: Option<ClientError>) -> TxnOutcome needs { Kafka } {
+    let failed = abort_open_txn(mut p, txn)
     if p.state is .Fenced { .. } {
-        let error = p.fenced_error()
-        let _ = cause
-        p.discard()
+        let error = fenced_error_of(p)
+        discard_producer(move p)
         return .Fenced { error }
     }
-    if p.state == .Ready {
-        // Nothing is open any more.
-        return .Aborted { producer: p, error: cause }
-    }
-    let r = try p.abort_txn()
-    match move r {
-        .Ok(_) => .Aborted { producer: p, error: cause }
-        .Err(e) => {
-            if p.state is .Fenced { .. } {
-                let _ = cause
-                p.discard()
-                .Fenced { error: e }
-            } else {
-                .Unfinished { producer: p, error: e }
-            }
+    .Aborted { producer: p, reason: failed }
+}
+
+/// `outcome` with the producer handed back, unless it was fenced.
+priv fn TransactionalProducer.ended(move p: TransactionalProducer, move outcome: TxnOutcome) -> Ended {
+    match move outcome {
+        .Committed => .Committed { producer: p }
+        .Aborted { reason } => .Aborted { producer: p, reason: .Some(reason) }
+        .Fenced { error } => {
+            discard_producer(move p)
+            .Fenced { error }
         }
     }
 }

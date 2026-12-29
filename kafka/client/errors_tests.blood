@@ -175,14 +175,15 @@ test "memory: a transaction the coordinator says to abort is aborted, and the pr
             let p = txn_producer("abortable")?
             defer p.close()
             MemoryControl.error_next(kafka.protocol.ADD_PARTITIONS_TO_TXN.key, .TransactionAbortable)
-            let failed = try p.transaction { p, t =>
+            let failed = p.transaction { p, t => try {
                 let _ = p.send(t, [txn_record(0, "first")])?
-            }
+            } }
             let after = p.state()
-            p.transaction { p, t =>
+            let second = p.transaction { p, t => try {
                 let _ = p.send(t, [txn_record(0, "second")])?
-            }?
-            assert failed is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.TransactionAbortable, .. })
+            } }
+            assert failed is .Aborted { reason: ClientError.Broker { error: kafka.protocol.ErrorCode.TransactionAbortable, .. } }
+            assert second is .Committed
             assert after != .Fenced
             let want: Vec<str> = ["second"]
             assert txn_values(Isolation.ReadCommitted, "second")? == want
@@ -198,18 +199,13 @@ test "memory: a fenced answer from the coordinator fences the producer" {
             let p = txn_producer("fenced")?
             defer p.close()
             MemoryControl.error_next(kafka.protocol.END_TXN.key, .ProducerFenced)
-            let r = try p.transaction { p, t =>
+            let r = p.transaction { p, t => try {
                 let _ = p.send(t, [txn_record(1, "fenced")])?
-            }
-            let next = try p.begin()
-            let refused = match move next {
-                .Ok(t) => {
-                    let _ = try p.abort(t)
-                    false
-                }
-                .Err(_) => true
-            }
-            assert r.is_err() && refused
+            } }
+            let next = p.transaction { p, t => try {
+                let _ = p.send(t, [txn_record(1, "after")])?
+            } }
+            assert r is .Fenced { .. } && next is .Fenced { .. }
             assert p.state() == .Fenced
             assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 1
         }
