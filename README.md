@@ -18,7 +18,8 @@ wildcard. The connection itself is a service, `kafka.Kafka`, provided by a layer
 ## Using it
 
 There are no releases. Depend on the repository from your `package.blood`, with the capabilities the client uses
-(`.Env` only for `ClientConfig.from_env`) and the grants for its TLS dependency:
+(`.Env` only for `ClientConfig.from_env`), the grants for its TLS and HTTP dependencies, and `http` itself, for the
+`http.Client` layer that `TokenSource.Oidc` (OAUTHBEARER tokens from an OIDC provider) runs on:
 
 <!-- from: docs/app/package.blood#manifest -->
 ```blood
@@ -26,12 +27,14 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "kafka", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "kafka" }, caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "kafka", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "kafka" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "avro", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "avro" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["kafka", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["kafka", "tls.io", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
 }
 ```
@@ -118,13 +121,14 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 - Admin: create, validate, list and delete topics, and add partitions; typed topic and broker configs, described
   with their sources and changed incrementally; list, describe and delete consumer groups, and reset or delete their
   offsets; ACLs; beginning, end and time offsets; group lag.
-- TLS 1.3, SASL/PLAIN, SASL/SCRAM-SHA-256 or -512, and SASL/OAUTHBEARER with tokens from a `kafka.TokenSource` layer,
-  SASL extensions, and re-authentication before the broker's session ends. Deadlines on every socket wait.
+- TLS 1.3, SASL/PLAIN, SASL/SCRAM-SHA-256 or -512, and SASL/OAUTHBEARER with tokens from a `kafka.TokenSource` layer
+  (built in: a fixed token, or an OIDC client credentials grant that caches and renews it), SASL extensions, and
+  re-authentication before the broker's session ends. Deadlines on every socket wait.
 - Typed client events (`kafka.Events`) for metrics and logs, at no cost when nothing observes them.
 - A memory broker with scripted faults, version profiles of real Kafka releases, and model tests.
 
-Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, partition reassignment
-and quotas, and `kafka.avro` as a Git dependency (see above).
+Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), partition reassignment and quotas, and `kafka.avro` as a Git
+dependency (see above).
 
 ## Documentation
 

@@ -128,6 +128,7 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_VERSION=3.9.0 KAFKA_IT
 | `KAFKA_IT_MIXED_848_GROUP`, `KAFKA_IT_MIXED_848_TOPIC` | java | the consumer-protocol group and four-partition topic of the Java member with `group.protocol=consumer` (Kafka 4.0 and newer) |
 | `KAFKA_IT_VERSION` | broker, java | the broker's Kafka version: before 4.0 the consumer-protocol tests expect `ClientError.Unsupported` or skip |
 | `KAFKA_IT_SASL_BOOTSTRAP` | sasl | `localhost:9093` from `tools/sasl-broker.sh` |
+| `KAFKA_IT_OIDC_ENDPOINT` | sasl | `http://127.0.0.1:8090/token` from `tools/oidc-token-endpoint.scala` (`tools/it.sh` takes the port from `KAFKA_IT_OIDC_PORT`) |
 | `KAFKA_IT_TLS_BOOTSTRAP`, `KAFKA_IT_TLS_CA` | tls | `localhost:9094` and `DIR/ca.pem` from `tools/tls-broker.sh DIR` |
 | `KAFKA_IT_REGISTRY` | registry, java-avro | `http://localhost:8081` from `tools/registry-broker.sh` |
 | `KAFKA_IT_ACL_BOOTSTRAP` | acl | a broker with an authorizer on which the client may do anything |
@@ -152,9 +153,11 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_VERSION=3.9.0 KAFKA_IT
 #   KAFKA_IT_VERSION=4.0.0 KAFKA_IT_MIXED_848_GROUP=mixed848 KAFKA_IT_MIXED_848_TOPIC=it-kip848-mixed ...
 
 # sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret, and OAUTHBEARER with unsigned JWTs
-# (Kafka's unsecured validator) and 10 s sessions, so re-authentication is tested too.
+# (Kafka's unsecured validator) and 10 s sessions, so re-authentication is tested too. The TokenSource.Oidc tests
+# get those JWTs from a mock token endpoint (client blood-it/blood-it-secret, plain HTTP on 127.0.0.1).
 tools/sasl-broker.sh
-KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl
+scala tools/oidc-token-endpoint.scala -- 8090 &
+KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 KAFKA_IT_OIDC_ENDPOINT=http://127.0.0.1:8090/token blood test --tag sasl
 
 # tls: a test CA and a certificate for localhost in DIR; SSL on 9094, SASL_SSL on 9095. On macOS keep DIR
 # under your home directory: the podman VM doesn't share /tmp.

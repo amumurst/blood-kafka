@@ -5,12 +5,14 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "kafka", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "kafka" }, caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "kafka", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "kafka" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "avro", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "avro" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["kafka", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["kafka", "tls.io", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
 }
 // end: manifest
