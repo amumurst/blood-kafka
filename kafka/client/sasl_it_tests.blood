@@ -3,7 +3,7 @@ namespace kafka
 // SASL/PLAIN against a broker that only accepts SASL_PLAINTEXT, with user alice/alice-secret:
 // KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl. See README for the container.
 
-fn sasl_client(password: str, use_sasl: bool) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+fn sasl_client(password: str, use_sasl: bool) -> Result<Client, ClientError> needs { std.sys.Env, Network } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: std.Redacted.new(password.clone()) }) } else { .None }
     try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })
@@ -50,7 +50,7 @@ test "sasl broker: connecting without SASL is refused" {
     }
 }
 
-fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, ClientError> needs { std.sys.Env, Network } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: std.Redacted.new(password.clone()) })
     try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })

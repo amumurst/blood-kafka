@@ -29,7 +29,7 @@ fn it_txn_topic() -> str needs { std.sys.Env } {
     std.sys.Env.var("KAFKA_IT_TXN_TOPIC") ?? "it-txn"
 }
 
-fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+fn it_client() -> Client needs { std.sys.Env, Network } fails { ClientError } {
     let servers = it_env("KAFKA_IT_BOOTSTRAP")?
     let c = Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" })?
     let made = try it_topics(mut c, it_names())
@@ -41,12 +41,12 @@ fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { 
 }
 
 /// Creates the topics in `t` unless they exist.
-fn it_topics(mut c: Client, t: ItTopics) needs { Network, std.sys.Random } fails { ClientError } {
+fn it_topics(mut c: Client, t: ItTopics) needs { Network } fails { ClientError } {
     c.create_topics([NewTopic { name: t.produce.clone(), partitions: .Count(3) }, NewTopic { name: t.offsets.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
 }
 
 /// A memory broker client with the topics `it_client` makes, under their plain names.
-fn memory_it_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
+fn memory_it_client() -> Client needs { Network } fails { ClientError } {
     let c = memory_client()?
     let made = try it_topics(mut c, it_topics_for(""))
     if made is .Err(e) {
@@ -66,14 +66,14 @@ test "broker: produce keyed records lands them on the Java client's partitions" 
 }
 
 test "memory: produce keyed records lands them on the Java client's partitions" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_it_client()?
         defer c.close()
         scenario_keyed_records_land_on_java_partitions(mut c, it_topics_for(""))?
     }
 }
 
-fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), key: bytes("foobar"), value: bytes("one") },
         ProducerRecord { topic: t.produce.clone(), key: bytes("k"), value: bytes("two") },
@@ -113,14 +113,14 @@ test "broker: a consumer reads back what the producer wrote, in partition order"
 }
 
 test "memory: a consumer reads back what the producer wrote, in partition order" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_it_client()?
         defer c.close()
         scenario_consumer_reads_back_in_partition_order(mut c, it_topics_for(""))?
     }
 }
 
-fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let marker = "marker-${std.sys.Clock.now()}"
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("a") },
@@ -158,14 +158,14 @@ test "broker: Latest starts after existing records, Earliest at the log start" {
 }
 
 test "memory: Latest starts after existing records, Earliest at the log start" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_it_client()?
         defer c.close()
         scenario_latest_and_earliest(mut c, it_topics_for(""))?
     }
 }
 
-fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let seed: Vec<ProducerRecord> = [ProducerRecord { topic: t.offsets.clone(), value: bytes("seed") }]
     let _ = c.produce(ProduceConfig {}, seed)?
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
@@ -185,7 +185,7 @@ fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std
 
 /// The values in partition 0 of `topic`: polls until `want` arrived or 30 s passed, then once more so
 /// extra records show up too.
-fn read_all_values(mut c: Client, topic: str, isolation: Isolation, want: u64) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn read_all_values(mut c: Client, topic: str, isolation: Isolation, want: u64) -> Vec<str> needs { Network, std.sys.Clock } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100), isolation })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, topic, .Some(parts), .Earliest)?
@@ -227,14 +227,14 @@ test "broker: a group member owns every partition, commits what it processed, an
 }
 
 test "memory: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_it_client()?
         defer c.close()
         scenario_group_member_commits_what_it_processed(mut c, it_topics_for(""))?
     }
 }
 
-fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let group = "it-group-${std.sys.Clock.now()}"
     let marker = "group-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
@@ -288,14 +288,14 @@ test "broker: an unfinished lease is fetched again, and stale progress is refuse
 }
 
 test "memory: an unfinished lease is fetched again, and stale progress is refused" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_it_client()?
         defer c.close()
         scenario_unfinished_lease_fetched_again(mut c, it_topics_for(""))?
     }
 }
 
-fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let group = "it-lease-${std.sys.Clock.now()}"
     let marker = "lease-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
@@ -380,7 +380,7 @@ test "broker: shares a group with a Java consumer" {
 }
 
 /// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
-fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network, std.sys.Random } fails { ClientError } {
+fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network } fails { ClientError } {
     let node = c.leader(topic, partition)?
     let req = kafka.protocol.FetchRequest {
         max_wait_ms: 100,
@@ -451,7 +451,7 @@ fn topic_config(name: str, value: str) -> kafka.protocol.TopicConfig {
 }
 
 /// Every record in partition 0 of `topic`, from the start.
-fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Network, std.sys.Random } fails { ClientError } {
+fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Network } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
     cons.assign(mut c, topic, .Some([0]), .Earliest)?
     let all: Vec<ConsumerRecord> = []

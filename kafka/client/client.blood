@@ -70,6 +70,8 @@ pub linear struct Client {
     priv next_id: i32
     /// The controller from the last metadata response; admin requests go to it.
     priv controller: Option<i32>
+    /// Jitter for retry backoffs, seeded from `Network.entropy` at `connect`.
+    priv rng: std.rand.Rng
 }
 
 fn conn_error(move e: ConnectionError) -> ClientError {
@@ -81,9 +83,11 @@ fn decode_error(context: str, move e: kafka.wire.Error) -> ClientError {
 }
 
 /// Connects to the first reachable bootstrap server and loads the broker list.
-pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.connect(move config: ClientConfig) -> Client needs { Network } fails { ClientError } {
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
-    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None }
+    let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
+    let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
+    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng }
     let empty: Vec<str> = []
     try { c.refresh_metadata(empty)? } catch {
         e => {
@@ -152,23 +156,23 @@ fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, 
 /// ```
 ///
 /// A connection that fails is dropped, so the next request to that broker reconnects.
-pub fn Client.call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     c.request(node, .None, duration_ms(c.config.request_timeout), encode)?
 }
 
 /// `call` waiting up to `timeout_ms` for the response, for requests a broker may hold on purpose.
-pub fn Client.call_within<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.call_within<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     c.request(node, .None, timeout_ms, encode)?
 }
 
 /// `call` with `opts`: a feature only newer versions of `A` can express (a broker without one fails
 /// with `Unsupported`, naming the feature), and how long to wait for the response.
-pub fn Client.call_from<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.call_from<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let timeout_ms = duration_ms(opts.timeout ?? c.config.request_timeout)
     c.request(node, opts.feature, timeout_ms, encode)?
 }
 
-fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: Option<kafka.protocol.Feature<A>>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: Option<kafka.protocol.Feature<A>>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let conn = c.take_connection(node)?
     let picked = try version_on<A>(conn, feature)
     let version = match move picked {
@@ -192,7 +196,7 @@ fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: 
 }
 
 /// Sends a request that expects no response (Produce with acks=0).
-pub fn Client.send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
     let conn = c.take_connection(node)?
     let picked = try version_on<A>(conn, .None)
     let version = match move picked {
@@ -214,7 +218,7 @@ pub fn Client.send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, enc
 }
 
 /// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
-pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let last: Option<ClientError> = .None
     let nodes: Vec<i32> = []
     for i in 0..c.conns.len_linear() {
@@ -248,7 +252,7 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
     }
 }
 
-fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let addr = c.bootstrap[index]
     let conn = c.open(addr.host, addr.port, .None)?
     let picked = try version_on<A>(conn, .None)
@@ -268,7 +272,7 @@ fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, e
 }
 
 /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
-pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network } fails { ClientError } {
     let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
     let reply = c.call_any { h => kafka.protocol.encode_metadata_request(h, names, false) }?
     let r = try { kafka.protocol.decode_metadata_response(mut reply.decoder(), reply.version)? } catch {
@@ -298,7 +302,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
 }
 
 /// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
-pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fails { ClientError } {
     let missing: Vec<str> = []
     for t in topics {
         if !c.topics.contains(t) && !missing.contains(t) {
@@ -364,7 +368,7 @@ fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
 }
 
 /// Takes the connection to `node` out of the pool, opening one if there is none.
-fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network } fails { ClientError } {
     for i in 0..c.conns.len_linear() {
         if c.conns.view_linear()[i].node == .Some(node) {
             let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
@@ -378,7 +382,7 @@ fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std
 }
 
 /// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-fn Client.open(mut c: Client, host: str, port: u16, node: Option<i32>) -> Link needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.open(mut c: Client, host: str, port: u16, node: Option<i32>) -> Link needs { Network } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout: c.config.connect_timeout,
@@ -405,7 +409,7 @@ fn required_apis(mut conn: Link) fails { ClientError } {
 }
 
 /// ApiVersions, which agrees on the version of every other API, then SASL if configured.
-fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.handshake(mut c: Client, mut conn: Link) needs { Network } fails { ClientError } {
     let first = c.ask_versions(mut conn, kafka.protocol.first_api_versions())?
     // A broker that doesn't speak our newest ApiVersions says which versions it does.
     let versions = match first.retry_version() {
@@ -434,7 +438,7 @@ fn Client.ask_versions(mut c: Client, mut conn: Link, v: kafka.protocol.Version<
     }
 }
 
-fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Network } fails { ClientError } {
     let mechanism = match sasl {
         .Plain { .. } => "PLAIN"
         .Scram { mechanism, .. } => mechanism.name()
@@ -458,8 +462,8 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
             let _ = c.sasl_step(mut conn, token.view_of())?
         }
         .Scram { mechanism, username, password } => {
-            let random = try { std.sys.Random.bytes(24)? } catch {
-                e => fail ClientError.Auth { reason: "no randomness for the SCRAM nonce: ${std.text.show(e)}" }
+            let random = try { Network.entropy(24)? } catch {
+                e => fail ClientError.Auth { reason: "no randomness for the SCRAM nonce: ${e.show()}" }
             }
             let scram = ScramClient { mechanism, username: username.clone(), password: password.expose().to_owned(), nonce: std.enc.base64_str(random, .Standard) }
             let server_first = c.sasl_text(mut conn, std.bytes.of_str(scram.first_message()))?

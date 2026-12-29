@@ -1,5 +1,5 @@
 /// An in-process Kafka cluster behind the `Network` service, for tests:
-/// `provide { Network.Memory, std.sys.Clock.Test, std.sys.Random.Live } { ... }` runs client code
+/// `provide { Network.Memory, std.sys.Clock.Test } { ... }` runs client code
 /// against it with no sockets, no containers and no waiting. `MemoryControl` creates topics and scripts
 /// what's hard to provoke on a real cluster: dropped connections, lost replies, slow replies, error
 /// codes, leaders and coordinators moving between nodes, other members joining the group, members
@@ -262,6 +262,8 @@ struct MemState {
     next_member: u64 = 1
     next_producer_id: i64 = 1000
     next_topic: u64 = 1
+    /// Counts `Network.entropy` draws, which are deterministic.
+    entropy_draws: u64 = 0
     /// Links the broker closed; their requests fail.
     closed: Vec<u64> = []
     /// The versions the broker advertises and accepts.
@@ -274,6 +276,12 @@ struct MemState {
     coordinators: Map<str, kafka.protocol.NodeId> = Map.new()
 }
 
+/// The seed of the next `Network.entropy` draw.
+fn MemState.next_entropy(mut s: MemState) -> u64 {
+    s.entropy_draws += 1
+    s.entropy_draws
+}
+
 /// What `send` makes of a request.
 enum MemOutcome {
     Reply { frame: Vec<u8> }
@@ -284,9 +292,9 @@ enum MemOutcome {
     Drop
 }
 
-/// Needs the socket services only to close a live link if one is ever handed to it; it opens none.
-/// Needs the clock for slow replies (`MemoryControl.delay_next`): waiting for one sleeps.
-pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Needs only the clock, for slow replies (`MemoryControl.delay_next`): waiting for one sleeps. It
+/// opens no sockets.
+pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState {})
 
     fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError } {
@@ -295,11 +303,11 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
         let .Some(id) = opened else {
             fail ConnectionError.Resolve { host: host.clone(), reason: "no memory node listens on port $port of $MEMORY_HOST" }
         }
-        Link { host: host.clone(), port, node, memory_id: id }
+        Link { host: host.clone(), port, node, id }
     }
 
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
-        let id = link.memory_id
+        let id = link.id
         let outcome = state.with_mutex { s => s.serve(id, frame) }
         match move outcome {
             .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
@@ -313,7 +321,7 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
-        let id = link.memory_id
+        let id = link.id
         let next = state.with_mutex { s => s.take_response(id) }
         let .Some(response) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
         let MemResponse { link: _, frame, delay_ms } = response
@@ -336,13 +344,13 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn close(move link: Link) {
-        let Link { host, port, node, live, memory_id, versions } = link
-        let _ = (host, port, node, versions)
-        match move live {
-            .Some(conn) => conn.close()
-            .None => {}
-        }
-        state.with_mutex { s => s.responses.retain { r => r.link != memory_id } }
+        let Link { id, .. } = link
+        state.with_mutex { s => s.responses.retain { r => r.link != id } }
+    }
+
+    fn entropy(n: u64) -> Vec<u8> fails { ConnectionError } {
+        let draw = state.with_mutex { s => s.next_entropy() }
+        std.rand.stream_bytes(draw, n)
     }
 
     fn create_topic(name: str, partitions: i32) {

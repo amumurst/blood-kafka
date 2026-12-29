@@ -4,7 +4,7 @@ namespace kafka
 // idempotent sequence checks, and leaders and coordinators moving between nodes.
 
 /// Every value in `topic`'s partitions 0 and 1, read with `isolation_level`, in partition then offset order.
-fn values_in(mut c: Client, topic: str, isolation: Isolation) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+fn values_in(mut c: Client, topic: str, isolation: Isolation) -> Vec<str> needs { Network } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), isolation })
     cons.assign(mut c, topic, .Some([0, 1]), .Earliest)?
     let found: Vec<str> = []
@@ -23,7 +23,7 @@ fn values_in(mut c: Client, topic: str, isolation: Isolation) -> Vec<str> needs 
 
 /// One raw Produce of a batch with `count` records from an idempotent producer, straight to node 1.
 /// Returns the partition's error code and base offset.
-fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, count: u64) -> (Option<kafka.protocol.ErrorCode>, i64) needs { Network, std.sys.Random } fails { ClientError } {
+fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, count: u64) -> (Option<kafka.protocol.ErrorCode>, i64) needs { Network } fails { ClientError } {
     let rs: Vec<kafka.records.NewRecord> = []
     for i in 0..count {
         rs.push(kafka.records.NewRecord { timestamp: 0, key: .None, value: bytes("seq-$base_sequence-$i") })
@@ -42,7 +42,7 @@ fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, 
 }
 
 test "memory faults: an idempotent produce whose reply is lost is retried and written exactly once" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -60,7 +60,7 @@ test "memory faults: an idempotent produce whose reply is lost is retried and wr
 }
 
 test "memory faults: a plain produce whose reply is lost is written twice, which is what idempotence prevents" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -72,7 +72,7 @@ test "memory faults: a plain produce whose reply is lost is written twice, which
 }
 
 test "memory faults: a dropped request (not applied) is retried and written once even without idempotence" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -84,7 +84,7 @@ test "memory faults: a dropped request (not applied) is retried and written once
 }
 
 test "memory faults: the broker dedupes a retried idempotent batch and refuses a sequence gap or an old epoch" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -114,7 +114,7 @@ test "memory faults: the broker dedupes a retried idempotent batch and refuses a
 }
 
 test "memory faults: a slow reply within the request timeout arrives late on the test clock" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -130,7 +130,7 @@ test "memory faults: a slow reply within the request timeout arrives late on the
 }
 
 test "memory faults: a reply slower than the request timeout times out; the idempotent retry writes once" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test", request_timeout: std.time.seconds(1) })?
         defer c.close()
@@ -149,7 +149,7 @@ test "memory faults: a reply slower than the request timeout times out; the idem
 }
 
 test "memory faults: a slow reply past the timeout fails a produce whose delivery deadline has passed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test", request_timeout: std.time.seconds(1), retries: 0 })?
         defer c.close()
@@ -163,7 +163,7 @@ test "memory faults: a slow reply past the timeout fails a produce whose deliver
 }
 
 test "memory faults: fault_after lets requests pass before it fires, and faults for one API queue in order" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -184,7 +184,7 @@ test "memory faults: fault_after lets requests pass before it fires, and faults 
 }
 
 test "memory faults: added nodes show up in metadata with the leaders and coordinators moved to them" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let three = MemoryControl.add_node()
@@ -214,7 +214,7 @@ test "memory faults: added nodes show up in metadata with the leaders and coordi
 }
 
 test "memory faults: a produce to a moved leader is refused, and the client refreshes metadata and retries" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -233,7 +233,7 @@ test "memory faults: a produce to a moved leader is refused, and the client refr
 }
 
 test "memory faults: a consumer follows a moved leader" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -247,7 +247,7 @@ test "memory faults: a consumer follows a moved leader" {
 }
 
 test "memory faults: a partition leader moving in the middle of a transaction" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -269,7 +269,7 @@ test "memory faults: a partition leader moving in the middle of a transaction" {
 }
 
 test "memory faults: the transaction coordinator moving before EndTxn" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -290,7 +290,7 @@ test "memory faults: the transaction coordinator moving before EndTxn" {
 }
 
 test "memory faults: the group coordinator moving before TxnOffsetCommit" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -317,7 +317,7 @@ test "memory faults: the group coordinator moving before TxnOffsetCommit" {
 }
 
 test "memory faults: a lost EndTxn reply is retried, and the transaction commits once" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()
@@ -337,7 +337,7 @@ test "memory faults: a lost EndTxn reply is retried, and the transaction commits
 }
 
 test "memory faults: a group member follows its coordinator to another node" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
         let two = MemoryControl.add_node()
         let c = memory_client()?
@@ -356,7 +356,7 @@ test "memory faults: a group member follows its coordinator to another node" {
 }
 
 test "memory faults: a transactional produce whose reply is lost is written once and committed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()

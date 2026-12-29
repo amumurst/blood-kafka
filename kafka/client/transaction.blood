@@ -92,7 +92,7 @@ pub linear struct TransactionalProducer {
 /// Registers `transactional_id` with its coordinator and gets the producer id and epoch. This fences
 /// any older producer with the same id and aborts a transaction it left open. Fails at once for an
 /// empty `transactional_id`, or an `ack_timeout` not shorter than the client's `request_timeout`.
-pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock } fails { ClientError } {
     require_id(config.transactional_id, "TxnConfig.transactional_id")?
     check_ack_timeout(c, config.ack_timeout)?
     let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block } = config
@@ -127,7 +127,7 @@ pub fn TransactionalProducer.transactional_id(p: TransactionalProducer) -> str {
 
 /// Starts a transaction. If the previous one failed, aborts it first. Fails if the producer was fenced
 /// or a transaction is already open.
-pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) -> Txn needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) -> Txn needs { Network, std.sys.Clock } fails { ClientError } {
     p.check_not_fenced()?
     if p.state == .InTransaction {
         fail txn_config_error("a transaction is already open: commit or abort its Txn first")
@@ -143,7 +143,7 @@ pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) 
 }
 
 /// Writes `records` as part of the transaction. read_committed consumers see them after `commit`.
-pub fn TransactionalProducer.send(mut p: TransactionalProducer, mut c: Client, t: Txn, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.send(mut p: TransactionalProducer, mut c: Client, t: Txn, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
     p.check_txn(t)?
     let r = try p.send_in_transaction(mut c, records)
     match move r {
@@ -158,7 +158,7 @@ pub fn TransactionalProducer.send(mut p: TransactionalProducer, mut c: Client, t
 /// Commits a consumer group's offsets as part of the transaction, so that consuming, producing and
 /// committing happen exactly once together. `generation_id` and `member_id` come from the group member
 /// that consumed the records (-1 and "" for none).
-pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock } fails { ClientError } {
     p.check_txn(t)?
     let r = try p.commit_offsets(mut c, group_id, generation_id, member_id, offsets)
     if r is .Err(e) {
@@ -168,13 +168,13 @@ pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: C
 }
 
 /// `send_offsets` with a group consumer's accepted (processed) offsets, generation and member id.
-pub fn TransactionalProducer.send_group_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.send_group_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer) needs { Network, std.sys.Clock } fails { ClientError } {
     p.send_offsets(mut c, t, g.group.group_id, g.generation_id(), g.member_id(), g.processed())?
 }
 
 /// `send_group_offsets` including `done`, a lease's progress not yet handed back. Keep `done` until the
 /// transaction ends: `accept` it after the commit, `retry` it after an abort so its records come back.
-pub fn TransactionalProducer.send_progress(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer, done: Processed) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.send_progress(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer, done: Processed) needs { Network, std.sys.Clock } fails { ClientError } {
     let .Some(offsets) = g.offsets_with(done) else {
         fail txn_config_error("the progress belongs to a lease a later poll superseded")
     }
@@ -183,7 +183,7 @@ pub fn TransactionalProducer.send_progress(mut p: TransactionalProducer, mut c: 
 
 /// Commits the transaction: its records and offsets become visible to read_committed consumers. If this
 /// fails the transaction counts as failed, and the next `begin` aborts whatever is left of it.
-pub fn TransactionalProducer.commit(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.commit(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } fails { ClientError } {
     let owned = p.owns(t)
     p.forget(t)
     if !owned {
@@ -194,7 +194,7 @@ pub fn TransactionalProducer.commit(mut p: TransactionalProducer, mut c: Client,
 
 /// Aborts the transaction: read_committed consumers never see its records, and its offsets are dropped.
 /// If the abort itself fails, the next `begin` tries again.
-pub fn TransactionalProducer.abort(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn TransactionalProducer.abort(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } fails { ClientError } {
     let owned = p.owns(t)
     p.forget(t)
     if !owned {
@@ -205,7 +205,7 @@ pub fn TransactionalProducer.abort(mut p: TransactionalProducer, mut c: Client, 
 
 /// Runs `body` in a transaction: commits when it returns, aborts when it (or the commit) fails, and
 /// passes the failure on.
-pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, mut c: Client, body: (mut TransactionalProducer, mut Client, view Txn) -> () fails E) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError, E } {
+pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, mut c: Client, body: (mut TransactionalProducer, mut Client, view Txn) -> () fails E) needs { Network, std.sys.Clock } fails { ClientError, E } {
     let t = p.begin(mut c)?
     errdefer p.abort_quietly(mut c, t)
     body(mut p, mut c, t)?
@@ -215,7 +215,7 @@ pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, mut c: Cl
 
 /// Aborts a failed or open transaction, best effort, and releases the producer. Returns the error if
 /// that abort failed; the coordinator then aborts the transaction after `transaction_timeout`.
-pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
+pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock } {
     let aborted: Option<ClientError> = if p.state == .MustAbort || p.state == .InTransaction { (try p.abort_failed(mut c)).err() } else { .None }
     p.discard()
     aborted
@@ -238,7 +238,7 @@ fn TransactionalProducer.forget(mut p: TransactionalProducer, move t: Txn) {
 
 /// The `errdefer` of `transaction`: aborts without failing. If the abort doesn't get through, the
 /// producer stays `MustAbort` and the next `begin` aborts.
-fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock, std.sys.Random } {
+fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } {
     p.forget(t)
     if p.state == .InTransaction || p.state == .MustAbort {
         try { p.abort_txn(mut c)? } catch { e => p.failed(e) }
@@ -282,7 +282,7 @@ fn TransactionalProducer.check_txn(p: TransactionalProducer, t: Txn) fails { Cli
 
 /// InitProducerId for the transactional id. With a current id and epoch it bumps the epoch,
 /// which also aborts the open transaction and lets sequences start over.
-fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let tid: Option<str> = .Some(p.transactional_id.clone())
@@ -315,7 +315,7 @@ fn TransactionalProducer.failed(mut p: TransactionalProducer, e: ClientError) {
     }
 }
 
-fn TransactionalProducer.commit_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.commit_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     if p.state == .MustAbort {
         fail txn_config_error("the transaction failed and must be aborted")
     }
@@ -329,7 +329,7 @@ fn TransactionalProducer.commit_txn(mut p: TransactionalProducer, mut c: Client)
     p.state = .Ready
 }
 
-fn TransactionalProducer.abort_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.abort_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     if p.state == .MustAbort {
         p.abort_failed(mut c)?
         return
@@ -346,7 +346,7 @@ fn TransactionalProducer.abort_txn(mut p: TransactionalProducer, mut c: Client) 
 
 /// Aborts a transaction that failed. InitProducerId with the current epoch aborts the open
 /// transaction itself, and also works when the failure left the coordinator unsure about it.
-fn TransactionalProducer.abort_failed(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.abort_failed(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let r = try p.init_producer_id(mut c)
     if r is .Err(e) {
         p.failed(e)
@@ -358,7 +358,7 @@ fn TransactionalProducer.abort_failed(mut p: TransactionalProducer, mut c: Clien
     p.state = .Ready
 }
 
-fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
@@ -408,7 +408,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     }
 }
 
-fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Client, topics: [kafka.protocol.TxnTopic]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Client, topics: [kafka.protocol.TxnTopic]) needs { Network, std.sys.Clock } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let tid = p.transactional_id.clone()
@@ -455,7 +455,7 @@ fn first_error(results: [kafka.protocol.PartitionError]) -> i16 {
     fallback
 }
 
-fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock } fails { ClientError } {
     if offsets.is_empty() {
         return
     }
@@ -541,7 +541,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
     }
 }
 
-fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, committed: bool) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, committed: bool) needs { Network, std.sys.Clock } fails { ClientError } {
     let what = if committed { "commit transaction" } else { "abort transaction" }
     let attempt: u32 = 0
     loop {
@@ -565,7 +565,7 @@ fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, co
 
 /// Sends to the transaction coordinator, finding it first if needed. `.None` when the connection
 /// failed in a way worth retrying (the coordinator is forgotten, so the retry looks it up again).
-fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: TransactionalProducer, mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Option<Reply<A>> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: TransactionalProducer, mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Option<Reply<A>> needs { Network, std.sys.Clock } fails { ClientError } {
     let coordinator = match p.coordinator {
         .Some(node) => node
         .None => c.find_coordinator_of(p.transactional_id, kafka.protocol.COORDINATOR_TRANSACTION)?

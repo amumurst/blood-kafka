@@ -49,7 +49,7 @@ test "config: from_env names the variable that is missing or wrong" {
 }
 
 test "config: a bad bootstrap list fails connect with a configuration error" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let r = try Client.connect(ClientConfig { bootstrap: "memory" })
         let reason = match move r {
             .Ok(c) => {
@@ -64,7 +64,7 @@ test "config: a bad bootstrap list fails connect with a configuration error" {
 }
 
 test "config: a producer whose ack timeout isn't shorter than the request timeout is refused" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_client()?
         defer c.close()
         let r = try Producer.new(c, ProducerConfig { ack_timeout: std.time.seconds(30) })

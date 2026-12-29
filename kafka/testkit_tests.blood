@@ -59,7 +59,7 @@ fn text(v: Option<Vec<u8>>) -> str {
 }
 
 /// A client of the memory broker (provide `Network.Memory`).
-fn memory_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
+fn memory_client() -> Client needs { Network } fails { ClientError } {
     Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test" })?
 }
 
@@ -74,7 +74,7 @@ fn memory_record(partition: i32, value: str) -> ProducerRecord {
 }
 
 /// A group consumer of topic `t` that has joined (generation 1) and handed back its first, empty lease.
-fn joined_consumer(mut c: Client, group_id: str) -> GroupConsumer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn joined_consumer(mut c: Client, group_id: str) -> GroupConsumer needs { Network, std.sys.Clock } fails { ClientError } {
     let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone() }, ConsumerConfig {}, ["t"])?
     let first = try g.poll(mut c)
     match move first {

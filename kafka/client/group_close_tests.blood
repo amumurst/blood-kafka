@@ -3,7 +3,7 @@ namespace kafka
 // What `GroupConsumer.close` does with progress that was accepted but not committed yet.
 
 test "memory: close commits accepted progress before leaving the group" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -21,7 +21,7 @@ test "memory: close commits accepted progress before leaving the group" {
 }
 
 test "memory: close without accepted progress commits nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -38,7 +38,7 @@ test "memory: close without accepted progress commits nothing" {
 }
 
 test "memory: a commit that fails during close is reported, and the member still leaves" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()

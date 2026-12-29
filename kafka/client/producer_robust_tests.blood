@@ -14,7 +14,7 @@ fn quick_producer(c: Client, seconds: i64) -> Producer fails { ClientError } {
 
 /// Deletes `topic` through another client, so `c` keeps it in its metadata cache and finds out only
 /// when the broker refuses a write to it with UNKNOWN_TOPIC_OR_PARTITION.
-fn delete_behind(mut c: Client, topic: str) needs { Network, std.sys.Random } fails { ClientError } {
+fn delete_behind(mut c: Client, topic: str) needs { Network } fails { ClientError } {
     let names: Vec<str> = [topic.clone()]
     c.ensure_topics(names)?
     let admin = memory_client()?
@@ -24,7 +24,7 @@ fn delete_behind(mut c: Client, topic: str) needs { Network, std.sys.Random } fa
 }
 
 test "memory: a send that fails for one partition hands back only that partition's records" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("ok", 1)
         MemoryControl.create_topic("gone", 1)
         let c = memory_client()?
@@ -62,7 +62,7 @@ test "memory: a send that fails for one partition hands back only that partition
 }
 
 test "memory: a send whose responses keep getting lost hands its records back as in doubt and bumps the epoch" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -87,7 +87,7 @@ test "memory: a send whose responses keep getting lost hands its records back as
 }
 
 test "memory: a refused batch fails the send at once without waiting for the deadline" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -104,7 +104,7 @@ test "memory: a refused batch fails the send at once without waiting for the dea
 }
 
 test "memory: retries back off exponentially up to the cap" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -126,7 +126,7 @@ test "memory: retries back off exponentially up to the cap" {
 }
 
 test "memory: a produce during a leader election waits for the new leader" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -142,7 +142,7 @@ test "memory: a produce during a leader election waits for the new leader" {
 }
 
 test "memory: a topic that isn't there yet is waited for, up to max_block" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_client()?
         defer c.close()
         let started = std.sys.Clock.now()

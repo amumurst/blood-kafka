@@ -4,7 +4,7 @@ namespace kafka
 // on demand. These run with plain `blood test`.
 
 test "memory: produce, consume in a group, and commit what was processed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         defer c.close()
@@ -41,7 +41,7 @@ test "memory: produce, consume in a group, and commit what was processed" {
 }
 
 test "memory: a rebalance during a lease is seen by keep_alive, the commit still lands, and poll reports it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         defer c.close()
@@ -73,7 +73,7 @@ test "memory: a rebalance during a lease is seen by keep_alive, the commit still
 }
 
 test "memory: an expired member's progress is refused and the rejoin reports the partitions as lost" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         defer c.close()
@@ -104,7 +104,7 @@ test "memory: an expired member's progress is refused and the rejoin reports the
 }
 
 test "memory: a dropped fetch connection is retried on the next poll" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -125,7 +125,7 @@ test "memory: a dropped fetch connection is retried on the next poll" {
 }
 
 test "memory: an unavailable coordinator is looked up again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -138,7 +138,7 @@ test "memory: an unavailable coordinator is looked up again" {
 }
 
 test "memory: a successor resumes from the committed offset" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -159,7 +159,7 @@ test "memory: a successor resumes from the committed offset" {
 }
 
 /// Joins group `g`, commits only the first record, and leaves. True if leaving went through.
-fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock } fails { ClientError } {
     let first = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
     let polled = try first.poll(mut c)
     let committed = match move polled {
@@ -172,7 +172,7 @@ fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock,
 }
 
 test "memory: each delivery mode writes, and only fire-and-forget leaves offsets unknown" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -191,7 +191,7 @@ test "memory: each delivery mode writes, and only fire-and-forget leaves offsets
 }
 
 test "memory: a transaction the coordinator timed out is aborted, and its producer is fenced" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()
@@ -214,7 +214,7 @@ test "memory: a transaction the coordinator timed out is aborted, and its produc
 }
 
 test "memory: a commit the coordinator can't take yet is retried" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()
@@ -231,7 +231,7 @@ test "memory: a commit the coordinator can't take yet is retried" {
 }
 
 test "memory: a member that expired mid-transaction can't commit its progress, so nothing commits" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()
@@ -261,7 +261,7 @@ test "memory: a member that expired mid-transaction can't commit its progress, s
 }
 
 test "memory: typed records round-trip, and one that isn't JSON goes to a dead-letter topic" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("orders", 1)
         MemoryControl.create_topic("orders.dlt", 1)
         let orders: Topic<str, kafka.format.Json<Order>> = Topic { name: "orders" }

@@ -19,7 +19,7 @@ fn tls_target(port: u16) -> TlsTarget needs { std.sys.Env, std.sys.Fs } fails { 
     TlsTarget { bootstrap: "${first[0].host}:$port", ca }
 }
 
-fn tls_connect(move bootstrap: str, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { Network, std.sys.Random } {
+fn tls_connect(move bootstrap: str, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { Network } {
     try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5), tls: .Some(TlsConfig { roots }), sasl })
 }
 

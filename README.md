@@ -793,11 +793,14 @@ So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactio
 The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
 provides it next to the host services: `provide { std.sys.Host, Network.Live } { ... }`. Tests can provide
 `Network.Memory` instead, an in-process broker (one node unless a test adds more). With it and the std test clock, client code runs
-without sockets or containers, deterministically:
+without sockets or containers, deterministically. `Network.Memory` needs only the clock: a `Link` holds no
+socket, just an id the layer that opened it knows its connection by, so the memory layer never handles a live
+connection. Randomness comes through `Network.entropy` too (SCRAM nonces, the jitter of retry backoffs), so
+client code needs at most `{ Network, std.sys.Clock }`:
 
 ```blood
 test "a rebalance during a lease is seen, and the commit still lands" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         // ... join, produce, poll a lease ...
@@ -854,8 +857,7 @@ The transaction scenarios in `kafka/client/txn_it_tests.blood`, and the producer
 `kafka/client/client_it_tests.blood`, are functions of a `Client`, run twice: against
 the memory broker in the unit run, and against a real broker under `--tag broker`. That keeps the memory broker
 honest. They use `check(ok, what)` rather than `assert`, because a failing `assert` outside a test block skips
-the `defer` that closes the producer. (`std.sys.Net` and `std.sys.Poll` are provided only so
-the layer can close a live link if one is ever handed to it; it opens no sockets.)
+the `defer` that closes the producer.
 
 ## Layout
 

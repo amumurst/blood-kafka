@@ -258,7 +258,7 @@ fn Attempts.again(mut a: Attempts, move b: PartitionBatch, move e: ClientError) 
 /// retried with a metadata refresh and an exponential backoff until `config.delivery_timeout`; a topic
 /// the cluster doesn't list yet is waited for up to `config.max_block`. Without producer state a failure
 /// can leave some records written: use a `Producer` to learn which.
-pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
     let done = c.produce_as(config, records, .None, mut sequences, .None)
     let Produced { metadata, fates, cause, resequence } = done
@@ -278,7 +278,7 @@ fn instant_after(start: u64, d: std.time.Duration) -> u64 {
 /// How long to wait before retry number `attempt` (from 1): `retry_backoff`, doubled for each retry
 /// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
 /// don't retry in step. The same formula as the Java client (KIP-580).
-fn Client.retry_backoff_ns(c: Client, attempt: u32) -> u64 needs { std.sys.Random } {
+fn Client.retry_backoff_ns(mut c: Client, attempt: u32) -> u64 {
     let cap = duration_ns(c.config.retry_backoff_max)
     let first = duration_ns(c.config.retry_backoff)
     let base = if first > cap { cap } else { first }
@@ -294,12 +294,12 @@ fn Client.retry_backoff_ns(c: Client, attempt: u32) -> u64 needs { std.sys.Rando
     if spread == 0 {
         return term
     }
-    let draw = std.rand.below(std.rand.Bound(2 * spread + 1)) ?? spread
+    let draw = c.rng.below(2 * spread + 1)
     term - spread + draw
 }
 
 /// Sleeps the backoff before retry number `attempt`, but not past `deadline` (a `Clock.now` reading).
-fn Client.back_off(c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock, std.sys.Random } {
+fn Client.back_off(mut c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline {
         return
@@ -311,7 +311,7 @@ fn Client.back_off(c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock
 /// `ensure_topics`, waiting until `deadline` (a `Clock.now` reading) for topics that may still appear,
 /// such as one being created or electing its first leaders. A topic the broker refuses for good fails
 /// at once.
-fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Network, std.sys.Clock } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let loaded = try c.ensure_topics(topics)
@@ -328,7 +328,7 @@ fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Netw
     }
 }
 
-fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock, std.sys.Random } {
+fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let out = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .None }
@@ -406,7 +406,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
 
 /// Moves the waiting records whose topics are known into batches, loading metadata for those that
 /// aren't. Records of a topic the broker refuses for good (not authorized, invalid name) are given up.
-fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock, std.sys.Random } {
+fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock } {
     let missing: Vec<str> = []
     for i in waiting {
         let t = records[i].topic
@@ -578,7 +578,7 @@ fn Client.produce_to(
     batches: [PartitionBatch],
     mut out: Produced,
     mut a: Attempts,
-) needs { Network, std.sys.Random } {
+) needs { Network } {
     let mine: Vec<u64> = []
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
@@ -787,7 +787,7 @@ pub fn Producer.epoch(p: Producer) -> Option<i16> {
 /// were. Sending `unsent` again never duplicates. The producer keeps its id and sequences across a
 /// failure unless a batch may have been written without an answer; then it starts its sequences over
 /// at the next epoch, as the Java client does.
-pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { SendError } {
+pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { SendError } {
     if p.config.delivery != .Idempotent {
         let none: Map<str, i32> = Map.new()
         let done = c.produce_as(p.config.request(), records, .None, mut none, .None)
@@ -859,7 +859,7 @@ fn sent_or_handed_back(move records: Vec<ProducerRecord>, move done: Produced) -
 }
 
 /// Asks any broker for a new idempotent producer id, retrying while the broker isn't ready.
-fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, std.sys.Clock } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let reply = c.call_any { h => kafka.protocol.encode_init_producer_id_request(h, .None, std.i32.MAX, -1, -1) }?

@@ -46,7 +46,7 @@ priv fn Replication.wire(r: Replication) -> i16 {
 }
 
 /// The controller's node id, loading metadata if it isn't known.
-fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.controller_node(mut c: Client) -> i32 needs { Network } fails { ClientError } {
     if c.controller.is_none() {
         let none: Vec<str> = []
         c.refresh_metadata(none)?
@@ -71,7 +71,7 @@ pub enum CreateMode {
 
 /// Creates topics as `mode` says, failing with the first topic's error. `timeout` is how long the
 /// controller may take (Java's `CreateTopicsOptions.timeoutMs`).
-pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time.Duration, mode: CreateMode = .Create) needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time.Duration, mode: CreateMode = .Create) needs { Network } fails { ClientError } {
     let creatable: Vec<kafka.protocol.CreatableTopic> = []
     for t in topics {
         creatable.push(kafka.protocol.CreatableTopic { name: t.name.clone(), partitions: t.partitions.wire(), replication_factor: t.replication.wire(), configs: t.configs.clone() })
@@ -106,7 +106,7 @@ pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time
 
 /// Deletes topics by name, failing with the first topic's error. `timeout` is how long the controller
 /// may take (Java's `DeleteTopicsOptions.timeoutMs`).
-pub fn Client.delete_topics(mut c: Client, names: [str], timeout: std.time.Duration) needs { Network, std.sys.Random } fails { ClientError } {
+pub fn Client.delete_topics(mut c: Client, names: [str], timeout: std.time.Duration) needs { Network } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?

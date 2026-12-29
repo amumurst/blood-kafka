@@ -5,18 +5,18 @@ namespace kafka
 
 const TXN_TOPIC: str = "it-txn-blood"
 
-fn txn_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
+fn txn_client() -> Client needs { std.sys.Env, Network } fails { ClientError } {
     let c = it_client()?
     with_txn_topic(move c)?
 }
 
-fn memory_txn_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
+fn memory_txn_client() -> Client needs { Network } fails { ClientError } {
     let c = memory_client()?
     with_txn_topic(move c)?
 }
 
 /// Creates `TXN_TOPIC` unless it exists. Closes the client if that fails.
-fn with_txn_topic(move c: Client) -> Client needs { Network, std.sys.Random } fails { ClientError } {
+fn with_txn_topic(move c: Client) -> Client needs { Network } fails { ClientError } {
     let made = try c.create_topics([NewTopic { name: TXN_TOPIC, partitions: .Count(2) }], std.time.seconds(10), .CreateIfMissing)
     if made is .Err(e) {
         c.close()
@@ -30,7 +30,7 @@ fn txn_record(partition: i32, value: str) -> ProducerRecord {
 }
 
 /// Every value on both partitions that starts with `marker`, in partition then offset order.
-fn txn_values(mut c: Client, isolation: Isolation, marker: str) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+fn txn_values(mut c: Client, isolation: Isolation, marker: str) -> Vec<str> needs { Network } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100), isolation })
     cons.assign(mut c, TXN_TOPIC, .Some([0, 1]), .Earliest)?
     let found: Vec<str> = []
@@ -54,12 +54,12 @@ fn txn_values(mut c: Client, isolation: Isolation, marker: str) -> Vec<str> need
 @derive(Copy)
 struct Deliberate {}
 
-fn txn_producer(mut c: Client, id: str) -> TransactionalProducer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn txn_producer(mut c: Client, id: str) -> TransactionalProducer needs { Network, std.sys.Clock } fails { ClientError } {
     TransactionalProducer.init(mut c, TxnConfig { transactional_id: id.clone() })?
 }
 
 /// Runs a transaction whose body sends `records` and then fails on purpose. True if it was aborted.
-fn failing_transaction(mut p: TransactionalProducer, mut c: Client, records: [ProducerRecord]) -> bool needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn failing_transaction(mut p: TransactionalProducer, mut c: Client, records: [ProducerRecord]) -> bool needs { Network, std.sys.Clock } fails { ClientError } {
     try {
         p.transaction(mut c) { p, c, t =>
             let _ = p.send(mut c, t, records)?
@@ -82,7 +82,7 @@ test "txn broker: committed records become visible together, aborted ones never 
 }
 
 test "memory: committed records become visible together, aborted ones never do" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_txn_client()?
         defer c.close()
         scenario_committed_records_become_visible_together_aborted(mut c)?
@@ -90,7 +90,7 @@ test "memory: committed records become visible together, aborted ones never do" 
 }
 
 /// The checks of "committed records become visible together, aborted ones never do", against whichever broker `c` talks to.
-fn scenario_committed_records_become_visible_together_aborted(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_committed_records_become_visible_together_aborted(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let m = "txn-${std.sys.Clock.now()}-"
     let p = txn_producer(mut c, "blood-it-$m")?
     defer p.close(mut c)
@@ -133,7 +133,7 @@ test "txn broker: a second producer with the same transactional id fences the fi
 }
 
 test "memory: a second producer with the same transactional id fences the first" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_txn_client()?
         defer c.close()
         scenario_a_second_producer_with_the_same(mut c)?
@@ -141,7 +141,7 @@ test "memory: a second producer with the same transactional id fences the first"
 }
 
 /// The checks of "a second producer with the same transactional id fences the first", against whichever broker `c` talks to.
-fn scenario_a_second_producer_with_the_same(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_a_second_producer_with_the_same(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let m = "fence-${std.sys.Clock.now()}-"
     let first = txn_producer(mut c, "blood-it-$m")?
     defer first.close(mut c)
@@ -186,7 +186,7 @@ test "txn broker: offsets sent with a transaction are committed only if it commi
 }
 
 test "memory: offsets sent with a transaction are committed only if it commits" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_txn_client()?
         defer c.close()
         scenario_offsets_sent_with_a_transaction_are(mut c)?
@@ -194,7 +194,7 @@ test "memory: offsets sent with a transaction are committed only if it commits" 
 }
 
 /// The checks of "offsets sent with a transaction are committed only if it commits", against whichever broker `c` talks to.
-fn scenario_offsets_sent_with_a_transaction_are(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_offsets_sent_with_a_transaction_are(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let m = "offsets-${std.sys.Clock.now()}"
     let group = "it-txn-group-$m"
     let p = txn_producer(mut c, "blood-it-$m")?
@@ -240,7 +240,7 @@ test "txn broker: a Txn of another producer is refused" {
 }
 
 test "memory: a Txn of another producer is refused" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_txn_client()?
         defer c.close()
         scenario_a_txn_of_another_producer_is(mut c)?
@@ -248,7 +248,7 @@ test "memory: a Txn of another producer is refused" {
 }
 
 /// The checks of "a Txn of another producer is refused", against whichever broker `c` talks to.
-fn scenario_a_txn_of_another_producer_is(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_a_txn_of_another_producer_is(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let m = "foreign-${std.sys.Clock.now()}"
     let a = txn_producer(mut c, "blood-it-$m-a")?
     defer a.close(mut c)
@@ -274,7 +274,7 @@ test "txn broker: consume, transform, produce: an aborted transaction's input co
 }
 
 test "memory: consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         let c = memory_txn_client()?
         defer c.close()
         scenario_consume_transform_produce_an_aborted_transaction(mut c)?
@@ -282,7 +282,7 @@ test "memory: consume, transform, produce: an aborted transaction's input comes 
 }
 
 /// The checks of "consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it", against whichever broker `c` talks to.
-fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
     let m = "ctp-${std.sys.Clock.now()}"
     let group = "it-txn-ctp-$m"
     let input: Vec<ProducerRecord> = [ProducerRecord { topic: TXN_TOPIC, partition: .Some(0), key: bytes(m), value: bytes("$m-in") }]
@@ -334,7 +334,7 @@ fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) need
 
 /// Polls until a lease holds the record keyed `marker` (or 30 s pass) and returns that lease as
 /// processed. Earlier leases are accepted as they come.
-fn until_marker(mut c: Client, mut g: GroupConsumer, marker: str) -> Processed needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn until_marker(mut c: Client, mut g: GroupConsumer, marker: str) -> Processed needs { Network, std.sys.Clock } fails { ClientError } {
     let deadline = deadline_in(30)
     loop {
         let l = g.poll(mut c)?

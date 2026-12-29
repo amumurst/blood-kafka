@@ -5,15 +5,17 @@
 namespace kafka
 
 /// One connection to one broker, as handed out by a `Network` layer. Must go back to `Network.close`.
+///
+/// The link holds no socket: the layer that opened it keeps the connection and knows it by `id`. So a
+/// layer only ever handles its own kind of connection, and `Network.Memory` needs no socket services.
 pub linear struct Link {
     priv host: str
     priv port: u16
     /// The broker's node id; `.None` for a bootstrap connection made before metadata is known. The
     /// client's connection pool finds links by it.
     priv node: Option<i32>
-    priv live: Option<Connection> = .None
-    /// For memory links: the id the memory broker knows this link by.
-    priv memory_id: u64 = 0
+    /// The id the layer that opened the link knows its connection by.
+    priv id: u64
     /// What the client and this broker agreed on in the handshake. Empty until then, so nothing but
     /// ApiVersions can be encoded for a link that hasn't been through it.
     priv versions: kafka.protocol.Versions = kafka.protocol.Versions.none()
@@ -27,46 +29,107 @@ pub service Network {
     /// The body of the next response, after its header, which must carry `correlation_id`.
     fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError };
     fn close(move link: Link);
+    /// `n` unpredictable bytes, for SCRAM nonces and retry jitter. `Network.Live` reads the system's
+    /// randomness; `Network.Memory` is deterministic.
+    fn entropy(n: u64) -> Vec<u8> fails { ConnectionError };
+}
+
+/// The live connections of one `Network.Live`, by link id. A closed link leaves an empty slot that the
+/// next one reuses.
+linear struct LiveLinks {
+    slots: Vec<Option<Connection>>
+}
+
+fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let free = for i in 0..links.slots.len_linear() {
+        if links.slots.view_linear()[i].is_none() {
+            break Option<u64>.Some(i)
+        }
+    } else { .None }
+    match free {
+        .Some(i) => {
+            let empty = std.mem.replace(mut links.slots[i], .Some(conn))
+            close_slot(move empty)
+            i
+        }
+        .None => {
+            links.slots.push_linear(.Some(conn))
+            links.slots.len_linear() - 1
+        }
+    }
+}
+
+/// Takes the connection of link `id` out of its slot, leaving it empty.
+fn LiveLinks.take(mut links: LiveLinks, id: u64) -> Option<Connection> {
+    std.Vec.take(mut links.slots, id) catch { std.NotFound {} => .None }
+}
+
+/// Puts the connection of link `id` back after an operation took it out. The slot was emptied for
+/// the operation, so nothing is displaced.
+fn LiveLinks.put_back(mut links: LiveLinks, id: u64, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let empty = std.mem.replace(mut links.slots[id], .Some(conn))
+    close_slot(move empty)
+}
+
+fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .Some(conn) => conn.close()
+        .None => {}
+    }
+}
+
+/// Closes every connection left when the `provide` that holds `Network.Live` ends.
+fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move links) { move l =>
+        let LiveLinks { slots } = l
+        Vec.drain_with(move slots) { move slot => close_slot(move slot) }
+    }
 }
 
 /// Real brokers over TCP or TLS (`Connection`).
 pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let links: std.sync.Shared<std.sync.Mutex<LiveLinks>> = std.sync.Shared.new_mutex(LiveLinks { slots: Vec.new_linear() })
+    defer close_all(move links)
+
     fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError } {
         let conn = Connection.open(host, port, options)?
-        Link { host: host.clone(), port, node, live: .Some(conn) }
+        let id = links.with_mutex { l => l.put(move conn) }
+        Link { host: host.clone(), port, node, id }
     }
 
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
-        let taken = std.mem.take(mut link.live)
-        match move taken {
-            .Some(conn) => {
-                let r = try conn.send(frame)
-                link.put_back(conn)
-                r?
-            }
-            .None => fail ConnectionError.Closed
-        }
+        let id = link.id
+        let taken = links.with_mutex { l => l.take(id) }
+        let .Some(conn) = taken else { fail ConnectionError.Closed }
+        let r = try conn.send(frame)
+        links.with_mutex { l => l.put_back(id, move conn) }
+        r?
     }
 
     fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
-        let taken = std.mem.take(mut link.live)
-        match move taken {
-            .Some(conn) => {
-                let r = try conn.receive_within(header, correlation_id, timeout_ms)
-                link.put_back(conn)
-                r?
-            }
-            .None => fail ConnectionError.Closed
-        }
+        let id = link.id
+        let taken = links.with_mutex { l => l.take(id) }
+        let .Some(conn) = taken else { fail ConnectionError.Closed }
+        let r = try conn.receive_within(header, correlation_id, timeout_ms)
+        links.with_mutex { l => l.put_back(id, move conn) }
+        r?
     }
 
     fn close(move link: Link) {
-        let Link { host, port, node, live, memory_id, versions } = link
-        let _ = (host, port, node, memory_id, versions)
-        match move live {
-            .Some(conn) => conn.close()
-            .None => {}
-        }
+        let Link { id, .. } = link
+        let taken = links.with_mutex { l => l.take(id) }
+        close_slot(move taken)
+    }
+
+    fn entropy(n: u64) -> Vec<u8> fails { ConnectionError } {
+        random_bytes(n)?
+    }
+}
+
+/// `n` bytes of the system's randomness.
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ConnectionError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        e => fail ConnectionError.Protocol { reason: "The system has no randomness to give: ${std.text.show(e)}." }
     }
 }
 
@@ -74,14 +137,4 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
 pub fn Link.round_trip(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network } fails { ConnectionError } {
     Network.send(mut link, frame)?
     Network.receive(mut link, header, correlation_id, timeout_ms)?
-}
-
-/// Returns a live connection to its link after an operation took it out.
-fn Link.put_back(mut link: Link, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
-    let empty = std.mem.replace(mut link.live, .Some(conn))
-    match move empty {
-        // The slot was emptied to run the operation, so this never happens.
-        .Some(extra) => extra.close()
-        .None => {}
-    }
 }

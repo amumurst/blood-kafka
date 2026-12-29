@@ -11,7 +11,7 @@ fn broker_code(r: Result<Membership, ClientError>) -> i16 {
 }
 
 test "memory: a commit to a moved coordinator is retried there, not refused as a rebalance" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -29,7 +29,7 @@ test "memory: a commit to a moved coordinator is retried there, not refused as a
 }
 
 test "memory: a commit while the coordinator loads is retried" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -46,7 +46,7 @@ test "memory: a commit while the coordinator loads is retried" {
 }
 
 test "memory: a heartbeat the coordinator can't take yet keeps the membership" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -71,7 +71,7 @@ test "memory: a heartbeat the coordinator can't take yet keeps the membership" {
 }
 
 test "memory: a static member whose instance id was taken fails instead of rejoining" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -87,7 +87,7 @@ test "memory: a static member whose instance id was taken fails instead of rejoi
 }
 
 test "memory: a join sent to a moved coordinator finds it again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -100,7 +100,7 @@ test "memory: a join sent to a moved coordinator finds it again" {
 }
 
 test "memory: committed offsets are read again while the coordinator loads, not reset" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -122,7 +122,7 @@ test "memory: committed offsets are read again while the coordinator loads, not 
 }
 
 test "memory: a list offsets refused by a moved leader is retried on the next poll" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -140,7 +140,7 @@ test "memory: a list offsets refused by a moved leader is retried on the next po
 }
 
 test "memory: a corrupt fetch fails the poll instead of fetching the same bytes forever" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -154,7 +154,7 @@ test "memory: a corrupt fetch fails the poll instead of fetching the same bytes 
 }
 
 test "memory: a topic the broker refuses fails with its error instead of looking unknown" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
@@ -168,7 +168,7 @@ test "memory: a topic the broker refuses fails with its error instead of looking
 }
 
 test "memory: a transaction the coordinator says to abort is aborted, and the producer goes on" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()
@@ -191,7 +191,7 @@ test "memory: a transaction the coordinator says to abort is aborted, and the pr
 }
 
 test "memory: a fenced answer from the coordinator fences the producer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+    provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()

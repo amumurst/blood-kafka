@@ -47,7 +47,7 @@ pub linear enum TxnOutcome {
 }
 
 /// Starts a transaction that owns the producer.
-pub fn TransactionalProducer.open(move p: TransactionalProducer, mut c: Client) -> Opened needs { Network, std.sys.Clock, std.sys.Random } {
+pub fn TransactionalProducer.open(move p: TransactionalProducer, mut c: Client) -> Opened needs { Network, std.sys.Clock } {
     let r = try p.begin(mut c)
     match move r {
         .Ok(txn) => .Open { txn: OwnedTxn { producer: p, txn } }
@@ -64,25 +64,25 @@ pub fn TransactionalProducer.open(move p: TransactionalProducer, mut c: Client) 
 
 /// Writes `records` as part of the transaction. After a failure, only `abort` (or `commit`, which then
 /// aborts) is left.
-pub fn OwnedTxn.send(mut t: OwnedTxn, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn OwnedTxn.send(mut t: OwnedTxn, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
     t.producer.send(mut c, t.txn, records)?
 }
 
-pub fn OwnedTxn.send_offsets(mut t: OwnedTxn, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn OwnedTxn.send_offsets(mut t: OwnedTxn, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock } fails { ClientError } {
     t.producer.send_offsets(mut c, t.txn, group_id, generation_id, member_id, offsets)?
 }
 
-pub fn OwnedTxn.send_group_offsets(mut t: OwnedTxn, mut c: Client, g: GroupConsumer) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn OwnedTxn.send_group_offsets(mut t: OwnedTxn, mut c: Client, g: GroupConsumer) needs { Network, std.sys.Clock } fails { ClientError } {
     t.producer.send_group_offsets(mut c, t.txn, g)?
 }
 
 /// As `TransactionalProducer.send_progress`: `accept` `done` after `.Committed`, `retry` it otherwise.
-pub fn OwnedTxn.send_progress(mut t: OwnedTxn, mut c: Client, g: GroupConsumer, done: Processed) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+pub fn OwnedTxn.send_progress(mut t: OwnedTxn, mut c: Client, g: GroupConsumer, done: Processed) needs { Network, std.sys.Clock } fails { ClientError } {
     t.producer.send_progress(mut c, t.txn, g, done)?
 }
 
 /// Commits, or aborts if the transaction failed before or during the commit.
-pub fn OwnedTxn.commit(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Network, std.sys.Clock, std.sys.Random } {
+pub fn OwnedTxn.commit(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Network, std.sys.Clock } {
     let OwnedTxn { producer, txn } = t
     let p = producer
     if p.state == .MustAbort {
@@ -98,7 +98,7 @@ pub fn OwnedTxn.commit(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Ne
 }
 
 /// Aborts: read_committed consumers never see the transaction's records.
-pub fn OwnedTxn.abort(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Network, std.sys.Clock, std.sys.Random } {
+pub fn OwnedTxn.abort(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Network, std.sys.Clock } {
     let OwnedTxn { producer, txn } = t
     let p = producer
     p.forget(txn)
@@ -106,7 +106,7 @@ pub fn OwnedTxn.abort(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Net
 }
 
 /// Ends a transaction that won't commit, and says how it ended.
-fn TransactionalProducer.abort_after(move p: TransactionalProducer, mut c: Client, move cause: Option<ClientError>) -> TxnOutcome needs { Network, std.sys.Clock, std.sys.Random } {
+fn TransactionalProducer.abort_after(move p: TransactionalProducer, mut c: Client, move cause: Option<ClientError>) -> TxnOutcome needs { Network, std.sys.Clock } {
     if p.state is .Fenced { .. } {
         let error = p.fenced_error()
         let _ = cause
