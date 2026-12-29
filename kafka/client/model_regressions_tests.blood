@@ -107,3 +107,41 @@ test "model regression: a commit whose EndTxn reply was lost isn't reported abor
         }
     }
 }
+
+/// Found by "model: two members, cooperative, ...": a cooperative member whose session expired came
+/// back (rejoining after a refused commit, so without a heartbeat first) with its old member id, and the memory broker took it in as a new member (a real broker answers
+/// UNKNOWN_MEMBER_ID). Believing its membership intact, the member kept all its partitions, which the
+/// other member had taken over meanwhile, and committed its stale progress over the other's. Now the
+/// broker refuses the old id, the member learns its partitions were lost, and its progress goes.
+test "model regression: an expired cooperative member doesn't commit over the member that took its partitions" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            for p in 0..2i32 {
+                let _ = send_plain([memory_record(p, "a$p"), memory_record(p, "b$p")])?
+            }
+            let config = GroupConfig { group_id: "c", topics: ["t"], rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+            let x = GroupConsumer.new(config.clone())?
+            defer x.close()
+            let first = x.poll()?
+            assert first.len() == 4
+            let _ = x.accept(first.done_through(0))                     // a0 processed, not committed
+            let y = GroupConsumer.new(config)?
+            defer y.close()
+            let joining = y.poll()?
+            let _ = y.commit(joining.done())?
+            assert x.commit_accepted()? == .Rebalancing                 // x learns of the rebalance: it rejoins next
+            std.sys.Clock.sleep(std.time.seconds(50))                    // and its session expires first
+            let all = y.poll()?                                          // y takes everything over
+            assert all.len() == 4
+            let _ = y.commit(all.done())?
+            assert MemoryControl.committed("c", "t", 0) == 2
+            let back = x.poll()?
+            let lost = back.rebalance is .Some(r) && r.lost && r.revoked.len() == 2
+            let _ = x.commit(back.done())?
+            assert lost
+            assert x.processed().is_empty()
+            assert MemoryControl.committed("c", "t", 0) == 2
+        }
+    }
+}

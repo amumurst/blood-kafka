@@ -79,7 +79,8 @@ Bugs a model finds are pinned in `kafka/client/model_regressions_tests.blood` as
 shows them. While a bug is open its test is tagged `known-bug` and fails (`blood test --tag known-bug` runs
 it; add `--skip-tag known-bug` to the default run meanwhile); once fixed, the tag goes and the test runs with
 the rest. None is open now: the pinned ones are a dropped SyncGroup that made the consumer forget its member
-id, and an EndTxn commit with a lost reply that was reported `Aborted`, so its input was written twice.
+id, an EndTxn commit with a lost reply that was reported `Aborted`, so its input was written twice, and an
+expired cooperative member that rejoined with its old member id and committed over its successor.
 
 Helpers shared by several test files live in one `testkit_tests.blood` per namespace: `kafka/` (memory
 broker clients, records, `check`, `it_env`, deadlines), `kafka/protocol/` (`hex`, `ver`, `hdr`) and
