@@ -66,7 +66,7 @@ pub fn encode_produce_request(h: Header<ProduceApi>, r: ProduceRequest) -> Vec<u
 }
 
 /// Record errors and the error message arrive from v8 on; before that they are empty.
-pub fn decode_produce_response(mut d: kafka.wire.Decoder, v: Version<ProduceApi>) -> ProduceResponse fails { kafka.wire.WireError } {
+pub fn decode_produce_response(mut d: kafka.wire.Decoder, v: Version<ProduceApi>) -> ProduceResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let topics: Vec<TopicProduceResponse> = []
     for _ in 0..(d.count()? ?? 0) {

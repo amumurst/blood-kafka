@@ -11,7 +11,7 @@ fn java_at(vectors: [str], api: Api, n: i16) -> Vec<u8> {
 }
 
 /// A decoder at the body of a request frame, after checking the size prefix and the header.
-fn request_body(frame: [u8], api: Api, n: i16) -> kafka.wire.Decoder from { frame } fails { kafka.wire.WireError } {
+fn request_body(frame: [u8], api: Api, n: i16) -> kafka.wire.Decoder from { frame } fails { kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(frame)
     assert d.i32()?.to_u64() == frame.len() - 4
     let h = decode_request_header(mut d)?
@@ -23,7 +23,7 @@ fn request_body(frame: [u8], api: Api, n: i16) -> kafka.wire.Decoder from { fram
 }
 
 /// The body of a response frame the server wrote, after its size prefix and header.
-fn response_body<A: ApiKind>(frame: [u8], v: Version<A>) -> Vec<u8> fails { kafka.wire.WireError } {
+fn response_body<A: ApiKind>(frame: [u8], v: Version<A>) -> Vec<u8> fails { kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(frame)
     assert d.i32()?.to_u64() == frame.len() - 4
     let _ = read_response_header(mut d, v.response_header())?

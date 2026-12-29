@@ -364,7 +364,7 @@ pub fn finish_request(move e: kafka.wire.Encoder) -> Vec<u8> {
 }
 
 /// Reads a response header from a frame (without its size prefix) and returns its correlation id.
-pub fn read_response_header(mut d: kafka.wire.Decoder, header: ResponseHeader) -> i32 fails { kafka.wire.WireError } {
+pub fn read_response_header(mut d: kafka.wire.Decoder, header: ResponseHeader) -> i32 fails { kafka.wire.Error } {
     let correlation_id = d.i32()?
     if header == .V1 {
         d.skip_tagged_fields()?

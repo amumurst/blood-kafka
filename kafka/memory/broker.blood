@@ -797,7 +797,7 @@ fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
 }
 
 /// Counts the request, applies the fault scripted for it (if any) and serves it on `node`.
-fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.WireError } {
+fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.Error } {
     let h = kafka.protocol.decode_request_header(mut d)?
     let count = (s.counts.lookup(h.api_key) ?? 0) + 1
     s.counts.insert(h.api_key, count)
@@ -824,7 +824,7 @@ fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.
 
 /// Applies a request on `node` and builds what goes back. `err`, if set, is answered instead
 /// of applying the request.
-fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.protocol.RequestHeader, mut d: kafka.wire.Decoder, err: Option<kafka.protocol.ErrorCode>) -> MemOutcome fails { kafka.wire.WireError } {
+fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.protocol.RequestHeader, mut d: kafka.wire.Decoder, err: Option<kafka.protocol.ErrorCode>) -> MemOutcome fails { kafka.wire.Error } {
     let id = h.correlation_id
     let key = h.api_key
     if key == kafka.protocol.API_VERSIONS.key {

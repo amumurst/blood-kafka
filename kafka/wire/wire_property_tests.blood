@@ -57,7 +57,7 @@ test "wire: strings and bytes round-trip in every encoding, nulls included" (see
                 && d.compact_nullable_bytes()? == nb
             same && d.is_empty()
         } catch {
-            WireError.Truncated { .. } | WireError.BadVarint { .. } | WireError.BadUtf8 { .. } | WireError.NegativeLength { .. } | WireError.UnexpectedNull { .. } | WireError.MissingPartition { .. } => false
+            Error.Truncated { .. } | Error.BadVarint { .. } | Error.BadUtf8 { .. } | Error.NegativeLength { .. } | Error.UnexpectedNull { .. } | Error.MissingPartition { .. } => false
         }
         ok
     }
@@ -83,7 +83,7 @@ test "wire: the version-following encodings match the decoder's, classic and fle
             d.tags()?
             same && d.is_empty()
         } catch {
-            WireError.Truncated { .. } | WireError.BadVarint { .. } | WireError.BadUtf8 { .. } | WireError.NegativeLength { .. } | WireError.UnexpectedNull { .. } | WireError.MissingPartition { .. } => false
+            Error.Truncated { .. } | Error.BadVarint { .. } | Error.BadUtf8 { .. } | Error.NegativeLength { .. } | Error.UnexpectedNull { .. } | Error.MissingPartition { .. } => false
         }
         ok
     }

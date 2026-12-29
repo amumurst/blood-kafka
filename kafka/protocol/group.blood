@@ -63,7 +63,7 @@ pub fn encode_find_coordinator_request(h: Header<FindCoordinatorApi>, key: str, 
     finish_request(move e)
 }
 
-pub fn decode_find_coordinator_response(mut d: kafka.wire.Decoder, v: Version<FindCoordinatorApi>) -> FindCoordinatorResponse fails { kafka.wire.WireError } {
+pub fn decode_find_coordinator_response(mut d: kafka.wire.Decoder, v: Version<FindCoordinatorApi>) -> FindCoordinatorResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error = read_error(mut d)?
@@ -136,7 +136,7 @@ pub fn encode_join_group_request(h: Header<JoinGroupApi>, r: JoinGroupRequest) -
     finish_request(move e)
 }
 
-pub fn decode_join_group_response(mut d: kafka.wire.Decoder, v: Version<JoinGroupApi>) -> JoinGroupResponse fails { kafka.wire.WireError } {
+pub fn decode_join_group_response(mut d: kafka.wire.Decoder, v: Version<JoinGroupApi>) -> JoinGroupResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error = read_error(mut d)?
@@ -206,7 +206,7 @@ pub fn encode_sync_group_request(h: Header<SyncGroupApi>, r: SyncGroupRequest) -
     finish_request(move e)
 }
 
-pub fn decode_sync_group_response(mut d: kafka.wire.Decoder, v: Version<SyncGroupApi>) -> SyncGroupResponse fails { kafka.wire.WireError } {
+pub fn decode_sync_group_response(mut d: kafka.wire.Decoder, v: Version<SyncGroupApi>) -> SyncGroupResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error = read_error(mut d)?
@@ -236,7 +236,7 @@ pub fn encode_heartbeat_request(h: Header<HeartbeatApi>, group_id: str, generati
 }
 
 /// The error code of a Heartbeat response.
-pub fn decode_heartbeat_response(mut d: kafka.wire.Decoder, v: Version<HeartbeatApi>) -> Option<ErrorCode> fails { kafka.wire.WireError } {
+pub fn decode_heartbeat_response(mut d: kafka.wire.Decoder, v: Version<HeartbeatApi>) -> Option<ErrorCode> fails { kafka.wire.Error } {
     reading(mut d, v)
     let _throttle_time_ms = d.i32()?
     let error = read_error(mut d)?
@@ -269,7 +269,7 @@ pub fn encode_leave_group_request(h: Header<LeaveGroupApi>, group_id: str, membe
 }
 
 /// The top-level error code of a LeaveGroup response, or the first member-level one.
-pub fn decode_leave_group_response(mut d: kafka.wire.Decoder, v: Version<LeaveGroupApi>) -> Option<ErrorCode> fails { kafka.wire.WireError } {
+pub fn decode_leave_group_response(mut d: kafka.wire.Decoder, v: Version<LeaveGroupApi>) -> Option<ErrorCode> fails { kafka.wire.Error } {
     reading(mut d, v)
     let _throttle_time_ms = d.i32()?
     let error = read_error(mut d)?

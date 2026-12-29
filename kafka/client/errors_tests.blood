@@ -149,7 +149,7 @@ test "memory: a corrupt fetch fails the poll instead of fetching the same bytes 
         cons.assign(mut c, "t", .None, .Offset { offset: 0 })?
         MemoryControl.error_next(kafka.protocol.FETCH.key, .CorruptMessage)
         let r = try cons.poll(mut c)
-        assert r is .Err(ClientError.Records { error: kafka.records.RecordsError.Corrupt { base_offset: 0, .. } })
+        assert r is .Err(ClientError.Records { error: kafka.records.Error.Corrupt { base_offset: 0, .. } })
     }
 }
 

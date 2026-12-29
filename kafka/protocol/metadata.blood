@@ -25,7 +25,7 @@ pub fn NodeId.is_known(n: NodeId) -> bool {
 }
 
 /// Reads a node id field.
-pub fn read_node(mut d: kafka.wire.Decoder) -> NodeId fails { kafka.wire.WireError } {
+pub fn read_node(mut d: kafka.wire.Decoder) -> NodeId fails { kafka.wire.Error } {
     NodeId { raw: d.i32()? }
 }
 
@@ -84,7 +84,7 @@ pub fn encode_metadata_request(h: Header<MetadataApi>, topics: Option<Vec<str>>,
     finish_request(move e)
 }
 
-fn read_nodes(mut d: kafka.wire.Decoder) -> Vec<NodeId> fails { kafka.wire.WireError } {
+fn read_nodes(mut d: kafka.wire.Decoder) -> Vec<NodeId> fails { kafka.wire.Error } {
     let n = d.count()? ?? 0
     let out: Vec<NodeId> = Vec.with_capacity(std.num.min(n, d.remaining() / 4))
     for _ in 0..n {
@@ -93,7 +93,7 @@ fn read_nodes(mut d: kafka.wire.Decoder) -> Vec<NodeId> fails { kafka.wire.WireE
     out
 }
 
-pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataApi>) -> MetadataResponse fails { kafka.wire.WireError } {
+pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataApi>) -> MetadataResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let brokers: Vec<Broker> = []

@@ -6,8 +6,8 @@ pub enum ClientError {
     /// A broker answered with an error code.
     Broker { context: str, error: kafka.protocol.KafkaError, message: Option<str> }
     /// A broker's response could not be decoded.
-    Decode { context: str, error: kafka.wire.WireError }
-    Records { error: kafka.records.RecordsError }
+    Decode { context: str, error: kafka.wire.Error }
+    Records { error: kafka.records.Error }
     Config { error: ConfigError }
     UnknownTopic { topic: str }
     /// The broker and the client have no version of an API in common (Kafka 2.1 or newer is required),
@@ -74,7 +74,7 @@ fn conn_error(move e: ConnectionError) -> ClientError {
     ClientError.Connection { error: e }
 }
 
-fn decode_error(context: str, move e: kafka.wire.WireError) -> ClientError {
+fn decode_error(context: str, move e: kafka.wire.Error) -> ClientError {
     ClientError.Decode { context: context.clone(), error: e }
 }
 

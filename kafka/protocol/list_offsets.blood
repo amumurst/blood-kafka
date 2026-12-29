@@ -59,7 +59,7 @@ pub fn encode_list_offsets_request(h: Header<ListOffsetsApi>, isolation_level: i
     finish_request(move e)
 }
 
-pub fn decode_list_offsets_response(mut d: kafka.wire.Decoder, v: Version<ListOffsetsApi>) -> ListOffsetsResponse fails { kafka.wire.WireError } {
+pub fn decode_list_offsets_response(mut d: kafka.wire.Decoder, v: Version<ListOffsetsApi>) -> ListOffsetsResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let topics: Vec<ListOffsetsTopicResponse> = []

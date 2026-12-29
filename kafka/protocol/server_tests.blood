@@ -3,7 +3,7 @@ namespace kafka.protocol
 // Round trips: client encoder -> server decoder, and server encoder -> client decoder.
 
 /// The frame body after its 4-byte size prefix, checking that the prefix matches.
-fn frame_body(frame: [u8]) -> Vec<u8> fails { kafka.wire.WireError } {
+fn frame_body(frame: [u8]) -> Vec<u8> fails { kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(frame)
     let size = d.i32()?
     assert size.to_i64() == frame.len().to_i64() - 4

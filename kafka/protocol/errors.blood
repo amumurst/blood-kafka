@@ -457,7 +457,7 @@ pub fn KafkaError.needs_coordinator_refresh(e: KafkaError) -> bool {
 }
 
 /// Reads a response's error field.
-pub fn read_error(mut d: kafka.wire.Decoder) -> Option<ErrorCode> fails { kafka.wire.WireError } {
+pub fn read_error(mut d: kafka.wire.Decoder) -> Option<ErrorCode> fails { kafka.wire.Error } {
     ErrorCode.decode(d.i16()?)
 }
 

@@ -65,9 +65,9 @@ pub struct BatchOptions {
 }
 
 /// Records could not be encoded or decoded.
-pub enum RecordsError {
+pub enum Error {
     /// The bytes around the records don't decode.
-    Wire { error: kafka.wire.WireError }
+    Wire { error: kafka.wire.Error }
     /// The batch at `base_offset` decodes but is wrong.
     Corrupt { base_offset: i64, problem: Corruption }
     /// A codec refused the records section.
@@ -113,7 +113,7 @@ pub fn Corruption.show(c: Corruption) -> str {
 }
 
 /// What went wrong, as a sentence.
-pub fn RecordsError.show(e: RecordsError) -> str {
+pub fn Error.show(e: Error) -> str {
     match e {
         .Wire { error } => "records: ${error.show()}"
         .Corrupt { base_offset, problem } => "record batch at offset $base_offset: ${problem.show()}"
@@ -132,7 +132,7 @@ const BATCH_HEADER: u64 = 61
 // ---------------------------------------------------------------- encoding
 
 /// Encodes `records` as one v2 batch. Offsets are `base_offset + index`; the broker reassigns them.
-pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fails { RecordsError } {
+pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fails { Error } {
     let base_ts: i64 = if records.len() > 0 { records[0].timestamp } else { -1 }
     let max_ts: i64 = base_ts
     let body = kafka.wire.Encoder.new()
@@ -143,7 +143,7 @@ pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fail
         }
         encode_record(mut body, r, i.to_i64(), r.timestamp - base_ts)
     }
-    let compressed = try { compress(options.compression, body.view_of())? } catch { e => fail RecordsError.Codec { error: e } }
+    let compressed = try { compress(options.compression, body.view_of())? } catch { e => fail Error.Codec { error: e } }
 
     let e = kafka.wire.Encoder.new()
     e.i64(options.base_offset)
@@ -201,32 +201,32 @@ fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
 
 /// Decodes the batches in a fetch response's records field. A trailing partial batch, which brokers
 /// send when a batch crosses the fetch size limit, is dropped rather than reported as an error.
-pub fn decode_batches(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError } {
+pub fn decode_batches(bytes: [u8]) -> Vec<RecordBatch> fails { Error } {
     try { batches_in(bytes)? } catch {
-        kafka.wire.WireError.Truncated { at, need } => fail RecordsError.Wire { error: .Truncated { at, need } }
-        kafka.wire.WireError.BadVarint { at } => fail RecordsError.Wire { error: .BadVarint { at } }
-        kafka.wire.WireError.BadUtf8 { at } => fail RecordsError.Wire { error: .BadUtf8 { at } }
-        kafka.wire.WireError.NegativeLength { at, len } => fail RecordsError.Wire { error: .NegativeLength { at, len } }
-        kafka.wire.WireError.UnexpectedNull { at } => fail RecordsError.Wire { error: .UnexpectedNull { at } }
-        kafka.wire.WireError.MissingPartition { topic, partition } => fail RecordsError.Wire { error: .MissingPartition { topic, partition } }
+        kafka.wire.Error.Truncated { at, need } => fail Error.Wire { error: .Truncated { at, need } }
+        kafka.wire.Error.BadVarint { at } => fail Error.Wire { error: .BadVarint { at } }
+        kafka.wire.Error.BadUtf8 { at } => fail Error.Wire { error: .BadUtf8 { at } }
+        kafka.wire.Error.NegativeLength { at, len } => fail Error.Wire { error: .NegativeLength { at, len } }
+        kafka.wire.Error.UnexpectedNull { at } => fail Error.Wire { error: .UnexpectedNull { at } }
+        kafka.wire.Error.MissingPartition { topic, partition } => fail Error.Wire { error: .MissingPartition { topic, partition } }
         _ => ?
     }
 }
 
 /// Decodes one complete batch, checking its CRC.
-pub fn decode_batch(batch: [u8]) -> RecordBatch fails { RecordsError } {
+pub fn decode_batch(batch: [u8]) -> RecordBatch fails { Error } {
     try { batch_in(batch)? } catch {
-        kafka.wire.WireError.Truncated { at, need } => fail RecordsError.Wire { error: .Truncated { at, need } }
-        kafka.wire.WireError.BadVarint { at } => fail RecordsError.Wire { error: .BadVarint { at } }
-        kafka.wire.WireError.BadUtf8 { at } => fail RecordsError.Wire { error: .BadUtf8 { at } }
-        kafka.wire.WireError.NegativeLength { at, len } => fail RecordsError.Wire { error: .NegativeLength { at, len } }
-        kafka.wire.WireError.UnexpectedNull { at } => fail RecordsError.Wire { error: .UnexpectedNull { at } }
-        kafka.wire.WireError.MissingPartition { topic, partition } => fail RecordsError.Wire { error: .MissingPartition { topic, partition } }
+        kafka.wire.Error.Truncated { at, need } => fail Error.Wire { error: .Truncated { at, need } }
+        kafka.wire.Error.BadVarint { at } => fail Error.Wire { error: .BadVarint { at } }
+        kafka.wire.Error.BadUtf8 { at } => fail Error.Wire { error: .BadUtf8 { at } }
+        kafka.wire.Error.NegativeLength { at, len } => fail Error.Wire { error: .NegativeLength { at, len } }
+        kafka.wire.Error.UnexpectedNull { at } => fail Error.Wire { error: .UnexpectedNull { at } }
+        kafka.wire.Error.MissingPartition { topic, partition } => fail Error.Wire { error: .MissingPartition { topic, partition } }
         _ => ?
     }
 }
 
-fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError, kafka.wire.WireError } {
+fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { Error, kafka.wire.Error } {
     let out: Vec<RecordBatch> = []
     let at: u64 = 0
     while bytes.len() - at >= LOG_OVERHEAD {
@@ -246,7 +246,7 @@ fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { RecordsError, kafka.wire.
     out
 }
 
-fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireError } {
+fn batch_in(batch: [u8]) -> RecordBatch fails { Error, kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(batch)
     let base_offset = d.i64()?
     let _length = d.i32()?
@@ -277,7 +277,7 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireErr
     if count < 0 {
         fail .Corrupt { base_offset, problem: .NegativeRecordCount }
     }
-    let body = try { decompress(compression, batch[BATCH_HEADER..batch.len()])? } catch { e => fail RecordsError.Codec { error: e } }
+    let body = try { decompress(compression, batch[BATCH_HEADER..batch.len()])? } catch { e => fail Error.Codec { error: e } }
     let records = decode_records(body, count.to_u64(), base_offset, base_timestamp, timestamp_type, max_timestamp)?
     RecordBatch {
         base_offset,
@@ -296,7 +296,7 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { RecordsError, kafka.wire.WireErr
     }
 }
 
-fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { RecordsError, kafka.wire.WireError } {
+fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { Error, kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(body)
     // A record takes at least 7 bytes, so a count larger than that is a corrupt batch: don't trust it for allocation.
     let out: Vec<Record> = Vec.with_capacity(std.num.min(count, body.len() / 7))
@@ -319,7 +319,7 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
         for _ in 0..header_count.to_u64() {
             let key_bytes = read_varint_bytes(mut rec, base_offset)?
             let .Some(kb) = key_bytes else { fail .Corrupt { base_offset, problem: .NullHeaderKey } }
-            let hkey = try { std.text.from_utf8(kb)? } catch { std.Malformed { .. } => fail RecordsError.Corrupt { base_offset, problem: .HeaderKeyNotUtf8 } }
+            let hkey = try { std.text.from_utf8(kb)? } catch { std.Malformed { .. } => fail Error.Corrupt { base_offset, problem: .HeaderKeyNotUtf8 } }
             let hvalue = read_varint_bytes(mut rec, base_offset)?
             headers.push(Header { key: hkey, value: hvalue })
         }
@@ -332,7 +332,7 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
     out
 }
 
-fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { RecordsError, kafka.wire.WireError } {
+fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { Error, kafka.wire.Error } {
     let n = d.varint()?
     if n < -1 {
         fail .Corrupt { base_offset, problem: .NegativeLength }

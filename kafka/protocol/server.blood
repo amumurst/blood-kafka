@@ -11,7 +11,7 @@ pub struct RequestHeader {
 
 /// `d` starts right after the 4-byte size prefix. Leaves `d` at the start of the request body. A key
 /// this client doesn't speak is read as header v1.
-pub fn decode_request_header(mut d: kafka.wire.Decoder) -> RequestHeader fails { kafka.wire.WireError } {
+pub fn decode_request_header(mut d: kafka.wire.Decoder) -> RequestHeader fails { kafka.wire.Error } {
     let api_key = d.i16()?
     let api_version = d.i16()?
     let correlation_id = d.i32()?
@@ -73,7 +73,7 @@ pub struct ApiVersionsRequest {
     pub software_version: str
 }
 
-pub fn decode_api_versions_request(mut d: kafka.wire.Decoder, v: Version<ApiVersionsApi>) -> ApiVersionsRequest fails { kafka.wire.WireError } {
+pub fn decode_api_versions_request(mut d: kafka.wire.Decoder, v: Version<ApiVersionsApi>) -> ApiVersionsRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     if v.number < 3 {
         return ApiVersionsRequest { software_name: "", software_version: "" }
@@ -127,7 +127,7 @@ pub struct MetadataRequest {
     pub allow_auto_topic_creation: bool
 }
 
-pub fn decode_metadata_request(mut d: kafka.wire.Decoder, v: Version<MetadataApi>) -> MetadataRequest fails { kafka.wire.WireError } {
+pub fn decode_metadata_request(mut d: kafka.wire.Decoder, v: Version<MetadataApi>) -> MetadataRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let topics: Option<Vec<str>> = .None
     if d.count()? is .Some(n) {
@@ -202,7 +202,7 @@ pub struct FindCoordinatorRequest {
     pub key_type: i8
 }
 
-pub fn decode_find_coordinator_request(mut d: kafka.wire.Decoder, v: Version<FindCoordinatorApi>) -> FindCoordinatorRequest fails { kafka.wire.WireError } {
+pub fn decode_find_coordinator_request(mut d: kafka.wire.Decoder, v: Version<FindCoordinatorApi>) -> FindCoordinatorRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let key = d.str()?
     let key_type = d.i8()?
@@ -222,7 +222,7 @@ pub fn encode_find_coordinator_response(v: Version<FindCoordinatorApi>, correlat
     finish_response(move e)
 }
 
-pub fn decode_join_group_request(mut d: kafka.wire.Decoder, v: Version<JoinGroupApi>) -> JoinGroupRequest fails { kafka.wire.WireError } {
+pub fn decode_join_group_request(mut d: kafka.wire.Decoder, v: Version<JoinGroupApi>) -> JoinGroupRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let session_timeout_ms = d.i32()?
@@ -262,7 +262,7 @@ pub fn encode_join_group_response(v: Version<JoinGroupApi>, correlation_id: i32,
     finish_response(move e)
 }
 
-pub fn decode_sync_group_request(mut d: kafka.wire.Decoder, v: Version<SyncGroupApi>) -> SyncGroupRequest fails { kafka.wire.WireError } {
+pub fn decode_sync_group_request(mut d: kafka.wire.Decoder, v: Version<SyncGroupApi>) -> SyncGroupRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let generation_id = d.i32()?
@@ -305,7 +305,7 @@ pub struct HeartbeatRequest {
     pub group_instance_id: Option<str>
 }
 
-pub fn decode_heartbeat_request(mut d: kafka.wire.Decoder, v: Version<HeartbeatApi>) -> HeartbeatRequest fails { kafka.wire.WireError } {
+pub fn decode_heartbeat_request(mut d: kafka.wire.Decoder, v: Version<HeartbeatApi>) -> HeartbeatRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let generation_id = d.i32()?
@@ -336,7 +336,7 @@ pub struct LeaveGroupRequest {
 }
 
 /// Before v3 the request names one member; it comes back as a one-member list.
-pub fn decode_leave_group_request(mut d: kafka.wire.Decoder, v: Version<LeaveGroupApi>) -> LeaveGroupRequest fails { kafka.wire.WireError } {
+pub fn decode_leave_group_request(mut d: kafka.wire.Decoder, v: Version<LeaveGroupApi>) -> LeaveGroupRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let members: Vec<LeaveGroupMember> = []
@@ -369,7 +369,7 @@ pub fn encode_leave_group_response(v: Version<LeaveGroupApi>, correlation_id: i3
 
 // ---------------------------------------------------------------- Offsets
 
-fn read_commit_topics(mut d: kafka.wire.Decoder) -> Vec<OffsetCommitTopic> fails { kafka.wire.WireError } {
+fn read_commit_topics(mut d: kafka.wire.Decoder) -> Vec<OffsetCommitTopic> fails { kafka.wire.Error } {
     let topics: Vec<OffsetCommitTopic> = []
     for _ in 0..(d.count()? ?? 0) {
         let topic = d.str()?
@@ -388,7 +388,7 @@ fn read_commit_topics(mut d: kafka.wire.Decoder) -> Vec<OffsetCommitTopic> fails
     topics
 }
 
-pub fn decode_offset_commit_request(mut d: kafka.wire.Decoder, v: Version<OffsetCommitApi>) -> OffsetCommitRequest fails { kafka.wire.WireError } {
+pub fn decode_offset_commit_request(mut d: kafka.wire.Decoder, v: Version<OffsetCommitApi>) -> OffsetCommitRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let generation_id = d.i32()?
@@ -454,7 +454,7 @@ pub struct OffsetFetchRequest {
     pub require_stable: bool
 }
 
-pub fn decode_offset_fetch_request(mut d: kafka.wire.Decoder, v: Version<OffsetFetchApi>) -> OffsetFetchRequest fails { kafka.wire.WireError } {
+pub fn decode_offset_fetch_request(mut d: kafka.wire.Decoder, v: Version<OffsetFetchApi>) -> OffsetFetchRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let group_id = d.str()?
     let topics: Option<Vec<OffsetFetchTopic>> = .None
@@ -517,7 +517,7 @@ pub struct ListOffsetsRequest {
     pub topics: Vec<ListOffsetsTopic>
 }
 
-pub fn decode_list_offsets_request(mut d: kafka.wire.Decoder, v: Version<ListOffsetsApi>) -> ListOffsetsRequest fails { kafka.wire.WireError } {
+pub fn decode_list_offsets_request(mut d: kafka.wire.Decoder, v: Version<ListOffsetsApi>) -> ListOffsetsRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let replica_id = d.i32()?
     let isolation_level = d.i8()?
@@ -563,7 +563,7 @@ pub fn encode_list_offsets_response(v: Version<ListOffsetsApi>, correlation_id: 
 // ---------------------------------------------------------------- Fetch and Produce
 
 /// Replica id, session id/epoch, per-partition last_fetched_epoch/log_start_offset and forgotten topics are read and dropped.
-pub fn decode_fetch_request(mut d: kafka.wire.Decoder, v: Version<FetchApi>) -> FetchRequest fails { kafka.wire.WireError } {
+pub fn decode_fetch_request(mut d: kafka.wire.Decoder, v: Version<FetchApi>) -> FetchRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let _replica_id = d.i32()?
     let max_wait_ms = d.i32()?
@@ -636,7 +636,7 @@ pub fn encode_fetch_response(v: Version<FetchApi>, correlation_id: i32, r: Fetch
     finish_response(move e)
 }
 
-pub fn decode_produce_request(mut d: kafka.wire.Decoder, v: Version<ProduceApi>) -> ProduceRequest fails { kafka.wire.WireError } {
+pub fn decode_produce_request(mut d: kafka.wire.Decoder, v: Version<ProduceApi>) -> ProduceRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.opt_str()?
     let acks = d.i16()?
@@ -698,7 +698,7 @@ pub struct InitProducerIdRequest {
     pub producer_epoch: i16
 }
 
-pub fn decode_init_producer_id_request(mut d: kafka.wire.Decoder, v: Version<InitProducerIdApi>) -> InitProducerIdRequest fails { kafka.wire.WireError } {
+pub fn decode_init_producer_id_request(mut d: kafka.wire.Decoder, v: Version<InitProducerIdApi>) -> InitProducerIdRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.opt_str()?
     let transaction_timeout_ms = d.i32()?
@@ -731,7 +731,7 @@ pub struct AddPartitionsToTxnRequest {
     pub topics: Vec<TxnTopic>
 }
 
-pub fn decode_add_partitions_to_txn_request(mut d: kafka.wire.Decoder, v: Version<AddPartitionsToTxnApi>) -> AddPartitionsToTxnRequest fails { kafka.wire.WireError } {
+pub fn decode_add_partitions_to_txn_request(mut d: kafka.wire.Decoder, v: Version<AddPartitionsToTxnApi>) -> AddPartitionsToTxnRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.str()?
     let producer_id = d.i64()?
@@ -761,7 +761,7 @@ pub struct AddOffsetsToTxnRequest {
     pub group_id: str
 }
 
-pub fn decode_add_offsets_to_txn_request(mut d: kafka.wire.Decoder, v: Version<AddOffsetsToTxnApi>) -> AddOffsetsToTxnRequest fails { kafka.wire.WireError } {
+pub fn decode_add_offsets_to_txn_request(mut d: kafka.wire.Decoder, v: Version<AddOffsetsToTxnApi>) -> AddOffsetsToTxnRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.str()?
     let producer_id = d.i64()?
@@ -778,7 +778,7 @@ pub struct EndTxnRequest {
     pub committed: bool
 }
 
-pub fn decode_end_txn_request(mut d: kafka.wire.Decoder, v: Version<EndTxnApi>) -> EndTxnRequest fails { kafka.wire.WireError } {
+pub fn decode_end_txn_request(mut d: kafka.wire.Decoder, v: Version<EndTxnApi>) -> EndTxnRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.str()?
     let producer_id = d.i64()?
@@ -798,7 +798,7 @@ pub fn encode_txn_error_response<A: ApiKind>(v: Version<A>, correlation_id: i32,
 }
 
 /// Before v3 there is no generation, member or instance id: they come back as -1, "" and `.None`.
-pub fn decode_txn_offset_commit_request(mut d: kafka.wire.Decoder, v: Version<TxnOffsetCommitApi>) -> TxnOffsetCommitRequest fails { kafka.wire.WireError } {
+pub fn decode_txn_offset_commit_request(mut d: kafka.wire.Decoder, v: Version<TxnOffsetCommitApi>) -> TxnOffsetCommitRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let transactional_id = d.str()?
     let group_id = d.str()?
@@ -823,7 +823,7 @@ pub fn encode_txn_offset_commit_response(v: Version<TxnOffsetCommitApi>, correla
 
 // ---------------------------------------------------------------- Admin
 
-pub fn decode_create_topics_request(mut d: kafka.wire.Decoder, v: Version<CreateTopicsApi>) -> CreateTopicsRequest fails { kafka.wire.WireError } {
+pub fn decode_create_topics_request(mut d: kafka.wire.Decoder, v: Version<CreateTopicsApi>) -> CreateTopicsRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let topics: Vec<CreatableTopic> = []
     for _ in 0..(d.count()? ?? 0) {
@@ -890,7 +890,7 @@ pub struct DeleteTopicsRequest {
 }
 
 /// Topics come by name before v6, by name or id from v6 on.
-pub fn decode_delete_topics_request(mut d: kafka.wire.Decoder, v: Version<DeleteTopicsApi>) -> DeleteTopicsRequest fails { kafka.wire.WireError } {
+pub fn decode_delete_topics_request(mut d: kafka.wire.Decoder, v: Version<DeleteTopicsApi>) -> DeleteTopicsRequest fails { kafka.wire.Error } {
     serving(mut d, v)
     let topics: Vec<DeletableTopic> = []
     for _ in 0..(d.count()? ?? 0) {

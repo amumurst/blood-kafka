@@ -44,7 +44,7 @@ pub fn encode_api_versions_request(h: Header<ApiVersionsApi>, software_name: str
     finish_request(move e)
 }
 
-pub fn decode_api_versions_response(mut d: kafka.wire.Decoder, v: Version<ApiVersionsApi>) -> ApiVersionsResponse fails { kafka.wire.WireError } {
+pub fn decode_api_versions_response(mut d: kafka.wire.Decoder, v: Version<ApiVersionsApi>) -> ApiVersionsResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let error = read_error(mut d)?
     let apis: Vec<ApiVersionRange> = []

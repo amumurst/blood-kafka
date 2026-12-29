@@ -62,7 +62,7 @@ pub fn encode_offset_commit_request(h: Header<OffsetCommitApi>, r: OffsetCommitR
 
 /// The per-partition results of OffsetCommit, TxnOffsetCommit and AddPartitionsToTxn, which share a
 /// shape: throttle time, then results grouped by topic. `d` must already be set up for the version.
-fn read_partition_errors(mut d: kafka.wire.Decoder) -> Vec<PartitionError> fails { kafka.wire.WireError } {
+fn read_partition_errors(mut d: kafka.wire.Decoder) -> Vec<PartitionError> fails { kafka.wire.Error } {
     let _throttle_time_ms = d.i32()?
     let out: Vec<PartitionError> = []
     for _ in 0..(d.count()? ?? 0) {
@@ -80,7 +80,7 @@ fn read_partition_errors(mut d: kafka.wire.Decoder) -> Vec<PartitionError> fails
 }
 
 /// Every partition's result; check each `error`.
-pub fn decode_offset_commit_response(mut d: kafka.wire.Decoder, v: Version<OffsetCommitApi>) -> Vec<PartitionError> fails { kafka.wire.WireError } {
+pub fn decode_offset_commit_response(mut d: kafka.wire.Decoder, v: Version<OffsetCommitApi>) -> Vec<PartitionError> fails { kafka.wire.Error } {
     reading(mut d, v)
     read_partition_errors(mut d)?
 }
@@ -128,7 +128,7 @@ pub fn encode_offset_fetch_request(h: Header<OffsetFetchApi>, group_id: str, top
     finish_request(move e)
 }
 
-pub fn decode_offset_fetch_response(mut d: kafka.wire.Decoder, v: Version<OffsetFetchApi>) -> OffsetFetchResponse fails { kafka.wire.WireError } {
+pub fn decode_offset_fetch_response(mut d: kafka.wire.Decoder, v: Version<OffsetFetchApi>) -> OffsetFetchResponse fails { kafka.wire.Error } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let offsets: Vec<CommittedOffset> = []

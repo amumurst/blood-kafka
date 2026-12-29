@@ -74,7 +74,7 @@ test "a flipped byte fails the CRC check" {
     let bytes = hex(JAVA_NONE)
     let last = bytes.len() - 1
     bytes.items.set(last, 0x01)
-    let got = try { decode_batches(bytes)?; "ok" } catch { RecordsError.Corrupt { problem, .. } => problem.show(), _ => ? }
+    let got = try { decode_batches(bytes)?; "ok" } catch { Error.Corrupt { problem, .. } => problem.show(), _ => ? }
     assert got == "the CRC doesn't match"
 }
 
