@@ -6,7 +6,7 @@ says how to run each of them, what conventions the code follows, and what a comm
 ## Setup
 
 Install the Blood toolchain CI uses (`BLOOD_VERSION` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
-0.0.19 now) and put it on the `PATH`:
+0.0.26 now) and put it on the `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -283,6 +283,8 @@ the workspace, so check it by hand in a copy (`blood pkg lock && blood check`) w
 
 - One topic per commit, with a subject that says what changed (`Offsets by time, log starts and ends, and group
   lag`) and a body that says why, when it isn't obvious.
-- Each commit passes the five checks above. CI runs them on pushes to `main` and on pull requests; integration tests
-  and reference vectors run by hand when the code they cover changes.
+- Each commit passes the five checks above. CI runs them on pushes to `main` and on pull requests, then every
+  integration target (`tools/it.sh`, one job per target: Kafka 3.9.0, plus 4.0.0 for `broker` and `java` and 2.8.0
+  for `broker`) and the reference vectors (`tools/check-vectors.sh`). Run the targets your change touches locally
+  first.
 - Update the docs in the same commit as the behaviour they describe.

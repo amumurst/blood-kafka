@@ -1,0 +1,48 @@
+name: Blood toolchain
+description: Installs a Blood release (cached), puts it on the PATH, restores the compiler store and fetches packages.
+inputs:
+  version:
+    description: The exact Blood version
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache the Blood toolchain
+      id: toolchain
+      uses: actions/cache@v4
+      with:
+        path: ~/.blood
+        key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Install Blood ${{ inputs.version }}
+      if: steps.toolchain.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.version }}
+      run: |
+        # The installer from the same tag, asked for that exact version; it checks the archive's SHA-256.
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+          "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+
+    - name: Put Blood on the PATH
+      shell: bash
+      run: |
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" -V
+
+    - name: Cache packages and the compiler store
+      uses: actions/cache@v4
+      with:
+        # Blood 0.0.26 keeps its default store in the user cache, not in the workspace.
+        path: |
+          .blood/pkgs
+          ~/.cache/blood
+        key: blood-store-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}-${{ github.sha }}
+        restore-keys: |
+          blood-store-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}-
+          blood-store-${{ runner.os }}-${{ inputs.version }}-
+
+    - name: blood pkg fetch
+      shell: bash
+      run: blood pkg fetch
