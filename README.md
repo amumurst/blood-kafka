@@ -864,16 +864,29 @@ The brokers use a 256 MiB heap so that they fit in a small podman VM; run them o
 
 Byte-level test vectors come from the official Java client (`org.apache.kafka:kafka-clients`), so compatibility is
 checked against what Java actually writes. The scripts in `tools/java-reference/` regenerate them with
-[scala-cli](https://scala-cli.virtuslab.org/):
+[scala-cli](https://scala-cli.virtuslab.org/). They run offline (no broker); scala-cli fetches the libraries.
+
+Some write their target file:
 
 ```sh
-scala tools/java-reference/records.scala    # murmur2 and record batches for every codec
-scala tools/java-reference/messages.scala   # protocol requests and responses
 scala tools/java-reference/versions.scala -- kafka/protocol/java_vectors_tests.blood   # every message in every supported version
-scala tools/java-reference/avro.scala       # Avro binary and canonical form (Apache Avro 1.12)
-scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
-scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.json   # Schema.toString(true)
+scala tools/java-reference/records.scala -- kafka/records/java_vectors_tests.blood     # murmur2, and record batches for every codec
+scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.json > avro_avsc/testdata/java/layout.txt
 ```
+
+The others print `name value` lines, and a changed value is pasted by hand into the test that uses it:
+
+```sh
+scala tools/java-reference/messages.scala --main-class msgs   # also messages2, messages3, admin, producerId, txn
+scala tools/java-reference/avro.scala           # Avro binary and canonical form (Apache Avro 1.12): avro/*_tests.blood
+scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
+scala tools/java-reference/avro-resolve.scala   # schema resolution: avro/resolve_tests.blood
+```
+
+`tools/check-vectors.sh` runs all of them into a temporary directory and fails if anything in the repo is stale:
+a written file that differs, or a printed hex value that no test contains any more. When an API's version range
+in `kafka/protocol/header.blood` changes, a test in `kafka/protocol/versions_tests.blood` fails until
+`versions.scala` (which must list the new versions too) has been run again.
 
 `read-ours.scala` goes the other way: it decodes batches this library wrote (`ours.txt`, one `BATCH <codec> <hex>` per
 line) with the Java client.

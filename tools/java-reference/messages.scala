@@ -1,5 +1,9 @@
 //> using scala 3.6.4
 //> using dep org.apache.kafka:kafka-clients:3.9.0
+// Protocol requests and responses at the newest versions, printed as `name hex`, for the hand-written
+// tests in kafka/protocol/*_tests.blood. Several mains, one per group of messages:
+//   scala tools/java-reference/messages.scala --main-class msgs   (also messages2, messages3, admin, producerId, txn)
+// Paste a changed value into the test that uses it; tools/check-vectors.sh finds the ones missing.
 import org.apache.kafka.common.message.*
 import org.apache.kafka.common.protocol.*
 import java.nio.ByteBuffer
@@ -12,8 +16,9 @@ def ser(m: Message, v: Short): Array[Byte] =
   m.write(new ByteBufferAccessor(buf), cache, v)
   buf.array
 def hex(a: Array[Byte]) = a.map(b => f"${b & 0xff}%02x").mkString
+// Header v1 or v2, as the API and version want (SaslHandshake, for one, is never flexible).
 def header(key: Short, v: Short, corr: Int) =
-  ser(new RequestHeaderData().setRequestApiKey(key).setRequestApiVersion(v).setCorrelationId(corr).setClientId("app"), 2.toShort)
+  ser(new RequestHeaderData().setRequestApiKey(key).setRequestApiVersion(v).setCorrelationId(corr).setClientId("app"), ApiKeys.forId(key).requestHeaderVersion(v))
 def req(key: Short, v: Short, corr: Int, body: Message) =
   val b = header(key, v, corr) ++ ser(body, v)
   ByteBuffer.allocate(4).putInt(b.length).array ++ b

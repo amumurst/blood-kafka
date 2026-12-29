@@ -504,3 +504,55 @@ test "TxnOffsetCommit v2 to v3 match the Java client" {
         assert response_body(encode_txn_offset_commit_response(ver(n), 7, r), ver<TxnOffsetCommitApi>(n))? == body
     }
 }
+
+/// How many Java vectors one API has, request and response.
+@derive(Copy)
+struct VectorCount {
+    api: Api
+    requests: u64
+    responses: u64
+}
+
+test "every API this client speaks has one Java vector per version, so a widened range fails until regenerated" {
+    let counts: Vec<VectorCount> = [
+        VectorCount { api: PRODUCE, requests: java_produce_req().len(), responses: java_produce_resp().len() },
+        VectorCount { api: FETCH, requests: java_fetch_req().len(), responses: java_fetch_resp().len() },
+        VectorCount { api: LIST_OFFSETS, requests: java_list_offsets_req().len(), responses: java_list_offsets_resp().len() },
+        VectorCount { api: METADATA, requests: java_metadata_req().len(), responses: java_metadata_resp().len() },
+        VectorCount { api: OFFSET_COMMIT, requests: java_offset_commit_req().len(), responses: java_offset_commit_resp().len() },
+        VectorCount { api: OFFSET_FETCH, requests: java_offset_fetch_req().len(), responses: java_offset_fetch_resp().len() },
+        VectorCount { api: FIND_COORDINATOR, requests: java_find_coordinator_req().len(), responses: java_find_coordinator_resp().len() },
+        VectorCount { api: JOIN_GROUP, requests: java_join_group_req().len(), responses: java_join_group_resp().len() },
+        VectorCount { api: HEARTBEAT, requests: java_heartbeat_req().len(), responses: java_heartbeat_resp().len() },
+        VectorCount { api: LEAVE_GROUP, requests: java_leave_group_req().len(), responses: java_leave_group_resp().len() },
+        VectorCount { api: SYNC_GROUP, requests: java_sync_group_req().len(), responses: java_sync_group_resp().len() },
+        VectorCount { api: SASL_HANDSHAKE, requests: java_sasl_handshake_req().len(), responses: java_sasl_handshake_resp().len() },
+        VectorCount { api: API_VERSIONS, requests: java_api_versions_req().len(), responses: java_api_versions_resp().len() },
+        VectorCount { api: CREATE_TOPICS, requests: java_create_topics_req().len(), responses: java_create_topics_resp().len() },
+        VectorCount { api: DELETE_TOPICS, requests: java_delete_topics_req().len(), responses: java_delete_topics_resp().len() },
+        VectorCount { api: INIT_PRODUCER_ID, requests: java_init_producer_id_req().len(), responses: java_init_producer_id_resp().len() },
+        VectorCount { api: ADD_PARTITIONS_TO_TXN, requests: java_add_partitions_to_txn_req().len(), responses: java_add_partitions_to_txn_resp().len() },
+        VectorCount { api: ADD_OFFSETS_TO_TXN, requests: java_add_offsets_to_txn_req().len(), responses: java_add_offsets_to_txn_resp().len() },
+        VectorCount { api: END_TXN, requests: java_end_txn_req().len(), responses: java_end_txn_resp().len() },
+        VectorCount { api: TXN_OFFSET_COMMIT, requests: java_txn_offset_commit_req().len(), responses: java_txn_offset_commit_resp().len() },
+        VectorCount { api: SASL_AUTHENTICATE, requests: java_sasl_authenticate_req().len(), responses: java_sasl_authenticate_resp().len() },
+    ]
+    for a in client_apis() {
+        let listed = for c in counts {
+            if c.api.key == a.key {
+                break true
+            }
+        } else { false }
+        std.test.assert_eq("${a.name()} has Java vectors", listed, true)
+    }
+    for c in counts {
+        let versions = (c.api.max - c.api.min + 1).to_u64()
+        std.test.assert_eq("${c.api.name()} request vectors for versions ${c.api.min} to ${c.api.max}", c.requests, versions)
+        std.test.assert_eq("${c.api.name()} response vectors for versions ${c.api.min} to ${c.api.max}", c.responses, versions)
+    }
+    // The variants: a LeaveGroup answer without members, a CreateTopics answer as the memory broker
+    // writes it, and DeleteTopics by topic id (version 6 on).
+    std.test.assert_eq("LeaveGroup plain response vectors", java_leave_group_resp_plain().len(), (LEAVE_GROUP.max - LEAVE_GROUP.min + 1).to_u64())
+    std.test.assert_eq("CreateTopics served response vectors", java_create_topics_resp_served().len(), (CREATE_TOPICS.max - CREATE_TOPICS.min + 1).to_u64())
+    std.test.assert_eq("DeleteTopics by id request vectors", java_delete_topics_by_id_req().len(), (DELETE_TOPICS.max - 6 + 1).to_u64())
+}
