@@ -45,7 +45,8 @@ test "every client range starts at what Kafka 2.1 speaks and stays within what K
     // Kafka 2.1's newest versions (ApiKeys of kafka-clients 2.1.0) and Kafka 4.0's oldest (KIP-896).
     let kafka_2_1: Vec<(i16, i16)> = [(0, 7), (1, 10), (2, 4), (3, 7), (8, 6), (9, 5), (10, 2), (11, 3), (12, 2), (13, 2), (14, 2), (17, 1), (18, 2), (19, 3), (20, 3), (22, 1), (24, 1), (25, 1), (26, 1), (28, 2), (36, 0)]
     let kafka_4_0: Vec<(i16, i16)> = [(0, 3), (1, 4), (2, 1), (3, 0), (8, 2), (9, 1), (10, 0), (11, 2), (12, 0), (13, 0), (14, 0), (17, 0), (18, 0), (19, 2), (20, 1), (22, 0), (24, 0), (25, 0), (26, 0), (28, 0), (36, 0)]
-    for a in client_apis() {
+    for row in CLIENT_APIS {
+        let a = row.api
         let newest_2_1 = for k in kafka_2_1 {
             if k.0 == a.key { break k.1 }
         } else { -1 }
@@ -593,7 +594,8 @@ test "every API this client speaks has one Java vector per version, so a widened
         VectorCount { api: TXN_OFFSET_COMMIT, requests: java_txn_offset_commit_req().len(), responses: java_txn_offset_commit_resp().len() },
         VectorCount { api: SASL_AUTHENTICATE, requests: java_sasl_authenticate_req().len(), responses: java_sasl_authenticate_resp().len() },
     ]
-    for a in client_apis() {
+    for row in CLIENT_APIS {
+        let a = row.api
         let listed = for c in counts {
             if c.api.key == a.key {
                 break true

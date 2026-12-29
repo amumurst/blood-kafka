@@ -44,20 +44,42 @@ pub const END_TXN: Api = Api { key: 26, min: 1, max: 3, first_flexible: 3 }
 pub const TXN_OFFSET_COMMIT: Api = Api { key: 28, min: 2, max: 3, first_flexible: 3 }
 pub const SASL_AUTHENTICATE: Api = Api { key: 36, min: 0, max: 2, first_flexible: 2 }
 
-/// Every API this client speaks.
-pub fn client_apis() -> Vec<Api> {
-    [
-        PRODUCE, FETCH, LIST_OFFSETS, METADATA, OFFSET_COMMIT, OFFSET_FETCH, FIND_COORDINATOR, JOIN_GROUP,
-        HEARTBEAT, LEAVE_GROUP, SYNC_GROUP, SASL_HANDSHAKE, API_VERSIONS, CREATE_TOPICS, DELETE_TOPICS,
-        INIT_PRODUCER_ID, ADD_PARTITIONS_TO_TXN, ADD_OFFSETS_TO_TXN, END_TXN, TXN_OFFSET_COMMIT, SASL_AUTHENTICATE,
-    ]
+/// One row of the API table: an API this client speaks and its name in the Kafka protocol guide.
+pub struct ApiRow {
+    pub api: Api
+    pub name: str
 }
+
+/// Every API this client speaks, in key order.
+pub const CLIENT_APIS: [ApiRow; 21] = [
+    ApiRow { api: PRODUCE, name: "Produce" },
+    ApiRow { api: FETCH, name: "Fetch" },
+    ApiRow { api: LIST_OFFSETS, name: "ListOffsets" },
+    ApiRow { api: METADATA, name: "Metadata" },
+    ApiRow { api: OFFSET_COMMIT, name: "OffsetCommit" },
+    ApiRow { api: OFFSET_FETCH, name: "OffsetFetch" },
+    ApiRow { api: FIND_COORDINATOR, name: "FindCoordinator" },
+    ApiRow { api: JOIN_GROUP, name: "JoinGroup" },
+    ApiRow { api: HEARTBEAT, name: "Heartbeat" },
+    ApiRow { api: LEAVE_GROUP, name: "LeaveGroup" },
+    ApiRow { api: SYNC_GROUP, name: "SyncGroup" },
+    ApiRow { api: SASL_HANDSHAKE, name: "SaslHandshake" },
+    ApiRow { api: API_VERSIONS, name: "ApiVersions" },
+    ApiRow { api: CREATE_TOPICS, name: "CreateTopics" },
+    ApiRow { api: DELETE_TOPICS, name: "DeleteTopics" },
+    ApiRow { api: INIT_PRODUCER_ID, name: "InitProducerId" },
+    ApiRow { api: ADD_PARTITIONS_TO_TXN, name: "AddPartitionsToTxn" },
+    ApiRow { api: ADD_OFFSETS_TO_TXN, name: "AddOffsetsToTxn" },
+    ApiRow { api: END_TXN, name: "EndTxn" },
+    ApiRow { api: TXN_OFFSET_COMMIT, name: "TxnOffsetCommit" },
+    ApiRow { api: SASL_AUTHENTICATE, name: "SaslAuthenticate" },
+]
 
 /// The API with this key, if the client speaks it.
 pub fn api_of(key: i16) -> Option<Api> {
-    for a in client_apis() {
-        if a.key == key {
-            return .Some(a)
+    for row in CLIENT_APIS {
+        if row.api.key == key {
+            return .Some(row.api)
         }
     }
     .None
@@ -65,30 +87,12 @@ pub fn api_of(key: i16) -> Option<Api> {
 
 /// The API's name in the Kafka protocol guide.
 pub fn Api.name(a: Api) -> str {
-    match a.key {
-        0 => "Produce"
-        1 => "Fetch"
-        2 => "ListOffsets"
-        3 => "Metadata"
-        8 => "OffsetCommit"
-        9 => "OffsetFetch"
-        10 => "FindCoordinator"
-        11 => "JoinGroup"
-        12 => "Heartbeat"
-        13 => "LeaveGroup"
-        14 => "SyncGroup"
-        17 => "SaslHandshake"
-        18 => "ApiVersions"
-        19 => "CreateTopics"
-        20 => "DeleteTopics"
-        22 => "InitProducerId"
-        24 => "AddPartitionsToTxn"
-        25 => "AddOffsetsToTxn"
-        26 => "EndTxn"
-        28 => "TxnOffsetCommit"
-        36 => "SaslAuthenticate"
-        k => "API $k"
+    for row in CLIENT_APIS {
+        if row.api.key == a.key {
+            return row.name.clone()
+        }
     }
+    "API ${a.key}"
 }
 
 /// Whether `version` of this API is flexible.

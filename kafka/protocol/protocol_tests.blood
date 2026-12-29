@@ -119,3 +119,12 @@ test "node ids convert to and from the wire, and -1 is no node" {
     assert NodeId.new(0).is_known()
     assert !NodeId.new(-1).is_known()
 }
+
+test "the API table names every API and finds it by key" {
+    assert api_of(11).map { move a => a.name() } == .Some("JoinGroup")
+    assert api_of(4).is_none()
+    assert Api { key: 99, min: 0, max: 0, first_flexible: NEVER_FLEXIBLE }.name() == "API 99"
+    for i in 1..CLIENT_APIS.len() {
+        assert CLIENT_APIS[i - 1].api.key < CLIENT_APIS[i].api.key
+    }
+}
