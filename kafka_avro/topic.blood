@@ -50,14 +50,22 @@ pub fn AvroTopic.value_subject<K, V>(t: AvroTopic<K, V>) -> str {
 /// Registers `V`'s schema under the topic's value subject and returns a writer for it. Fails with
 /// `RegistryError.Rejected` if the schema isn't compatible with the subject's latest version.
 pub fn AvroTopic.writer<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>) -> AvroWriter<K, V> needs { Registry } fails { RegistryError } {
-    let id = Registry.register(t.value_subject(), V.avro_schema())?
-    AvroWriter { topic: t.name.clone(), id }
+    t.writer_with(WriterConfig {})?
+}
+
+/// A writer whose schema is settled with the registry as `config` says: registered, looked up
+/// only, or the subject's latest version. See `writer_schema`.
+pub fn AvroTopic.writer_with<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>, config: WriterConfig) -> AvroWriter<K, V> needs { Registry } fails { RegistryError } {
+    let ws = writer_schema(t.value_subject(), V.avro_schema(), config)?
+    AvroWriter { topic: t.name.clone(), id: ws.id, target: ws.target }
 }
 
 /// Writes `V`s with a registered schema. Only `AvroTopic.writer` makes one.
 pub struct AvroWriter<K, V> {
     pub topic: str
     priv id: i32
+    /// The subject's latest version, when values are written in its shape rather than `V`'s.
+    priv target: Option<avro.Schema> = .None
 }
 
 /// The registry id the writer's records carry.
@@ -66,7 +74,7 @@ pub fn AvroWriter.schema_id<K, V>(w: AvroWriter<K, V>) -> i32 {
 }
 
 priv fn AvroWriter.value<K, V: avro.Avro>(w: AvroWriter<K, V>, value: V) -> Vec<u8> fails { avro.AvroError } {
-    framed(w.id, value)?
+    write_framed(w.id, w.target, value)?
 }
 
 /// A record with `key` and `value`. Fails only if a hand-written `avro.Avro` gives a value that
@@ -124,6 +132,7 @@ priv fn read_framed<T: avro.Avro>(bytes: [u8]) -> Result<T, str> needs { Registr
     let writer = try { Registry.schema(id)? } catch {
         RegistryError.NotFound { what } => return .Err("the schema registry has no $what")
         RegistryError.Rejected { message, .. } => return .Err(message)
+        RegistryError.Unusable { reason } => return .Err(reason)
         RegistryError.Unreachable { reason } => fail RegistryError.Unreachable { reason }
     }
     let decoded = try avro.decode<T>(writer, bytes[5..bytes.len()])
@@ -151,9 +160,14 @@ pub fn AvroKeyTopic.value_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
 
 /// Registers `K`'s and `V`'s schemas and returns a writer for them.
 pub fn AvroKeyTopic.writer<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>) -> AvroKeyWriter<K, V> needs { Registry } fails { RegistryError } {
-    let key_id = Registry.register(t.key_subject(), K.avro_schema())?
-    let value_id = Registry.register(t.value_subject(), V.avro_schema())?
-    AvroKeyWriter { topic: t.name.clone(), key_id, value_id }
+    t.writer_with(WriterConfig {})?
+}
+
+/// A writer whose key and value schemas are settled with the registry as `config` says.
+pub fn AvroKeyTopic.writer_with<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>, config: WriterConfig) -> AvroKeyWriter<K, V> needs { Registry } fails { RegistryError } {
+    let k = writer_schema(t.key_subject(), K.avro_schema(), config)?
+    let v = writer_schema(t.value_subject(), V.avro_schema(), config)?
+    AvroKeyWriter { topic: t.name.clone(), key_id: k.id, value_id: v.id, key_target: k.target, value_target: v.target }
 }
 
 /// Writes Avro keys and values with registered schemas. Only `AvroKeyTopic.writer` makes one.
@@ -161,6 +175,9 @@ pub struct AvroKeyWriter<K, V> {
     pub topic: str
     priv key_id: i32
     priv value_id: i32
+    /// The subjects' latest versions, when keys or values are written in their shape.
+    priv key_target: Option<avro.Schema> = .None
+    priv value_target: Option<avro.Schema> = .None
 }
 
 pub fn AvroKeyWriter.key_schema_id<K, V>(w: AvroKeyWriter<K, V>) -> i32 {
@@ -172,19 +189,19 @@ pub fn AvroKeyWriter.value_schema_id<K, V>(w: AvroKeyWriter<K, V>) -> i32 {
 }
 
 priv fn AvroKeyWriter.key<K: avro.Avro, V>(w: AvroKeyWriter<K, V>, key: K) -> Vec<u8> fails { avro.AvroError } {
-    framed(w.key_id, key)?
+    write_framed(w.key_id, w.key_target, key)?
 }
 
 /// A record with `key` and `value`. Fails only for a hand-written `avro.Avro` whose value doesn't
 /// fit its own schema.
 pub fn AvroKeyWriter.record<K: avro.Avro, V: avro.Avro>(w: AvroKeyWriter<K, V>, key: K, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
     let k = w.key(key)?
-    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(framed(w.value_id, value)?) }
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(write_framed(w.value_id, w.value_target, value)?) }
 }
 
 /// A record without a key.
 pub fn AvroKeyWriter.unkeyed<K, V: avro.Avro>(w: AvroKeyWriter<K, V>, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
-    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(framed(w.value_id, value)?) }
+    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(write_framed(w.value_id, w.value_target, value)?) }
 }
 
 /// A record with `key` and no value: on a compacted topic, it deletes the key.

@@ -9,8 +9,12 @@ pub enum RegistryError {
     Unreachable { reason: str }
     /// The registry turned the request down: an incompatible (409) or invalid (422) schema.
     Rejected { status: u16, code: i64, message: str }
-    /// No such schema id or subject.
+    /// No such schema id, subject, version, or schema under a subject.
     NotFound { what: str }
+    /// The registry answered, but what it holds can't be used as asked: the latest version of a
+    /// subject can't read what the type writes, or a subject named after a record for a schema
+    /// that isn't one.
+    Unusable { reason: str }
 }
 
 pub fn RegistryError.show(e: RegistryError) -> str {
@@ -18,13 +22,41 @@ pub fn RegistryError.show(e: RegistryError) -> str {
         .Unreachable { reason } => "schema registry unreachable: $reason"
         .Rejected { status, code, message } => "schema registry rejected it ($status/$code): $message"
         .NotFound { what } => "schema registry has no $what"
+        .Unusable { reason } => "can't use the schema registry's schema: $reason"
     }
+}
+
+/// How a schema is sent to the registry.
+@derive(Copy)
+pub struct SchemaOptions {
+    /// Ask the registry to normalize the schema before comparing or storing it (`?normalize=true`,
+    /// Confluent's `normalize.schemas`), so schemas that differ only in layout, attribute order or
+    /// how names are spelled are the same schema.
+    pub normalize: bool = false
+}
+
+/// One version of a subject, as the registry holds it.
+pub struct SubjectVersion {
+    pub subject: str
+    /// The subject's version number, from 1.
+    pub version: i32
+    /// The schema's id, which framed records carry.
+    pub id: i32
+    pub schema: avro.Schema
 }
 
 pub service Registry {
     /// The id of `schema` under `subject`, registering it as the subject's next version if it isn't
-    /// one yet. Fails with `Rejected` if the subject's compatibility rules don't allow it.
-    fn register(subject: str, schema: avro.Schema) -> i32 fails { RegistryError };
+    /// one yet (`POST /subjects/{subject}/versions`). Fails with `Rejected` if the subject's
+    /// compatibility rules don't allow it.
+    fn register(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError };
+    /// The id of `schema` if it is already a version of `subject`, without registering anything
+    /// (`POST /subjects/{subject}`). Fails with `NotFound` naming the subject if it has no versions,
+    /// or the schema if it isn't one of them.
+    fn lookup(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError };
+    /// The latest version of `subject` (`GET /subjects/{subject}/versions/latest`). Fails with
+    /// `NotFound` if the subject has no versions.
+    fn latest(subject: str) -> SubjectVersion fails { RegistryError };
     /// The schema registered with `id`.
     fn schema(id: i32) -> avro.Schema fails { RegistryError };
 }
@@ -41,15 +73,15 @@ priv struct Known {
     schema: avro.Schema
 }
 
-priv struct Registered {
-    subject: str
-    text: str
+/// A registration or lookup the registry answered, by subject, schema text and options.
+priv struct Answered {
+    key: str
     id: i32
 }
 
 priv struct LiveCache {
     by_id: Vec<Known> = []
-    registered: Vec<Registered> = []
+    answered: Vec<Answered> = []
 }
 
 /// `text` with everything but unreserved URL characters percent-encoded, for a path segment.
@@ -71,13 +103,22 @@ priv fn path_segment(text: str) -> str {
     out.finish()
 }
 
+/// What a 404 is about: Confluent's error codes tell a missing subject (40401), version (40402)
+/// and schema (40403) apart. `subject` is the one asked about, if any; `what` names the thing
+/// asked for otherwise.
+priv fn missing(code: i64, subject: str, what: str) -> str {
+    if subject != "" && code == 40401 { return "subject $subject" }
+    if subject != "" && code == 40402 { return "such version of subject $subject" }
+    what.clone()
+}
+
 /// The registry's own error from a response body: `{"error_code": 40403, "message": "..."}`.
-priv fn registry_error(status: u16, body: [u8], what: str) -> RegistryError {
+priv fn registry_error(status: u16, body: [u8], subject: str, what: str) -> RegistryError {
     let c = std.json.Cursor.new(body)
     let code = try { c.i64_or("error_code", status.to_i64())? } catch { std.json.Bad { .. } => status.to_i64() }
     let text = try { std.bytes.to_str(body)? } catch { std.Malformed { .. } => "${body.len()} bytes that aren't text" }
     let message = try { c.str_or("message", text)? } catch { std.json.Bad { .. } => text }
-    if status == 404 { return .NotFound { what: what.clone() } }
+    if status == 404 { return .NotFound { what: missing(code, subject, what) } }
     if status >= 500 || status == 408 || status == 429 {
         return .Unreachable { reason: "HTTP $status: $message" }
     }
@@ -88,85 +129,153 @@ priv fn trim_slash(url: str) -> str {
     if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
 }
 
-priv fn call(req: http.ClientRequest, what: str) -> Vec<u8> needs { http.Client } fails { RegistryError } {
+priv fn call(req: http.ClientRequest, subject: str, what: str) -> Vec<u8> needs { http.Client } fails { RegistryError } {
     let resp = try { http.Client.execute(req)? } catch {
         e => fail .Unreachable { reason: e.describe() }
     }
     if resp.status < 200 || resp.status >= 300 {
-        fail registry_error(resp.status, resp.body, what)
+        fail registry_error(resp.status, resp.body, subject, what)
     }
     resp.body.clone()
 }
 
-/// A registry at `url` (`http://registry:8081`). Schemas are cached by id and registrations by
-/// subject and schema text, so each is asked for once. (Not by canonical form: that drops logical types,
-/// and a registry tells `"string"` and a `uuid` string apart.)
+priv fn get_request(url: str) -> http.ClientRequest fails { RegistryError } {
+    try { http.ClientRequest.get(url).with_header("Accept", CONTENT_TYPE)? } catch {
+        e => fail .Unreachable { reason: "building the request: ${std.text.show(e)}" }
+    }
+}
+
+priv fn post_request(url: str, body: str) -> http.ClientRequest fails { RegistryError } {
+    try {
+        http.ClientRequest.post(url)
+            .with_header("Content-Type", CONTENT_TYPE)?
+            .with_header("Accept", CONTENT_TYPE)?
+            .with_text_body(body)
+    } catch {
+        e => fail .Unreachable { reason: "building the request: ${std.text.show(e)}" }
+    }
+}
+
+priv fn normalize_query(options: SchemaOptions) -> str {
+    if options.normalize { "?normalize=true" } else { "" }
+}
+
+priv fn answered_key(kind: str, subject: str, text: str, options: SchemaOptions) -> str {
+    "$kind ${options.normalize} ${std.json.encode(subject.clone())} $text"
+}
+
+priv fn cached_answer(cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, key: str) -> Option<i32> {
+    cache.with_mutex { c =>
+        let found: Option<i32> = .None
+        for a in c.answered {
+            if a.key == key { found = .Some(a.id) }
+        }
+        found
+    }
+}
+
+priv fn cached_schema(cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, id: i32) -> Option<avro.Schema> {
+    cache.with_mutex { c =>
+        let found: Option<avro.Schema> = .None
+        for k in c.by_id {
+            if k.id == id { found = .Some(k.schema.clone()) }
+        }
+        found
+    }
+}
+
+priv fn remember_schema(cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, id: i32, schema: avro.Schema) {
+    cache.with_mutex { c =>
+        let have = false
+        for k in c.by_id {
+            if k.id == id { have = true }
+        }
+        if !have { c.by_id.push(Known { id, schema: schema.clone() }) }
+    }
+}
+
+/// The `id` field of a registry's answer.
+priv fn reply_id(reply: [u8]) -> i32 fails { RegistryError } {
+    let id = try { std.json.Cursor.new(reply).field("id")?.as_i64()? } catch {
+        _ => fail .Unreachable { reason: "the registry's answer has no id" }
+    }
+    id.to_i32()
+}
+
+/// The schema in a registry's answer (`schema`, and `schemaType` if it isn't Avro), parsed.
+/// `what` names it in errors.
+priv fn reply_schema(reply: [u8], what: str) -> avro.Schema fails { RegistryError } {
+    let c = std.json.Cursor.new(reply)
+    let kind = try { c.str_or("schemaType", "AVRO")? } catch { std.json.Bad { .. } => fail .Unreachable { reason: "the registry's answer isn't JSON" } }
+    if kind != "AVRO" {
+        fail .Unusable { reason: "$what is $kind, not Avro" }
+    }
+    let text = try { c.field("schema")?.as_str()? } catch {
+        _ => fail .Unreachable { reason: "the registry's answer has no schema" }
+    }
+    try { avro.Schema.parse(text)? } catch {
+        e => fail .Rejected { status: 200, code: 0, message: "$what doesn't parse: ${e.reason}" }
+    }
+}
+
+/// A registry at `url` (`http://registry:8081`). Schemas are cached by id, and registrations and
+/// lookups by subject, schema text and options, so each is asked for once. (Not by canonical form:
+/// that drops logical types, and a registry tells `"string"` and a `uuid` string apart.) The latest
+/// version of a subject isn't cached: asking again sees a newer one.
 pub layer Registry.Live(move url: str): Registry needs { http.Client } {
     let base: str = trim_slash(url)
     let cache: std.sync.Shared<std.sync.Mutex<LiveCache>> = std.sync.Shared.new_mutex(LiveCache {})
 
-    fn register(subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
+    fn register(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
         let text = schema.json()
-        let cached = cache.with_mutex { c =>
-            let found: Option<i32> = .None
-            for r in c.registered {
-                if r.subject == subject && r.text == text { found = .Some(r.id) }
-            }
-            found
+        let key = answered_key("register", subject, text, options)
+        if cached_answer(cache, key) is .Some { value: id } { return id }
+        let body = std.json.encode(RegisterBody { schema: text.clone() })
+        let req = post_request("$base/subjects/${path_segment(subject)}/versions${normalize_query(options)}", body)?
+        let id = reply_id(call(req, subject, "subject $subject")?)?
+        cache.with_mutex { c => c.answered.push(Answered { key: key.clone(), id }) }
+        // A normalized schema is stored as the registry normalized it, not as sent.
+        if !options.normalize { remember_schema(cache, id, schema) }
+        id
+    }
+
+    fn lookup(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
+        let text = schema.json()
+        let key = answered_key("lookup", subject, text, options)
+        if cached_answer(cache, key) is .Some { value: id } { return id }
+        let body = std.json.encode(RegisterBody { schema: text.clone() })
+        let req = post_request("$base/subjects/${path_segment(subject)}${normalize_query(options)}", body)?
+        let id = reply_id(call(req, subject, "such schema under subject $subject")?)?
+        cache.with_mutex { c => c.answered.push(Answered { key: key.clone(), id }) }
+        id
+    }
+
+    fn latest(subject: str) -> SubjectVersion fails { RegistryError } {
+        let req = get_request("$base/subjects/${path_segment(subject)}/versions/latest")?
+        let reply = call(req, subject, "subject $subject")?
+        let c = std.json.Cursor.new(reply)
+        let version = try { c.field("version")?.as_i64()? } catch {
+            _ => fail .Unreachable { reason: "the registry's answer has no version" }
         }
-        if cached is .Some { value: id } { return id }
-        let body = std.json.encode(RegisterBody { schema: schema.json() })
-        let req = try {
-            http.ClientRequest.post("$base/subjects/${path_segment(subject)}/versions")
-                .with_header("Content-Type", CONTENT_TYPE)?
-                .with_header("Accept", CONTENT_TYPE)?
-                .with_text_body(body)
-        } catch {
-            e => fail .Unreachable { reason: "building the request: ${std.text.show(e)}" }
-        }
-        let reply = call(req, "subject $subject")?
-        let id = try { std.json.Cursor.new(reply).field("id")?.as_i64()? } catch {
-            _ => fail .Unreachable { reason: "the registry's answer has no id" }
-        }
-        let id32 = id.to_i32()
-        cache.with_mutex { c =>
-            c.registered.push(Registered { subject: subject.clone(), text: text.clone(), id: id32 })
-            c.by_id.push(Known { id: id32, schema: schema.clone() })
-        }
-        id32
+        let id = reply_id(reply)?
+        let parsed = reply_schema(reply, "the latest version of $subject")?
+        remember_schema(cache, id, parsed)
+        SubjectVersion { subject: subject.clone(), version: version.to_i32(), id, schema: parsed }
     }
 
     fn schema(id: i32) -> avro.Schema fails { RegistryError } {
-        let cached = cache.with_mutex { c =>
-            let found: Option<avro.Schema> = .None
-            for k in c.by_id {
-                if k.id == id { found = .Some(k.schema.clone()) }
-            }
-            found
-        }
-        if cached is .Some { value: s } { return s }
-        let req = try { http.ClientRequest.get("$base/schemas/ids/$id").with_header("Accept", CONTENT_TYPE)? } catch {
-            e => fail .Unreachable { reason: "building the request: ${std.text.show(e)}" }
-        }
-        let reply = call(req, "schema with id $id")?
-        let c = std.json.Cursor.new(reply)
-        let kind = try { c.str_or("schemaType", "AVRO")? } catch { std.json.Bad { .. } => fail .Unreachable { reason: "the registry's answer isn't JSON" } }
-        if kind != "AVRO" {
-            fail .Rejected { status: 200, code: 0, message: "schema $id is $kind, not Avro" }
-        }
-        let text = try { c.field("schema")?.as_str()? } catch {
-            _ => fail .Unreachable { reason: "the registry's answer has no schema" }
-        }
-        let parsed = try { avro.Schema.parse(text)? } catch {
-            e => fail .Rejected { status: 200, code: 0, message: "schema $id doesn't parse: ${e.reason}" }
-        }
-        cache.with_mutex { c => c.by_id.push(Known { id, schema: parsed.clone() }) }
+        if cached_schema(cache, id) is .Some { value: s } { return s }
+        let req = get_request("$base/schemas/ids/$id")?
+        let reply = call(req, "", "schema with id $id")?
+        let parsed = reply_schema(reply, "schema $id")?
+        remember_schema(cache, id, parsed)
         parsed
     }
 }
 
 priv struct MemVersion {
     subject: str
+    version: i32
     id: i32
 }
 
@@ -179,18 +288,30 @@ priv struct MemRegistry {
     versions: Vec<MemVersion> = []
 }
 
+/// The id of the version of `subject` whose schema is `text`, if there is one.
+priv fn MemRegistry.find(r: MemRegistry, subject: str, text: str) -> Option<i32> {
+    for v in r.versions {
+        if v.subject == subject && r.texts[(v.id - 1).to_u64()] == text { return .Some(v.id) }
+    }
+    .None
+}
+
+/// The latest version of `subject`, if it has any.
+priv fn MemRegistry.latest(r: MemRegistry, subject: str) -> Option<MemVersion> {
+    let latest: Option<MemVersion> = .None
+    for v in r.versions {
+        if v.subject == subject { latest = .Some(v.clone()) }
+    }
+    latest
+}
+
 priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
     let text = schema.json()
-    let latest: Option<i32> = .None
-    for v in r.versions {
-        if v.subject == subject {
-            if r.texts[(v.id - 1).to_u64()] == text { return v.id }
-            latest = .Some(v.id)
-        }
-    }
+    if r.find(subject, text) is .Some { value: id } { return id }
+    let latest = r.latest(subject)
     // BACKWARD, a registry's default: the new version must read what the latest one wrote.
-    if latest is .Some { value: id } {
-        let previous = r.schemas[(id - 1).to_u64()].clone()
+    if latest is .Some { value: v } {
+        let previous = r.schemas[(v.id - 1).to_u64()].clone()
         let ok = try { avro.check_reads(schema, previous)?; "" } catch { e => e.reason }
         if ok != "" {
             fail .Rejected { status: 409, code: 409, message: "not backward compatible with the latest version of $subject: $ok" }
@@ -205,18 +326,45 @@ priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Sche
         r.texts.push(text)
         id = r.schemas.len().to_i32()
     }
-    r.versions.push(MemVersion { subject: subject.clone(), id })
+    let version: i32 = match latest {
+        .Some(v) => v.version + 1
+        .None => 1
+    }
+    r.versions.push(MemVersion { subject: subject.clone(), version, id })
     id
 }
 
-/// A registry in memory, empty at the start. Ids are shared across subjects for the same schema,
-/// and a new version must be backward compatible with the subject's latest, as by default in a
-/// real registry.
+priv fn MemRegistry.lookup(r: MemRegistry, subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
+    if r.latest(subject) is .None { fail .NotFound { what: "subject $subject" } }
+    match r.find(subject, schema.json()) {
+        .Some(id) => id
+        .None => fail .NotFound { what: "such schema under subject $subject" }
+    }
+}
+
+priv fn MemRegistry.latest_version(r: MemRegistry, subject: str) -> SubjectVersion fails { RegistryError } {
+    let .Some(v) = r.latest(subject) else { fail .NotFound { what: "subject $subject" } }
+    SubjectVersion { subject: subject.clone(), version: v.version, id: v.id, schema: r.schemas[(v.id - 1).to_u64()].clone() }
+}
+
+/// A registry in memory, empty at the start, that answers as Confluent's does. Ids are shared across
+/// subjects for the same schema; a new version must be backward compatible with the subject's
+/// latest, the default; and a lookup or `latest` tells a subject without versions (40401) from a
+/// schema that isn't one of them (40403). Schemas are compared by their JSON as `avro.Schema` writes
+/// it, which is already normalized, so `normalize` changes nothing here.
 pub layer Registry.Memory: Registry {
     let state: std.sync.Shared<std.sync.Mutex<MemRegistry>> = std.sync.Shared.new_mutex(MemRegistry {})
 
-    fn register(subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
+    fn register(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
         state.with_mutex { r => r.register(subject, schema)? }
+    }
+
+    fn lookup(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
+        state.with_mutex { r => r.lookup(subject, schema)? }
+    }
+
+    fn latest(subject: str) -> SubjectVersion fails { RegistryError } {
+        state.with_mutex { r => r.latest_version(subject)? }
     }
 
     fn schema(id: i32) -> avro.Schema fails { RegistryError } {

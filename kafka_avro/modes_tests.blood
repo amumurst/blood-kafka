@@ -1,0 +1,106 @@
+namespace kafka.avro
+
+fn registry_failure(e: RegistryError) -> str {
+    match e {
+        .NotFound { what } => "not found: $what"
+        .Rejected { status, code, message } => "rejected $status/$code: $message"
+        .Unusable { reason } => "unusable: $reason"
+        .Unreachable { reason } => "unreachable: $reason"
+    }
+}
+
+test "lookup only: a subject without versions and a schema that isn't one are told apart, and nothing is registered" {
+    provide { Registry.Memory } {
+        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
+        let look = WriterConfig { mode: .LookUp }
+        let none = try { let _ = orders.writer_with(look)?; "" } catch { e => registry_failure(e) }
+        assert none == "not found: subject orders-value (looking up only: register the schema first)"
+        assert (try { let _ = Registry.latest("orders-value")?; "" } catch { e => registry_failure(e) }) == "not found: subject orders-value"
+
+        let v1 = Registry.register("orders-value", OrderV1.avro_schema(), SchemaOptions {})?
+        let other = try { let _ = orders.writer_with(look)?; "" } catch { e => registry_failure(e) }
+        assert other == "not found: such schema under subject orders-value (looking up only: register the schema first)"
+
+        let old: AvroTopic<str, OrderV1> = AvroTopic { name: "orders" }
+        let w = old.writer_with(look)?
+        assert w.schema_id() == v1
+        assert Registry.lookup("orders-value", OrderV1.avro_schema(), SchemaOptions { normalize: true })? == v1
+        // Looking up registered nothing: the subject still has one version.
+        let latest = Registry.latest("orders-value")?
+        assert latest.version == 1 && latest.id == v1
+    }
+}
+
+test "lookup only: Avro keys are looked up under the key subject" {
+    provide { Registry.Memory } {
+        let invoices: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "invoices" }
+        let k = Registry.register("invoices-key", InvoiceKey.avro_schema(), SchemaOptions {})?
+        let missing = try { let _ = invoices.writer_with(WriterConfig { mode: .LookUp })?; "" } catch { e => registry_failure(e) }
+        assert missing == "not found: subject invoices-value (looking up only: register the schema first)"
+        let v = Registry.register("invoices-value", Order.avro_schema(), SchemaOptions {})?
+        let w = invoices.writer_with(WriterConfig { mode: .LookUp })?
+        assert w.key_schema_id() == k && w.value_schema_id() == v
+    }
+}
+
+test "latest: versions count from 1 per subject, and an identical schema adds none" {
+    provide { Registry.Memory } {
+        let a = Registry.register("orders-value", OrderV1.avro_schema(), SchemaOptions {})?
+        assert Registry.register("orders-value", OrderV1.avro_schema(), SchemaOptions {})? == a
+        let b = Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})?
+        let latest = Registry.latest("orders-value")?
+        assert latest.subject == "orders-value" && latest.version == 2 && latest.id == b
+        assert latest.schema.json() == Order.avro_schema().json()
+        // Another subject with a known schema shares its id but starts at version 1.
+        assert Registry.register("copy-value", OrderV1.avro_schema(), SchemaOptions {})? == a
+        assert Registry.latest("copy-value")?.version == 1
+    }
+}
+
+test "latest: an older type writes in the latest version's shape, with its id" {
+    provide { Registry.Memory } {
+        let _ = Registry.register("orders-value", OrderV1.avro_schema(), SchemaOptions {})?
+        let v2 = Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})?
+        let old: AvroTopic<str, OrderV1> = AvroTopic { name: "orders" }
+        let w = old.writer_with(WriterConfig { mode: .Latest })?
+        assert w.schema_id() == v2
+        let r = w.record("o-1", OrderV1 { id: 5, item: "lamp" })?
+        let want = frame(v2, avro.encode(Order { id: 5, item: "lamp", status: .None })?)
+        assert r.value == .Some(want)
+        // Nothing was registered for OrderV1 beyond its own first version.
+        assert Registry.latest("orders-value")?.version == 2
+
+        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
+        let back = orders.decode(consumed("orders", r.key, r.value))?
+        let .Ok(t) = back else { assert false; return }
+        let .Some(o) = t.value else { assert false; return }
+        assert o.id == 5 && o.item == "lamp" && o.status == .None
+    }
+}
+
+test "latest: the type's own schema writes directly, and one the latest can't read is refused" {
+    provide { Registry.Memory } {
+        let v1 = Registry.register("orders-value", OrderV1.avro_schema(), SchemaOptions {})?
+        let old: AvroTopic<str, OrderV1> = AvroTopic { name: "orders" }
+        let same = old.writer_with(WriterConfig { mode: .Latest })?
+        assert same.schema_id() == v1
+        let r = same.unkeyed(OrderV1 { id: 1, item: "desk" })?
+        assert r.value == .Some(frame(v1, avro.encode(OrderV1 { id: 1, item: "desk" })?))
+
+        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
+        let refused = try { let _ = orders.writer_with(WriterConfig { mode: .Latest })?; "" } catch { e => registry_failure(e) }
+        assert refused == "unusable: version 1 of orders-value (id 1) can't read what this type writes: id: the writer's long doesn't read as the reader's int"
+        let empty: AvroTopic<str, Order> = AvroTopic { name: "nothing" }
+        let none = try { let _ = empty.writer_with(WriterConfig { mode: .Latest })?; "" } catch { e => registry_failure(e) }
+        assert none == "not found: subject nothing-value"
+    }
+}
+
+test "register mode: normalize is accepted, and the default registers" {
+    provide { Registry.Memory } {
+        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
+        let a = orders.writer_with(WriterConfig { normalize: true })?.schema_id()
+        assert orders.writer()?.schema_id() == a
+        assert Registry.lookup("orders-value", Order.avro_schema(), SchemaOptions { normalize: true })? == a
+    }
+}

@@ -1,0 +1,85 @@
+// Registry.Live against a stubbed HTTP client: the REST paths, queries and bodies it sends, and how it
+// reads Confluent's answers and error codes.
+namespace kafka.avro
+
+fn stub_answer(id: i32, version: i32, subject: str, schema: str) -> str {
+    "{\"subject\":${std.json.encode(subject.clone())},\"version\":$version,\"id\":$id,\"schema\":${std.json.encode(schema.clone())}}"
+}
+
+fn stub_urls() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() { out.push(r.url.clone()) }
+    out
+}
+
+fn stub_body(at: u64) -> str needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    match reqs[at].body {
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+        _ => "<no text body>"
+    }
+}
+
+test "live: register, lookup and latest use Confluent's paths, normalize only when asked" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry/") } {
+        let text = Order.avro_schema().json()
+        http.ClientStubCtrl.on_post("/subjects/orders-value/versions", 200, "{\"id\":7}")
+        http.ClientStubCtrl.on_post("/subjects/orders-value", 200, stub_answer(7, 2, "orders-value", text))
+        http.ClientStubCtrl.on_get("/subjects/orders-value/versions/latest", 200, stub_answer(9, 3, "orders-value", text))
+        assert Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})? == 7
+        assert Registry.register("orders-value", Order.avro_schema(), SchemaOptions { normalize: true })? == 7
+        assert Registry.lookup("orders-value", Order.avro_schema(), SchemaOptions { normalize: true })? == 7
+        // Answers are cached by subject, schema and options.
+        assert Registry.lookup("orders-value", Order.avro_schema(), SchemaOptions { normalize: true })? == 7
+        assert Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})? == 7
+        let latest = Registry.latest("orders-value")?
+        assert latest.version == 3 && latest.id == 9 && latest.subject == "orders-value"
+        assert latest.schema.json() == text
+        // The latest version's schema is now known by id; the latest version itself isn't cached.
+        assert Registry.schema(9)?.json() == text
+        let _ = Registry.latest("orders-value")?
+        let want: Vec<str> = [
+            "http://registry/subjects/orders-value/versions",
+            "http://registry/subjects/orders-value/versions?normalize=true",
+            "http://registry/subjects/orders-value?normalize=true",
+            "http://registry/subjects/orders-value/versions/latest",
+            "http://registry/subjects/orders-value/versions/latest",
+        ]
+        assert stub_urls() == want
+        assert stub_body(0) == std.json.encode(RegisterBody { schema: text.clone() })
+        assert stub_body(2) == stub_body(0)
+    }
+}
+
+test "live: Confluent's 404 codes name a missing subject, version or schema" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_post("/subjects/gone-value", 404, "{\"error_code\":40401,\"message\":\"Subject 'gone-value' not found.\"}")
+        http.ClientStubCtrl.on_post("/subjects/orders-value", 404, "{\"error_code\":40403,\"message\":\"Schema not found\"}")
+        http.ClientStubCtrl.on_get("/subjects/gone-value/versions/latest", 404, "{\"error_code\":40401,\"message\":\"Subject 'gone-value' not found.\"}")
+        http.ClientStubCtrl.on_get("/schemas/ids/5", 404, "{\"error_code\":40403,\"message\":\"Schema 5 not found\"}")
+        http.ClientStubCtrl.on_post("/subjects/orders-value/versions", 409, "{\"error_code\":409,\"message\":\"Schema being registered is incompatible\"}")
+        let outcomes: Vec<str> = [
+            try { let _ = Registry.lookup("gone-value", Order.avro_schema(), SchemaOptions {})?; "" } catch { e => registry_failure(e) },
+            try { let _ = Registry.lookup("orders-value", Order.avro_schema(), SchemaOptions {})?; "" } catch { e => registry_failure(e) },
+            try { let _ = Registry.latest("gone-value")?; "" } catch { e => registry_failure(e) },
+            try { let _ = Registry.schema(5)?; "" } catch { e => registry_failure(e) },
+            try { let _ = Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})?; "" } catch { e => registry_failure(e) },
+        ]
+        let want: Vec<str> = [
+            "not found: subject gone-value",
+            "not found: such schema under subject orders-value",
+            "not found: subject gone-value",
+            "not found: schema with id 5",
+            "rejected 409/409: Schema being registered is incompatible",
+        ]
+        assert outcomes == want
+    }
+}
+
+test "live: a subject is percent-encoded in the path" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_post("/subjects/shop%2Forders%20v", 200, "{\"id\":1}")
+        assert Registry.lookup("shop/orders v", Order.avro_schema(), SchemaOptions {})? == 1
+    }
+}

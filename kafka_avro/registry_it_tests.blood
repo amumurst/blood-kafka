@@ -276,3 +276,76 @@ test "java avro: topics written by Confluent's serializers, with plain int, Avro
         }
     }
 }
+
+fn post_schema(url: str, path: str, body: str) -> i32 needs { http.Client } fails { RegistryError } {
+    let req = post_request("$url$path", body)?
+    reply_id(call(req, "", path)?)?
+}
+
+@tag("it", "registry")
+test "registry: lookup only finds a registered schema, names a missing subject or schema, and registers nothing" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let topic = "it-lookup-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+            let look = WriterConfig { mode: .LookUp }
+            let orders: AvroTopic<str, Order> = AvroTopic { name: topic.clone() }
+            let none = try { let _ = orders.writer_with(look)?; "" } catch { e => registry_failure(e) }
+            assert none == "not found: subject $topic-value (looking up only: register the schema first)"
+            assert !subject_exists(url, "$topic-value")?
+
+            let id = Registry.register("$topic-value", Order.avro_schema(), SchemaOptions {})?
+            assert orders.writer_with(look)?.schema_id() == id
+            let old: AvroTopic<str, OrderV1> = AvroTopic { name: topic.clone() }
+            let other = try { let _ = old.writer_with(look)?; "" } catch { e => registry_failure(e) }
+            assert other == "not found: such schema under subject $topic-value (looking up only: register the schema first)"
+            assert Registry.latest("$topic-value")?.version == 1
+        }
+    }
+}
+
+@tag("it", "registry")
+test "registry: an older type writes with the latest version's id, in its shape; one the latest can't read is refused" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let topic = "it-latest-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let v1 = Registry.register("$topic-value", OrderV1.avro_schema(), SchemaOptions {})?
+            let latest_cfg = WriterConfig { mode: .Latest }
+            let orders: AvroTopic<str, Order> = AvroTopic { name: topic.clone() }
+            let refused = try { let _ = orders.writer_with(latest_cfg)?; "" } catch { e => registry_failure(e) }
+            assert refused == "unusable: version 1 of $topic-value (id $v1) can't read what this type writes: id: the writer's long doesn't read as the reader's int"
+            let v2 = Registry.register("$topic-value", Order.avro_schema(), SchemaOptions {})?
+            let latest = Registry.latest("$topic-value")?
+            assert latest.version == 2 && latest.id == v2
+            assert latest.schema.json() == Order.avro_schema().json()
+
+            let old: AvroTopic<str, OrderV1> = AvroTopic { name: topic.clone() }
+            let w = old.writer_with(latest_cfg)?
+            assert w.schema_id() == v2
+            let r = w.unkeyed(OrderV1 { id: 4, item: "rug" })?
+            assert r.value == .Some(frame(v2, avro.encode(Order { id: 4, item: "rug", status: .None })?))
+            assert Registry.latest("$topic-value")?.version == 2
+        }
+    }
+}
+
+@tag("it", "registry")
+test "registry: normalized, a schema written another way is the same schema" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let topic = "it-normalize-${std.sys.Clock.now()}"
+        let subject = "$topic-value"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+            // Order as Java might write it: a separate namespace, other key orders, a wrapped primitive.
+            let java_style = "{\"type\": \"record\", \"namespace\": \"shop\", \"name\": \"Order\", \"fields\": [{\"type\": \"long\", \"name\": \"id\"}, {\"name\": \"item\", \"type\": {\"type\": \"string\"}}, {\"default\": null, \"name\": \"status\", \"type\": [\"null\", {\"symbols\": [\"Placed\", \"Shipped\"], \"type\": \"enum\", \"name\": \"Status\", \"namespace\": \"kafka.avro\"}]}]}"
+            let id = post_schema(url, "/subjects/$subject/versions?normalize=true", std.json.encode(RegisterBody { schema: java_style }))?
+            let normalized = SchemaOptions { normalize: true }
+            assert Registry.lookup(subject, Order.avro_schema(), normalized)? == id
+            assert Registry.register(subject, Order.avro_schema(), normalized)? == id
+            assert Registry.latest(subject)?.version == 1
+            let orders: AvroTopic<str, Order> = AvroTopic { name: topic.clone() }
+            assert orders.writer_with(WriterConfig { mode: .LookUp, normalize: true })?.schema_id() == id
+        }
+    }
+}

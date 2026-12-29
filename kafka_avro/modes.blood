@@ -1,0 +1,76 @@
+/// How a writer gets the schema id its records carry, as Confluent's serializers choose it.
+namespace kafka.avro
+
+/// Which schema a writer writes with, and whether it may register one.
+@derive(Copy)
+pub enum RegisterMode {
+    /// Register the type's schema under the subject, as its next version if it isn't one yet
+    /// (`auto.register.schemas=true`, the default). Needs write access to the registry.
+    Register
+    /// Look the type's schema up under the subject, and fail if it isn't one of its versions
+    /// (`auto.register.schemas=false`). Needs read access only: schemas are registered elsewhere,
+    /// by a deploy step or another team.
+    LookUp
+    /// Write with the subject's latest version (`use.latest.version=true`, which Confluent only
+    /// allows with `auto.register.schemas=false`), after checking that it reads everything the type
+    /// writes (`latest.compatibility.strict`, on by default). Records carry the latest version's id
+    /// and are written in its shape.
+    Latest
+}
+
+/// How a writer settles its schema with the registry.
+@derive(Copy)
+pub struct WriterConfig {
+    pub mode: RegisterMode = .Register
+    /// Ask the registry to normalize the schema when registering or looking it up
+    /// (`normalize.schemas`). The latest version is used as the registry has it.
+    pub normalize: bool = false
+}
+
+/// The schema a writer writes with: the registry id its records carry and, when the subject's
+/// latest version isn't the type's own schema, that version, which values are written in.
+pub struct WriterSchema {
+    pub id: i32
+    priv target: Option<avro.Schema> = .None
+}
+
+/// The schema a writer of `schema` uses under `subject`, as `config` says. Fails with
+/// `NotFound` when looking up a schema the subject doesn't have, `Rejected` when registering one
+/// it refuses, and `Unusable` when the latest version can't read what `schema` writes.
+pub fn writer_schema(subject: str, schema: avro.Schema, config: WriterConfig) -> WriterSchema needs { Registry } fails { RegistryError } {
+    let options = SchemaOptions { normalize: config.normalize }
+    match config.mode {
+        .Register => WriterSchema { id: Registry.register(subject, schema, options)? }
+        .LookUp => {
+            let id = try { Registry.lookup(subject, schema, options)? } catch {
+                RegistryError.NotFound { what } => fail RegistryError.NotFound { what: "$what (looking up only: register the schema first)" }
+                _ => ?
+            }
+            WriterSchema { id }
+        }
+        .Latest => latest_writer(subject, schema)?
+    }
+}
+
+priv fn latest_writer(subject: str, schema: avro.Schema) -> WriterSchema needs { Registry } fails { RegistryError } {
+    let latest = Registry.latest(subject)?
+    let reason = try { avro.check_reads(latest.schema, schema)?; "" } catch { e => e.reason }
+    if reason != "" {
+        fail RegistryError.Unusable { reason: "version ${latest.version} of $subject (id ${latest.id}) can't read what this type writes: $reason" }
+    }
+    if avro.same_shape(latest.schema, schema) {
+        return WriterSchema { id: latest.id }
+    }
+    WriterSchema { id: latest.id, target: .Some(latest.schema.clone()) }
+}
+
+/// `x` framed with schema `id`, in the shape of `target` if there is one.
+priv fn write_framed<T: avro.Avro>(id: i32, target: Option<avro.Schema>, x: T) -> Vec<u8> fails { avro.AvroError } {
+    match target {
+        .None => framed(id, x)?
+        .Some(s) => {
+            let resolved = avro.read_as(s, T.avro_schema(), avro.encode(x)?)?
+            frame(id, avro.write(s, resolved)?)
+        }
+    }
+}

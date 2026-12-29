@@ -175,9 +175,10 @@ match orders.decode(lease.records[i])? {          // needs { Registry }
 ```
 
 What the types and services enforce:
-- **Producing:** a record needs an `AvroWriter`, and the only way to get one is to register the schema. So no record
-  can carry a schema id the registry doesn't know. A schema the registry rejects as incompatible fails at `writer()`,
-  at startup, not in the middle of producing.
+- **Producing:** a record needs an `AvroWriter`, and the only way to get one is to settle its schema with the registry:
+  register it, look it up, or take the subject's latest version (see below). So no record can carry a schema id the
+  registry doesn't know. A schema the registry rejects as incompatible fails at `writer()`, at startup, not in the
+  middle of producing.
 - **Consuming:** decoding looks up the writer's schema by the id in the record (cached) and resolves it against your
   type. Data written with an older or newer compatible version still reads: fields are matched by name or alias,
   unknown ones are skipped, missing fields read as their defaults (`Option` fields: `.None`), and numbers widen (`int`
@@ -189,6 +190,31 @@ What the types and services enforce:
   `http.Client.DefaultHeader` for basic auth) and retries come from HTTP layers. `Registry.Memory` is an in-memory
   registry for tests. Like a real one, it shares ids across subjects and refuses a version that isn't backward
   compatible with the subject's latest.
+
+### Registering, looking up, or the latest version
+
+`writer()` registers the type's schema, which needs write access to the registry. Producers that may only read it
+pick another `RegisterMode`, as Confluent's serializer settings do:
+
+```blood
+let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp })?                   // or .Latest, .Register
+let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp, normalize: true })?
+```
+
+| `RegisterMode` | Confluent | What happens at `writer_with` |
+|---|---|---|
+| `Register` (the default) | `auto.register.schemas=true` | `POST /subjects/{s}/versions`: the type's schema becomes the subject's next version if it isn't one yet |
+| `LookUp` | `auto.register.schemas=false` | `POST /subjects/{s}`: the id of the type's schema under the subject. Nothing is registered: a subject without versions (40401) or without this schema (40403) fails with `NotFound`, naming which |
+| `Latest` | `use.latest.version=true` | `GET /subjects/{s}/versions/latest`, then `avro.check_reads(latest, type's schema)`, as `latest.compatibility.strict` does. Records carry the latest version's id and are written in its shape (a field the type lacks gets its default). If the latest can't read what the type writes, it fails with `Unusable` |
+
+`normalize: true` adds `?normalize=true` to registering and looking up (`normalize.schemas`), so the registry treats
+schemas that differ only in layout, key order or how names are spelled as one. Confluent refuses `use.latest.version`
+together with `auto.register.schemas`; here that's one enum, so there's nothing to refuse.
+
+The same operations are on the `Registry` service: `Registry.register(subject, schema, options)`,
+`Registry.lookup(subject, schema, options)` and `Registry.latest(subject)` (a `SubjectVersion` with `subject`,
+`version`, `id` and the parsed `schema`). `Registry.Memory` answers like Confluent: versions count from 1 per
+subject, ids are shared across subjects, and a lookup or `latest` tells a missing subject from a missing schema.
 
 ### Types
 
@@ -654,7 +680,7 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 | `avro/` | Package `avro`: schemas (parse, canonical form, compatibility), binary encoding, `@derive(avro.Avro)` |
 | `avro_avsc/` | Package `avro.avsc`: `.avsc` files both ways: the Java pretty layout, writing and drift checks, Blood source from schemas |
 | `avsc/` | Package `avsc`: the command line for `avro.avsc` (`blood run avsc.main -- gen`), and its generated fixture |
-| `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), Confluent framing, `AvroTopic` |
+| `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), register/look-up/latest modes, Confluent framing, `AvroTopic` |
 
 ## Tests
 
