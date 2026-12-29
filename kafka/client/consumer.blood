@@ -41,10 +41,10 @@ priv fn Isolation.code(i: Isolation) -> i8 {
 
 /// The defaults of `fetch.min.bytes`, `fetch.max.bytes`, `max.partition.fetch.bytes` and
 /// `max.poll.records`.
-const FETCH_MIN_BYTES: ByteCount = 1
-const FETCH_MAX_BYTES: ByteCount = 52_428_800
-const PARTITION_MAX_BYTES: ByteCount = 1_048_576
-const MAX_POLL_RECORDS: RecordCount = 500
+priv const FETCH_MIN_BYTES: ByteCount = 1
+priv const FETCH_MAX_BYTES: ByteCount = 52_428_800
+priv const PARTITION_MAX_BYTES: ByteCount = 1_048_576
+priv const MAX_POLL_RECORDS: RecordCount = 500
 
 @derive(Copy)
 pub struct ConsumerConfig {
@@ -154,7 +154,7 @@ pub fn Consumer.resume(mut cons: Consumer, topic: str, partition: i32) {
     cons.set_paused(topic, partition, false)
 }
 
-fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: bool) {
+priv fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: bool) {
     for p in mut cons.positions {
         if p.topic == topic && p.partition == partition {
             p.paused = paused
@@ -167,12 +167,12 @@ fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: b
 pub fn Consumer.poll(mut cons: Consumer) -> Vec<ConsumerRecord> needs { Kafka } fails { ClientError } {
     let out: Vec<ConsumerRecord> = []
     let wait = wire_ms(cons.config.max_wait)
-    cons.poll_into(wait, mut out)?
+    poll_into(mut cons, wait, mut out)?
     out
 }
 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
-fn Consumer.poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Kafka } fails { ClientError } {
+priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Kafka } fails { ClientError } {
     let stale = cons.resolve_positions()?
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {
@@ -218,7 +218,7 @@ fn Consumer.poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<Consume
 }
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
+priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
     let names: Vec<str> = []
     let parts: Vec<kafka.protocol.FetchPartition> = []
     for p in cons.positions {
@@ -273,7 +273,7 @@ fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max_wait
     stale
 }
 
-fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails { ClientError } {
+priv fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails { ClientError } {
     let start: StartFrom = match cons.config.reset {
         .Earliest => .Earliest
         .Latest => .Latest
@@ -293,7 +293,7 @@ fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails
 
 /// Decodes a partition's batches into `out`, skipping records before the position, control batches and,
 /// under read_committed, batches of aborted transactions. Advances the position past what it read.
-fn Consumer.take_records(mut cons: Consumer, topic: str, p: kafka.protocol.FetchPartitionResponse, mut out: Vec<ConsumerRecord>) fails { ClientError } {
+priv fn Consumer.take_records(mut cons: Consumer, topic: str, p: kafka.protocol.FetchPartitionResponse, mut out: Vec<ConsumerRecord>) fails { ClientError } {
     let .Some(position) = cons.position(topic, p.partition) else { return }
     let batches = try { kafka.records.decode_batches(p.records)? } catch { e => fail ClientError.Records { error: e } }
     let committed_only = cons.config.isolation == .ReadCommitted
@@ -337,7 +337,7 @@ fn Consumer.take_records(mut cons: Consumer, topic: str, p: kafka.protocol.Fetch
 }
 
 /// A control batch's record key is (version: i16, type: i16); type 0 aborts, 1 commits.
-fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
+priv fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
     let .Some(r) = b.records.get_view(0) else { return false }
     let .Some(key) = r.key else { return false }
     key.len() >= 4 && key[2] == 0 && key[3] == 0
@@ -346,7 +346,7 @@ fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
 /// Resolves `.None` positions with ListOffsets, one request per leader. Returns topics whose metadata
 /// is stale: their positions stay unresolved until a later poll. Partitions without a leader are left
 /// for the caller, which refreshes their metadata.
-fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
+priv fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
     let stale: Vec<str> = []
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {

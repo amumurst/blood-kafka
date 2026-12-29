@@ -20,7 +20,7 @@ pub struct TopicPartitionCount {
 }
 
 /// Java's member order: static members (by instance id) first, then dynamic members by member id.
-fn member_order(a: MemberSubscription, b: MemberSubscription) -> Ordering {
+priv fn member_order(a: MemberSubscription, b: MemberSubscription) -> Ordering {
     match (a.group_instance_id, b.group_instance_id) {
         (.Some(x), .Some(y)) => x.cmp(y)
         (.Some(_), .None) => .Less

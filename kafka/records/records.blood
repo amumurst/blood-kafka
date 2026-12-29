@@ -121,13 +121,13 @@ pub fn Error.show(e: Error) -> str {
     }
 }
 
-const MAGIC_V2: i8 = 2
+priv const MAGIC_V2: i8 = 2
 /// baseOffset(8) + batchLength(4): what precedes the length-counted part of a batch.
-const LOG_OVERHEAD: u64 = 12
+priv const LOG_OVERHEAD: u64 = 12
 /// Offset of the attributes field, where the CRC-covered region starts.
-const CRC_START: u64 = 21
+priv const CRC_START: u64 = 21
 /// Size of the fixed batch header, up to and including the record count.
-const BATCH_HEADER: u64 = 61
+priv const BATCH_HEADER: u64 = 61
 
 // ---------------------------------------------------------------- encoding
 
@@ -170,7 +170,7 @@ pub fn encode_batch(records: [NewRecord], options: BatchOptions) -> Vec<u8> fail
     e.into_vec()
 }
 
-fn encode_record(mut out: kafka.wire.Encoder, r: NewRecord, offset_delta: i64, timestamp_delta: i64) {
+priv fn encode_record(mut out: kafka.wire.Encoder, r: NewRecord, offset_delta: i64, timestamp_delta: i64) {
     let e = kafka.wire.Encoder.new()
     e.i8(0)
     e.varint(timestamp_delta)
@@ -187,7 +187,7 @@ fn encode_record(mut out: kafka.wire.Encoder, r: NewRecord, offset_delta: i64, t
     out.raw(e.view_of())
 }
 
-fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
+priv fn varint_bytes(mut e: kafka.wire.Encoder, b: Option<Vec<u8>>) {
     match b {
         .Some(v) => {
             e.varint(v.len().to_i64())
@@ -226,7 +226,7 @@ pub fn decode_batch(batch: [u8]) -> RecordBatch fails { Error } {
     }
 }
 
-fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { Error, kafka.wire.Error } {
+priv fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { Error, kafka.wire.Error } {
     let out: Vec<RecordBatch> = []
     let at: u64 = 0
     while bytes.len() - at >= LOG_OVERHEAD {
@@ -246,7 +246,7 @@ fn batches_in(bytes: [u8]) -> Vec<RecordBatch> fails { Error, kafka.wire.Error }
     out
 }
 
-fn batch_in(batch: [u8]) -> RecordBatch fails { Error, kafka.wire.Error } {
+priv fn batch_in(batch: [u8]) -> RecordBatch fails { Error, kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(batch)
     let base_offset = d.i64()?
     let _length = d.i32()?
@@ -296,7 +296,7 @@ fn batch_in(batch: [u8]) -> RecordBatch fails { Error, kafka.wire.Error } {
     }
 }
 
-fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { Error, kafka.wire.Error } {
+priv fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64, ts_type: TimestampType, max_timestamp: i64) -> Vec<Record> fails { Error, kafka.wire.Error } {
     let d = kafka.wire.Decoder.new(body)
     // A record takes at least 7 bytes, so a count larger than that is a corrupt batch: don't trust it for allocation.
     let out: Vec<Record> = Vec.with_capacity(std.num.min(count, body.len() / 7))
@@ -332,7 +332,7 @@ fn decode_records(body: [u8], count: u64, base_offset: i64, base_timestamp: i64,
     out
 }
 
-fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { Error, kafka.wire.Error } {
+priv fn read_varint_bytes(mut d: kafka.wire.Decoder, base_offset: i64) -> Option<Vec<u8>> fails { Error, kafka.wire.Error } {
     let n = d.varint()?
     if n < -1 {
         fail .Corrupt { base_offset, problem: .NegativeLength }

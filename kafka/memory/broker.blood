@@ -131,14 +131,14 @@ pub service MemoryControl {
 
 /// A producer's open transaction in a partition, from its first record.
 @derive(Copy)
-struct MemOpen {
+priv struct MemOpen {
     producer_id: i64
     first_offset: i64
 }
 
 /// An aborted transaction in a partition: its first record and its abort marker.
 @derive(Copy)
-struct MemAborted {
+priv struct MemAborted {
     producer_id: i64
     first_offset: i64
     last_offset: i64
@@ -146,7 +146,7 @@ struct MemAborted {
 
 /// A batch an idempotent producer wrote, remembered to recognise a retry of it.
 @derive(Copy)
-struct MemSeqBatch {
+priv struct MemSeqBatch {
     first_sequence: i32
     /// The sequence after the batch's last record.
     next_sequence: i32
@@ -155,7 +155,7 @@ struct MemSeqBatch {
 
 /// What a partition knows about one idempotent producer, as a real broker keeps it: its epoch, the
 /// sequence it expects next, and its last five batches.
-struct MemProducer {
+priv struct MemProducer {
     producer_id: i64
     epoch: i16
     next_sequence: i32
@@ -165,9 +165,9 @@ struct MemProducer {
 }
 
 /// How many recent batches per producer a partition remembers, as on a real broker.
-const MEM_RECENT_BATCHES: u64 = 5
+priv const MEM_RECENT_BATCHES: u64 = 5
 
-struct MemPartition {
+priv struct MemPartition {
     /// Record batches as produced, with their base offsets assigned.
     batches: Vec<Vec<u8>> = []
     next_offset: i64 = 0
@@ -179,7 +179,7 @@ struct MemPartition {
 }
 
 /// The partition's last stable offset: the first offset of its earliest open transaction, or the end.
-fn MemPartition.stable_offset(mp: MemPartition) -> i64 {
+priv fn MemPartition.stable_offset(mp: MemPartition) -> i64 {
     let lso = mp.next_offset
     for o in mp.open {
         if o.first_offset < lso {
@@ -189,12 +189,12 @@ fn MemPartition.stable_offset(mp: MemPartition) -> i64 {
     lso
 }
 
-struct MemTxnPartition {
+priv struct MemTxnPartition {
     topic: str
     partition: i32
 }
 
-struct MemTxnOffset {
+priv struct MemTxnOffset {
     group_id: str
     topic: str
     partition: i32
@@ -202,7 +202,7 @@ struct MemTxnOffset {
 }
 
 /// A transactional id as the coordinator knows it, with its open transaction.
-struct MemTxn {
+priv struct MemTxn {
     transactional_id: str
     producer_id: i64
     epoch: i16
@@ -211,7 +211,7 @@ struct MemTxn {
     offsets: Vec<MemTxnOffset> = []
 }
 
-fn MemTxn.holds(t: MemTxn, topic: str, partition: i32) -> bool {
+priv fn MemTxn.holds(t: MemTxn, topic: str, partition: i32) -> bool {
     for p in t.partitions {
         if p.topic == topic && p.partition == partition {
             return true
@@ -220,17 +220,17 @@ fn MemTxn.holds(t: MemTxn, topic: str, partition: i32) -> bool {
     false
 }
 
-fn MemTxn.is_open(t: MemTxn) -> bool {
+priv fn MemTxn.is_open(t: MemTxn) -> bool {
     !t.partitions.is_empty() || !t.groups.is_empty()
 }
 
-struct MemTopic {
+priv struct MemTopic {
     name: str
     id: [u8; 16]
     partitions: Vec<MemPartition>
 }
 
-struct MemMember {
+priv struct MemMember {
     member_id: str
     group_instance_id: Option<str> = .None
     metadata: Vec<u8>
@@ -245,7 +245,7 @@ struct MemMember {
     session_ns: u64 = 0
 }
 
-struct MemGroup {
+priv struct MemGroup {
     group_id: str
     generation: i32 = 0
     leader: str = ""
@@ -259,7 +259,7 @@ struct MemGroup {
 }
 
 /// The members that are clients, not ghosts.
-fn MemGroup.real_members(g: MemGroup) -> u64 {
+priv fn MemGroup.real_members(g: MemGroup) -> u64 {
     let n: u64 = 0
     for m in g.members {
         if !m.ghost {
@@ -270,21 +270,21 @@ fn MemGroup.real_members(g: MemGroup) -> u64 {
 }
 
 @derive(Copy)
-struct MemFault {
+priv struct MemFault {
     api_key: i16
     /// Requests for `api_key` still to pass untouched before this fault fires.
     skip: u64
     fault: MemoryFault
 }
 
-struct MemResponse {
+priv struct MemResponse {
     link: u64
     frame: Vec<u8>
     /// How long the reply takes to arrive, in milliseconds of `std.sys.Clock` time.
     delay_ms: u64 = 0
 }
 
-struct MemState {
+priv struct MemState {
     topics: Vec<MemTopic> = []
     groups: Map<str, MemGroup> = Map.new()
     txns: Map<str, MemTxn> = Map.new()
@@ -314,13 +314,13 @@ struct MemState {
 }
 
 /// The seed of the next `Network.entropy` draw.
-fn MemState.next_entropy(mut s: MemState) -> u64 {
+priv fn MemState.next_entropy(mut s: MemState) -> u64 {
     s.entropy_draws += 1
     s.entropy_draws
 }
 
 /// What `send` makes of a request.
-enum MemOutcome {
+priv enum MemOutcome {
     Reply { frame: Vec<u8> }
     /// A reply that takes `delay_ms` to arrive.
     Delayed { frame: Vec<u8>, delay_ms: u64 }
@@ -611,12 +611,12 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 }
 
 /// Milliseconds as an `i64` for `std.time.millis`, saturating.
-fn clamp_ms(ms: u64) -> i64 {
+priv fn clamp_ms(ms: u64) -> i64 {
     if ms > std.i64.MAX.to_u64() / 1_000_000 { std.i64.MAX / 1_000_000 } else { ms.to_i64() }
 }
 
 /// A new link to the node listening on `port`, if `host` is the memory broker and a node listens there.
-fn MemState.open_link(mut s: MemState, host: str, port: u16) -> Option<u64> {
+priv fn MemState.open_link(mut s: MemState, host: str, port: u16) -> Option<u64> {
     if host != MEMORY_HOST {
         return .None
     }
@@ -633,12 +633,12 @@ fn MemState.open_link(mut s: MemState, host: str, port: u16) -> Option<u64> {
 }
 
 /// The node coordinating a group id or transactional id.
-fn MemState.coordinator(s: MemState, key: str) -> kafka.protocol.NodeId {
+priv fn MemState.coordinator(s: MemState, key: str) -> kafka.protocol.NodeId {
     s.coordinators.lookup(key) ?? MEMORY_NODE
 }
 
 /// `err` if it is an error, else `NOT_COORDINATOR` when `node` doesn't coordinate `key`.
-fn MemState.coordinator_error(s: MemState, node: kafka.protocol.NodeId, key: str, err: Option<kafka.protocol.ErrorCode>) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.coordinator_error(s: MemState, node: kafka.protocol.NodeId, key: str, err: Option<kafka.protocol.ErrorCode>) -> Option<kafka.protocol.ErrorCode> {
     if err.is_some() {
         err
     } else if s.coordinator(key) != node {
@@ -649,14 +649,14 @@ fn MemState.coordinator_error(s: MemState, node: kafka.protocol.NodeId, key: str
 }
 
 /// `NOT_LEADER_OR_FOLLOWER` when the partition exists and `node` doesn't lead it, else none.
-fn MemState.leader_error(s: MemState, node: kafka.protocol.NodeId, topic: str, partition: i32) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.leader_error(s: MemState, node: kafka.protocol.NodeId, topic: str, partition: i32) -> Option<kafka.protocol.ErrorCode> {
     match s.partition_view(topic, partition) {
         .Some(mp) if mp.leader != node => .Some(.NotLeaderOrFollower)
         _ => .None
     }
 }
 
-fn MemState.move_leader(mut s: MemState, topic: str, partition: i32, node: kafka.protocol.NodeId) {
+priv fn MemState.move_leader(mut s: MemState, topic: str, partition: i32, node: kafka.protocol.NodeId) {
     for t in mut s.topics {
         if t.name != topic {
             continue
@@ -672,7 +672,7 @@ fn MemState.move_leader(mut s: MemState, topic: str, partition: i32, node: kafka
     }
 }
 
-fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
+priv fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
     for o in g.committed {
         if o.topic == topic && o.partition == partition {
             return o.offset
@@ -682,7 +682,7 @@ fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
 }
 
 /// Creates a topic unless one of that name exists. Returns its id.
-fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) -> [u8; 16] {
+priv fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) -> [u8; 16] {
     for t in s.topics {
         if t.name == name {
             return t.id
@@ -699,7 +699,7 @@ fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) -> [u8; 16
 }
 
 /// A topic id that is never all zeros (the null id): a fixed first byte, then the topic's number.
-fn memory_topic_id(n: u64) -> [u8; 16] {
+priv fn memory_topic_id(n: u64) -> [u8; 16] {
     let id: [u8; 16] = [0; 16]
     id[0] = 0xb1
     for i in 0..8u64 {
@@ -710,7 +710,7 @@ fn memory_topic_id(n: u64) -> [u8; 16] {
 
 /// CreateTopics as a single-broker cluster answers it: -1 takes the defaults (one partition, one
 /// replica), more replicas than brokers is refused, and `validate_only` checks without creating.
-fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopicsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.CreatedTopic> {
+priv fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopicsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.CreatedTopic> {
     let out: Vec<kafka.protocol.CreatedTopic> = []
     for t in req.topics {
         let refused = if err.is_some() { MemRefusal { code: err, message: .None } } else { s.refuse_topic(req.topics, t) }
@@ -726,13 +726,13 @@ fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopicsReque
 }
 
 /// Why a topic can't be created: an error (none if it can) and the broker's message.
-struct MemRefusal {
+priv struct MemRefusal {
     code: Option<kafka.protocol.ErrorCode>
     message: Option<str>
 }
 
 /// Checks `t`, one of `all`, in the order a KRaft controller does.
-fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic], t: kafka.protocol.CreatableTopic) -> MemRefusal {
+priv fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic], t: kafka.protocol.CreatableTopic) -> MemRefusal {
     if !valid_topic_name(t.name) {
         return MemRefusal { code: .Some(.InvalidTopicException), message: .Some("Topic name '${t.name}' is illegal: it must be 1 to 249 of ASCII alphanumerics, '.', '_' and '-', and not '.' or '..'.") }
     }
@@ -763,7 +763,7 @@ fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic], t: k
 }
 
 /// Kafka's rule: 1 to 249 characters of ASCII letters, digits, '.', '_' and '-', but not "." or "..".
-fn valid_topic_name(name: str) -> bool {
+priv fn valid_topic_name(name: str) -> bool {
     if name.len() == 0 || name.len() > 249 || name == "." || name == ".." {
         return false
     }
@@ -778,7 +778,7 @@ fn valid_topic_name(name: str) -> bool {
 
 /// DeleteTopics: the topic, its records and the groups' committed offsets for it are gone, and
 /// metadata no longer lists it.
-fn MemState.delete_topics(mut s: MemState, req: kafka.protocol.DeleteTopicsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DeletedTopic> {
+priv fn MemState.delete_topics(mut s: MemState, req: kafka.protocol.DeleteTopicsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DeletedTopic> {
     let out: Vec<kafka.protocol.DeletedTopic> = []
     for t in req.topics {
         let found = for i in 0..s.topics.len() {
@@ -807,7 +807,7 @@ fn MemState.delete_topics(mut s: MemState, req: kafka.protocol.DeleteTopicsReque
     out
 }
 
-fn MemState.drop_topic(mut s: MemState, name: str) {
+priv fn MemState.drop_topic(mut s: MemState, name: str) {
     s.topics.retain { t => t.name != name }
     let ids: Vec<str> = s.groups.keys_view().to_vec()
     for id in ids {
@@ -818,15 +818,15 @@ fn MemState.drop_topic(mut s: MemState, name: str) {
 }
 
 /// Takes the group out of the state (a new, empty one if unknown). Hand it back with `put_group`.
-fn MemState.take_group(mut s: MemState, group_id: str) -> MemGroup {
+priv fn MemState.take_group(mut s: MemState, group_id: str) -> MemGroup {
     s.groups.remove(group_id) ?? MemGroup { group_id: group_id.clone() }
 }
 
-fn MemState.put_group(mut s: MemState, move g: MemGroup) {
+priv fn MemState.put_group(mut s: MemState, move g: MemGroup) {
     s.groups.insert(g.group_id.clone(), g)
 }
 
-fn MemState.take_response(mut s: MemState, link: u64) -> Option<MemResponse> {
+priv fn MemState.take_response(mut s: MemState, link: u64) -> Option<MemResponse> {
     let found = for i in 0..s.responses.len() {
         if s.responses[i].link == link {
             break Option<u64>.Some(i)
@@ -851,7 +851,7 @@ fn MemState.take_response(mut s: MemState, link: u64) -> Option<MemResponse> {
 
 /// The fault that hits this `api_key` request, if any: the first one queued for the API, once it
 /// has let its `skip` requests pass (consumed when it fires).
-fn MemState.fault(mut s: MemState, api_key: i16) -> Option<MemoryFault> {
+priv fn MemState.fault(mut s: MemState, api_key: i16) -> Option<MemoryFault> {
     let found = for i in 0..s.faults.len() {
         if s.faults[i].api_key == api_key {
             break Option<u64>.Some(i)
@@ -881,7 +881,7 @@ fn MemState.fault(mut s: MemState, api_key: i16) -> Option<MemoryFault> {
     .Some(fault)
 }
 
-fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
+priv fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
     if s.closed.contains(link) || frame.len() < 4 {
         return .Drop
     }
@@ -896,7 +896,7 @@ fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
 }
 
 /// Counts the request, applies the fault scripted for it (if any) and serves it on `node`.
-fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.Error } {
+priv fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.Error } {
     let h = kafka.protocol.decode_request_header(mut d)?
     let count = (s.counts.lookup(h.api_key) ?? 0) + 1
     s.counts.insert(h.api_key, count)
@@ -923,7 +923,7 @@ fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.
 
 /// Applies a request on `node` and builds what goes back. `err`, if set, is answered instead
 /// of applying the request.
-fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.protocol.RequestHeader, mut d: kafka.wire.Decoder, err: Option<kafka.protocol.ErrorCode>) -> MemOutcome fails { kafka.wire.Error } {
+priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.protocol.RequestHeader, mut d: kafka.wire.Decoder, err: Option<kafka.protocol.ErrorCode>) -> MemOutcome fails { kafka.wire.Error } {
     let id = h.correlation_id
     let key = h.api_key
     if key == kafka.protocol.API_VERSIONS.key {
@@ -1092,7 +1092,7 @@ pub fn oldest_versions() -> Vec<kafka.protocol.ApiVersionRange> {
     out
 }
 
-fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.MetadataResponse {
+priv fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.MetadataResponse {
     let names: Vec<str> = match req.topics {
         .Some(ts) => ts.clone()
         .None => {
@@ -1124,7 +1124,7 @@ fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: Opti
     kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }
 }
 
-fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s } {
+priv fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s } {
     for i in 0..s.topics.len() {
         if s.topics[i].name == name {
             return s.topics.get_view(i)
@@ -1134,7 +1134,7 @@ fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s
 }
 
 /// JoinGroup completes at once: a new generation with every member, led by the first real one.
-fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.JoinGroupResponse {
+priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.JoinGroupResponse {
     let fresh_id = "member-${s.next_member}"
     s.heard_from(req.group_id, req.member_id)
     let g = s.take_group(req.group_id)
@@ -1211,7 +1211,7 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Opt
 
 /// The leader's SyncGroup hands out the generation's assignment. A follower that syncs before the
 /// leader has gets nothing for now; its next heartbeat tells it to rejoin and pick its share up.
-fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.SyncGroupResponse {
+priv fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.SyncGroupResponse {
     let code = if err.is_some() { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, false) }
     if code.is_some() {
         return kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error: code, assignment: [] }
@@ -1243,7 +1243,7 @@ fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: Opt
 /// The coordinator heard from `member_id`. With more than one real member, members whose session timed
 /// out since they were last heard from are removed first, as a real coordinator does, and the group
 /// rebalances. (With one, sessions never time out here, so tests can move the clock freely.)
-fn MemState.heard_from(mut s: MemState, group_id: str, member_id: str) {
+priv fn MemState.heard_from(mut s: MemState, group_id: str, member_id: str) {
     let g = s.take_group(group_id)
     let now = s.now_ns
     if g.real_members() >= 2 {
@@ -1264,7 +1264,7 @@ fn MemState.heard_from(mut s: MemState, group_id: str, member_id: str) {
 /// A scripted UNKNOWN_MEMBER_ID or ILLEGAL_GENERATION makes the coordinator forget the member, so the
 /// state matches the answer: the member rejoins as a new one, and the old one isn't left behind to
 /// lead the next generation (a real broker drops it once its session times out).
-fn MemState.forget_refused(mut s: MemState, group_id: str, member_id: str, err: Option<kafka.protocol.ErrorCode>) {
+priv fn MemState.forget_refused(mut s: MemState, group_id: str, member_id: str, err: Option<kafka.protocol.ErrorCode>) {
     if err != .Some(.UnknownMemberId) && err != .Some(.IllegalGeneration) {
         return
     }
@@ -1279,7 +1279,7 @@ fn MemState.forget_refused(mut s: MemState, group_id: str, member_id: str, err: 
 /// rebalance, so it rejoins with its id; its commits from the older generation are refused. With more
 /// than one real member, a heartbeat from a member that hasn't got its share of the current generation
 /// yet gets the same answer.
-fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str, generation_id: i32, report_rebalance: bool) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str, generation_id: i32, report_rebalance: bool) -> Option<kafka.protocol.ErrorCode> {
     s.heard_from(group_id, member_id)
     let g = s.take_group(group_id)
     let member = for m in g.members {
@@ -1310,7 +1310,7 @@ fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str, gen
 
 /// Commits from the current generation are accepted even while a rebalance is pending, as on a real
 /// broker; a member outside the generation is refused. Generation -1 is a simple (non-member) commit.
-fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
+priv fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
     let code: Option<kafka.protocol.ErrorCode> = if err.is_some() {
         err
     } else if req.generation_id < 0 {
@@ -1332,7 +1332,7 @@ fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err
     out
 }
 
-fn set_committed(mut g: MemGroup, topic: str, partition: i32, offset: i64) {
+priv fn set_committed(mut g: MemGroup, topic: str, partition: i32, offset: i64) {
     let updated = for o in mut g.committed {
         if o.topic == topic && o.partition == partition {
             o.offset = offset
@@ -1344,7 +1344,7 @@ fn set_committed(mut g: MemGroup, topic: str, partition: i32, offset: i64) {
     }
 }
 
-fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.OffsetFetchResponse {
+priv fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.OffsetFetchResponse {
     let g = s.take_group(req.group_id)
     let offsets: Vec<kafka.protocol.CommittedOffset> = []
     match req.topics {
@@ -1365,7 +1365,7 @@ fn MemState.offset_fetch(mut s: MemState, req: kafka.protocol.OffsetFetchRequest
     kafka.protocol.OffsetFetchResponse { throttle_time_ms: 0, offsets, error: err }
 }
 
-fn MemState.list_offsets(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.ListOffsetsRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ListOffsetsResponse {
+priv fn MemState.list_offsets(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.ListOffsetsRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ListOffsetsResponse {
     let topics: Vec<kafka.protocol.ListOffsetsTopicResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.ListOffsetsPartitionResponse> = []
@@ -1387,7 +1387,7 @@ fn MemState.list_offsets(s: MemState, node: kafka.protocol.NodeId, req: kafka.pr
     kafka.protocol.ListOffsetsResponse { throttle_time_ms: 0, topics }
 }
 
-fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Option<view MemPartition> from { s } {
+priv fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Option<view MemPartition> from { s } {
     for i in 0..s.topics.len() {
         if s.topics[i].name == topic {
             if partition < 0 {
@@ -1402,7 +1402,7 @@ fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Option<vi
 /// Every stored batch that holds offsets at or past the fetch offset, at least one, up to the
 /// partition's byte limit. Under read_committed only batches before the last stable offset, plus the
 /// aborted transactions the consumer must skip. Never waits: an empty answer comes back at once.
-fn MemState.fetch(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.FetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.FetchResponse {
+priv fn MemState.fetch(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.FetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.FetchResponse {
     let committed_only = req.isolation_level == kafka.protocol.READ_COMMITTED
     let topics: Vec<kafka.protocol.FetchTopicResponse> = []
     for t in req.topics {
@@ -1448,7 +1448,7 @@ fn MemState.fetch(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.
 }
 
 /// A stored batch's base offset (bytes 0..8) plus its last offset delta (bytes 23..27), plus one.
-fn batch_next_offset(b: [u8]) -> i64 {
+priv fn batch_next_offset(b: [u8]) -> i64 {
     let d = kafka.wire.Decoder.new(b)
     let base = d.i64() ?? 0
     d.skip(15) ?? ()
@@ -1456,7 +1456,7 @@ fn batch_next_offset(b: [u8]) -> i64 {
     base + delta.to_i64() + 1
 }
 
-fn MemState.produce(mut s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.ProduceRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ProduceResponse {
+priv fn MemState.produce(mut s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.ProduceRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ProduceResponse {
     let topics: Vec<kafka.protocol.TopicProduceResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.PartitionProduceResponse> = []
@@ -1488,7 +1488,7 @@ fn MemState.produce(mut s: MemState, node: kafka.protocol.NodeId, req: kafka.pro
 
 /// Stores the batches in `records`, assigning offsets. Returns the error code and the first offset.
 /// `txn_producer` (or -1) is the transactional producer that wrote them.
-fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], txn_producer: i64) -> (Option<kafka.protocol.ErrorCode>, i64) {
+priv fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], txn_producer: i64) -> (Option<kafka.protocol.ErrorCode>, i64) {
     let topics = std.mem.take(mut s.topics)
     let result: (Option<kafka.protocol.ErrorCode>, i64) = (.Some(.UnknownTopicOrPartition), -1)
     for t in mut topics {
@@ -1521,7 +1521,7 @@ fn MemState.append(mut s: MemState, topic: str, partition: i32, records: [u8], t
 /// that doesn't start at sequence 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`; an epoch older than the one
 /// the partition has seen is `INVALID_PRODUCER_EPOCH`. A producer the partition hasn't seen may
 /// start at any sequence, as on Kafka 2.5 and newer.
-fn append_checked(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol.ErrorCode>, i64) {
+priv fn append_checked(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol.ErrorCode>, i64) {
     let first: i64 = -1
     let at: u64 = 0
     while at + 12 <= records.len() {
@@ -1558,14 +1558,14 @@ fn append_checked(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol
 /// The idempotence fields of a batch header: producer id (bytes 43..51), epoch (51..53), base
 /// sequence (53..57) and record count (57..61).
 @derive(Copy)
-struct MemBatchSequence {
+priv struct MemBatchSequence {
     producer_id: i64
     epoch: i16
     first_sequence: i32
     count: i32
 }
 
-fn batch_sequence(b: [u8]) -> MemBatchSequence {
+priv fn batch_sequence(b: [u8]) -> MemBatchSequence {
     let d = kafka.wire.Decoder.new(b)
     d.skip(43) ?? ()
     let producer_id = d.i64() ?? -1
@@ -1576,20 +1576,20 @@ fn batch_sequence(b: [u8]) -> MemBatchSequence {
 }
 
 /// The sequence after a batch of `count` records starting at `first`. Sequences wrap from `i32.MAX` to 0.
-fn sequence_after(first: i32, count: i32) -> i32 {
+priv fn sequence_after(first: i32, count: i32) -> i32 {
     ((first.to_i64() + count.to_i64()) % (std.i32.MAX.to_i64() + 1)).to_i32()
 }
 
 /// What a partition makes of an idempotent batch's sequence.
 @derive(Copy)
-enum MemSequenceVerdict {
+priv enum MemSequenceVerdict {
     Accepted
     /// A retry of a batch already written at `base_offset`.
     Duplicate { base_offset: i64 }
     Refused { code: kafka.protocol.ErrorCode }
 }
 
-fn MemPartition.check_sequence(mp: MemPartition, b: MemBatchSequence) -> MemSequenceVerdict {
+priv fn MemPartition.check_sequence(mp: MemPartition, b: MemBatchSequence) -> MemSequenceVerdict {
     if b.producer_id < 0 {
         return .Accepted
     }
@@ -1623,7 +1623,7 @@ fn MemPartition.check_sequence(mp: MemPartition, b: MemBatchSequence) -> MemSequ
 }
 
 /// Records an accepted idempotent batch written at `base_offset`.
-fn MemPartition.remember(mut mp: MemPartition, b: MemBatchSequence, base_offset: i64) {
+priv fn MemPartition.remember(mut mp: MemPartition, b: MemBatchSequence, base_offset: i64) {
     if b.producer_id < 0 {
         return
     }
@@ -1651,7 +1651,7 @@ fn MemPartition.remember(mut mp: MemPartition, b: MemBatchSequence, base_offset:
     }
 }
 
-fn append_batches(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol.ErrorCode>, i64) {
+priv fn append_batches(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol.ErrorCode>, i64) {
     let first = mp.next_offset
     let at: u64 = 0
     while at + 12 <= records.len() {
@@ -1676,7 +1676,7 @@ fn append_batches(mut mp: MemPartition, records: [u8]) -> (Option<kafka.protocol
 }
 
 /// The producer id and epoch in a batch header (bytes 43..51 and 51..53).
-fn batch_producer(b: [u8]) -> (i64, i16) {
+priv fn batch_producer(b: [u8]) -> (i64, i16) {
     let d = kafka.wire.Decoder.new(b)
     d.skip(43) ?? ()
     let producer_id = d.i64() ?? -1
@@ -1686,12 +1686,12 @@ fn batch_producer(b: [u8]) -> (i64, i16) {
 
 // ---------------------------------------------------------------- transaction coordinator
 
-fn MemState.put_txn(mut s: MemState, move t: MemTxn) {
+priv fn MemState.put_txn(mut s: MemState, move t: MemTxn) {
     s.txns.insert(t.transactional_id.clone(), t)
 }
 
 /// The coordinator's verdict on a request from `producer_id` at `epoch`: `older` for a fenced epoch.
-fn MemState.txn_error(mut s: MemState, transactional_id: str, producer_id: i64, epoch: i16, older: Option<kafka.protocol.ErrorCode>) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.txn_error(mut s: MemState, transactional_id: str, producer_id: i64, epoch: i16, older: Option<kafka.protocol.ErrorCode>) -> Option<kafka.protocol.ErrorCode> {
     let found = s.txns.remove(transactional_id)
     let .Some(t) = found else { return .Some(.InvalidProducerIdMapping) }
     let code = if producer_id != t.producer_id {
@@ -1709,7 +1709,7 @@ fn MemState.txn_error(mut s: MemState, transactional_id: str, producer_id: i64, 
 
 /// A new idempotent producer id, or for a transactional id: the same producer id at the next epoch,
 /// after aborting whatever the previous epoch left open. That fences the previous producer.
-fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProducerIdRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.InitProducerIdResponse {
+priv fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProducerIdRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.InitProducerIdResponse {
     if err.is_some() {
         return kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error: err, producer_id: -1, producer_epoch: -1 }
     }
@@ -1741,7 +1741,7 @@ fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProducerId
     r
 }
 
-fn MemState.add_partitions(mut s: MemState, req: kafka.protocol.AddPartitionsToTxnRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
+priv fn MemState.add_partitions(mut s: MemState, req: kafka.protocol.AddPartitionsToTxnRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
     let code = if err.is_some() { err } else { s.txn_error(req.transactional_id, req.producer_id, req.producer_epoch, .Some(.ProducerFenced)) }
     let out: Vec<kafka.protocol.PartitionError> = []
     let added: Vec<MemTxnPartition> = []
@@ -1776,7 +1776,7 @@ fn MemState.add_partitions(mut s: MemState, req: kafka.protocol.AddPartitionsToT
     out
 }
 
-fn MemState.add_offsets(mut s: MemState, req: kafka.protocol.AddOffsetsToTxnRequest) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.add_offsets(mut s: MemState, req: kafka.protocol.AddOffsetsToTxnRequest) -> Option<kafka.protocol.ErrorCode> {
     let code = s.txn_error(req.transactional_id, req.producer_id, req.producer_epoch, .Some(.ProducerFenced))
     if code.is_some() {
         return code
@@ -1792,7 +1792,7 @@ fn MemState.add_offsets(mut s: MemState, req: kafka.protocol.AddOffsetsToTxnRequ
 
 /// Offsets wait in the transaction and reach the group only when it commits. The group must have
 /// been added with AddOffsetsToTxn, and a member's offsets must come from the current generation.
-fn MemState.txn_offset_commit(mut s: MemState, req: kafka.protocol.TxnOffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
+priv fn MemState.txn_offset_commit(mut s: MemState, req: kafka.protocol.TxnOffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
     let code = if err.is_some() { err } else { s.txn_error(req.transactional_id, req.producer_id, req.producer_epoch, .Some(.ProducerFenced)) }
     let found = s.txns.remove(req.transactional_id)
     match move found {
@@ -1825,7 +1825,7 @@ fn MemState.txn_offset_commit(mut s: MemState, req: kafka.protocol.TxnOffsetComm
     out
 }
 
-fn MemState.end_txn_request(mut s: MemState, req: kafka.protocol.EndTxnRequest) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.end_txn_request(mut s: MemState, req: kafka.protocol.EndTxnRequest) -> Option<kafka.protocol.ErrorCode> {
     let code = s.txn_error(req.transactional_id, req.producer_id, req.producer_epoch, .Some(.ProducerFenced))
     if code.is_some() {
         return code
@@ -1839,7 +1839,7 @@ fn MemState.end_txn_request(mut s: MemState, req: kafka.protocol.EndTxnRequest) 
 
 /// Writes a commit or abort marker to every partition in the transaction and, on commit, hands its
 /// offsets to their groups. The transactional id is left with nothing open.
-fn MemState.end_txn(mut s: MemState, mut t: MemTxn, commit: bool) {
+priv fn MemState.end_txn(mut s: MemState, mut t: MemTxn, commit: bool) {
     let partitions = std.mem.take(mut t.partitions)
     for p in partitions {
         s.mark(p.topic, p.partition, t.producer_id, t.epoch, commit)
@@ -1856,7 +1856,7 @@ fn MemState.end_txn(mut s: MemState, mut t: MemTxn, commit: bool) {
 }
 
 /// Appends a control batch ending `producer_id`'s transaction in the partition.
-fn MemState.mark(mut s: MemState, topic: str, partition: i32, producer_id: i64, epoch: i16, commit: bool) {
+priv fn MemState.mark(mut s: MemState, topic: str, partition: i32, producer_id: i64, epoch: i16, commit: bool) {
     let kind: u8 = if commit { 1 } else { 0 }
     let key: Vec<u8> = [0, 0, 0, kind]
     let value: Vec<u8> = [0, 0, 0, 0, 0, 0]
@@ -1880,7 +1880,7 @@ fn MemState.mark(mut s: MemState, topic: str, partition: i32, producer_id: i64, 
     s.topics = topics
 }
 
-fn mark_partition(mut mp: MemPartition, batch: [u8], producer_id: i64, commit: bool) {
+priv fn mark_partition(mut mp: MemPartition, batch: [u8], producer_id: i64, commit: bool) {
     let first = for o in mp.open {
         if o.producer_id == producer_id {
             break o.first_offset
@@ -1895,7 +1895,7 @@ fn mark_partition(mut mp: MemPartition, batch: [u8], producer_id: i64, commit: b
 
 /// A transactional Produce must come from the current epoch and write to partitions added to the
 /// transaction.
-fn MemState.txn_produce_error(mut s: MemState, transactional_id: str, topic: str, partition: i32, producer_id: i64, epoch: i16) -> Option<kafka.protocol.ErrorCode> {
+priv fn MemState.txn_produce_error(mut s: MemState, transactional_id: str, topic: str, partition: i32, producer_id: i64, epoch: i16) -> Option<kafka.protocol.ErrorCode> {
     let code = s.txn_error(transactional_id, producer_id, epoch, .Some(.InvalidProducerEpoch))
     if code.is_some() {
         return code

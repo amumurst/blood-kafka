@@ -61,7 +61,7 @@ pub fn finish_response(move e: kafka.wire.Encoder) -> Vec<u8> {
 }
 
 /// Points `d` at a request body of version `v`.
-fn serving<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) {
+priv fn serving<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) {
     d.encoding = v.encoding()
 }
 
@@ -120,7 +120,7 @@ pub fn encode_api_versions_unsupported(correlation_id: i32, offered: [ApiVersion
 // ---------------------------------------------------------------- Metadata
 
 /// Authorized-operations value meaning "not requested".
-const AUTHORIZED_OPERATIONS_OMITTED: i32 = std.i32.MIN
+priv const AUTHORIZED_OPERATIONS_OMITTED: i32 = std.i32.MIN
 
 pub struct MetadataRequest {
     pub topics: Option<Vec<str>>
@@ -147,7 +147,7 @@ pub fn decode_metadata_request(mut d: kafka.wire.Decoder, v: Version<MetadataApi
     MetadataRequest { topics, allow_auto_topic_creation }
 }
 
-fn write_nodes(mut e: kafka.wire.Encoder, xs: [NodeId]) {
+priv fn write_nodes(mut e: kafka.wire.Encoder, xs: [NodeId]) {
     e.count(xs.len())
     for x in xs {
         e.i32(x.to_i32())
@@ -369,7 +369,7 @@ pub fn encode_leave_group_response(v: Version<LeaveGroupApi>, correlation_id: i3
 
 // ---------------------------------------------------------------- Offsets
 
-fn read_commit_topics(mut d: kafka.wire.Decoder) -> Vec<OffsetCommitTopic> fails { kafka.wire.Error } {
+priv fn read_commit_topics(mut d: kafka.wire.Decoder) -> Vec<OffsetCommitTopic> fails { kafka.wire.Error } {
     let topics: Vec<OffsetCommitTopic> = []
     for _ in 0..(d.count()? ?? 0) {
         let topic = d.str()?
@@ -400,7 +400,7 @@ pub fn decode_offset_commit_request(mut d: kafka.wire.Decoder, v: Version<Offset
 }
 
 /// Topic names in first-seen order, for regrouping flat per-partition results by topic.
-fn distinct_topics(names: [str]) -> Vec<str> {
+priv fn distinct_topics(names: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for n in names {
         if !out.contains(n) {
@@ -417,7 +417,7 @@ pub fn encode_offset_commit_response(v: Version<OffsetCommitApi>, correlation_id
 
 /// throttle_time_ms, then the results grouped by topic: the body of OffsetCommit, TxnOffsetCommit and
 /// AddPartitionsToTxn responses, after `begin_response`.
-fn encode_partition_errors(move e: kafka.wire.Encoder, results: [PartitionError]) -> Vec<u8> {
+priv fn encode_partition_errors(move e: kafka.wire.Encoder, results: [PartitionError]) -> Vec<u8> {
     let names: Vec<str> = []
     for r in results {
         names.push(r.topic.clone())

@@ -51,7 +51,7 @@ pub enum Logical {
     Decimal { precision: u32, scale: u32 }
 }
 
-fn unit_name(u: Unit) -> str {
+priv fn unit_name(u: Unit) -> str {
     match u {
         .Millis => "millis"
         .Micros => "micros"

@@ -43,10 +43,10 @@ pub struct CompressionError {
 pub const MAX_DECOMPRESSED: u64 = 268_435_456
 
 /// snappy-java's stream header: Kafka frames snappy the xerial way, not with the standard frame format.
-const XERIAL_MAGIC: [u8; 8] = [0x82, 'S', 'N', 'A', 'P', 'P', 'Y', 0]
-const XERIAL_BLOCK: u64 = 32_768
+priv const XERIAL_MAGIC: [u8; 8] = [0x82, 'S', 'N', 'A', 'P', 'P', 'Y', 0]
+priv const XERIAL_BLOCK: u64 = 32_768
 
-fn lz4_options() -> lz4.FrameOptions {
+priv fn lz4_options() -> lz4.FrameOptions {
     // Matches KafkaLZ4BlockOutputStream: 64 KiB independent blocks, no content size or checksum.
     lz4.FrameOptions { block_size: .K64, content_size: false, content_checksum: false, ..lz4.FrameOptions.default() }
 }
@@ -77,7 +77,7 @@ pub fn decompress(c: Compression, input: [u8]) -> Vec<u8> fails { CompressionErr
     }
 }
 
-fn xerial_compress(input: [u8]) -> Vec<u8> fails { CompressionError } {
+priv fn xerial_compress(input: [u8]) -> Vec<u8> fails { CompressionError } {
     let out = std.bytes.Bytes.new()
     out.push_bytes(XERIAL_MAGIC)
     out.push_u32_be(1)
@@ -95,7 +95,7 @@ fn xerial_compress(input: [u8]) -> Vec<u8> fails { CompressionError } {
     out.into_vec()
 }
 
-fn xerial_decompress(input: [u8]) -> Vec<u8> fails { CompressionError } {
+priv fn xerial_decompress(input: [u8]) -> Vec<u8> fails { CompressionError } {
     let raw = input.len() < 16 || std.bytes.cmp(input[0..8], XERIAL_MAGIC) != .Equal
     let out: Vec<u8> = []
     if raw {
@@ -113,7 +113,7 @@ fn xerial_decompress(input: [u8]) -> Vec<u8> fails { CompressionError } {
     out
 }
 
-fn snappy_block_into(block: [u8], mut out: Vec<u8>) fails { CompressionError } {
+priv fn snappy_block_into(block: [u8], mut out: Vec<u8>) fails { CompressionError } {
     if out.len() > MAX_DECOMPRESSED {
         fail CompressionError { codec: .Snappy, reason: "output too large" }
     }

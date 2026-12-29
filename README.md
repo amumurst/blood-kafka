@@ -962,8 +962,11 @@ So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactio
 raw operations (sending a frame, forgetting the controller) are private operations of the service, which only
 `kafka` itself can call, and the cluster state behind `Kafka.Live` is a private type. Starting, committing or
 aborting a transaction, and sending offsets into one, are `priv` methods of `TransactionalProducer`, so only the
-scopes and `OwnedTxn` do them (`dot_call` from outside). `tools/compile-fail/check.sh` checks that each of these
-is refused, and CI runs it.
+scopes and `OwnedTxn` do them (`dot_call` from outside). Everything else that isn't user API is `priv` too: the
+helpers behind producing, fetching, the group protocol and the memory broker, so other packages see only what this
+README documents. Blood keeps a `priv` method in its own file, so internals shared between files are `priv` free
+functions (`poll_into(mut consumer, ..)`), which the package's own files can call. `tools/compile-fail/check.sh`
+checks that each of these is refused, and CI runs it.
 
 ## Testing without a broker
 

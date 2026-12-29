@@ -155,6 +155,6 @@ pub fn Undecodable.dead_letter(u: Undecodable, topic: str) -> ProducerRecord {
     ProducerRecord { topic: topic.clone(), key: u.record.key.clone(), value: u.record.value.clone(), headers }
 }
 
-fn text_header(key: str, value: str) -> kafka.records.Header {
+priv fn text_header(key: str, value: str) -> kafka.records.Header {
     kafka.records.Header { key: key.clone(), value: .Some(std.bytes.of_str(value)) }
 }

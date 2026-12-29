@@ -46,7 +46,7 @@ priv fn Replication.wire(r: Replication) -> i16 {
 }
 
 /// The controller's node id, loading metadata if it isn't known.
-fn controller_node() -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+priv fn controller_node() -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
     if Kafka.controller().is_none() {
         let none: Vec<str> = []
         Kafka.refresh_metadata(none)?

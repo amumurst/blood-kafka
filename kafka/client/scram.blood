@@ -19,31 +19,31 @@ pub struct ScramError {
 
 /// Kafka's bounds for the iteration count (`ScramMechanism.minIterations` / `maxIterations`).
 /// The upper bound also keeps a hostile broker from making the client spin.
-const SCRAM_MIN_ITERATIONS: u64 = 4096
-const SCRAM_MAX_ITERATIONS: u64 = 16384
+priv const SCRAM_MIN_ITERATIONS: u64 = 4096
+priv const SCRAM_MAX_ITERATIONS: u64 = 16384
 
-fn scram_hmac(m: ScramMechanism, key: [u8], data: [u8]) -> Vec<u8> {
+priv fn scram_hmac(m: ScramMechanism, key: [u8], data: [u8]) -> Vec<u8> {
     match m {
         .Sha256 => std.crypto.hmac_sha256(key, data).to_vec()
         .Sha512 => std.crypto.hmac_sha512(key, data).to_vec()
     }
 }
 
-fn scram_hash(m: ScramMechanism, data: [u8]) -> Vec<u8> {
+priv fn scram_hash(m: ScramMechanism, data: [u8]) -> Vec<u8> {
     match m {
         .Sha256 => std.crypto.sha256(data).to_vec()
         .Sha512 => std.crypto.sha512(data).to_vec()
     }
 }
 
-fn xor_into(mut acc: Vec<u8>, other: [u8]) {
+priv fn xor_into(mut acc: Vec<u8>, other: [u8]) {
     for i in 0..acc.len() {
         acc[i] = acc[i] ^ other[i]
     }
 }
 
 /// Hi(password, salt, i) from RFC 5802 §2.2: PBKDF2 with the mechanism's HMAC and one block.
-fn scram_salted_password(m: ScramMechanism, password: [u8], salt: [u8], iterations: u64) -> Vec<u8> {
+priv fn scram_salted_password(m: ScramMechanism, password: [u8], salt: [u8], iterations: u64) -> Vec<u8> {
     let first = std.bytes.Bytes.new()
     first.push_bytes(salt)
     first.push_u32_be(1)
@@ -57,12 +57,12 @@ fn scram_salted_password(m: ScramMechanism, password: [u8], salt: [u8], iteratio
 }
 
 /// RFC 5802 §5.1: `=` and `,` in a user name are written as `=3D` and `=2C`.
-fn scram_escape(name: str) -> str {
+priv fn scram_escape(name: str) -> str {
     name.replace("=", "=3D").replace(",", "=2C")
 }
 
 /// The value of `key=` in a comma-separated SCRAM message.
-fn scram_attribute(message: str, key: str) -> Option<str> {
+priv fn scram_attribute(message: str, key: str) -> Option<str> {
     let prefix = "$key="
     for part in message.split(",") {
         if part.starts_with(prefix) {
@@ -72,9 +72,9 @@ fn scram_attribute(message: str, key: str) -> Option<str> {
     .None
 }
 
-/// One client-side SCRAM exchange: `first_message`, then `final_message` with the server's
-/// first message, then `verify_server_final` with the server's last message.
-struct ScramClient {
+/// One client-side SCRAM exchange: `scram_first_message`, then `scram_final_message` with the server's
+/// first message, then `scram_verify_server_final` with the server's last message.
+priv struct ScramClient {
     mechanism: ScramMechanism
     username: str
     password: str
@@ -82,15 +82,15 @@ struct ScramClient {
     server_signature: Vec<u8> = []
 }
 
-fn ScramClient.client_first_bare(c: ScramClient) -> str {
+priv fn ScramClient.client_first_bare(c: ScramClient) -> str {
     "n=${scram_escape(c.username)},r=${c.nonce}"
 }
 
-fn ScramClient.first_message(c: ScramClient) -> str {
+priv fn scram_first_message(c: ScramClient) -> str {
     "n,,${c.client_first_bare()}"
 }
 
-fn ScramClient.final_message(mut c: ScramClient, server_first: str) -> str fails { ScramError } {
+priv fn scram_final_message(mut c: ScramClient, server_first: str) -> str fails { ScramError } {
     if scram_attribute(server_first, "m") is .Some(_) {
         fail ScramError { reason: "the broker asked for an unsupported SCRAM extension" }
     }
@@ -127,7 +127,7 @@ fn ScramClient.final_message(mut c: ScramClient, server_first: str) -> str fails
 }
 
 /// Checks the broker's proof that it knows the password, so a fake broker can't accept us.
-fn ScramClient.verify_server_final(c: ScramClient, server_final: str) fails { ScramError } {
+priv fn scram_verify_server_final(c: ScramClient, server_final: str) fails { ScramError } {
     if scram_attribute(server_final, "e") is .Some(e) {
         fail ScramError { reason: "the broker rejected the SCRAM exchange: $e" }
     }

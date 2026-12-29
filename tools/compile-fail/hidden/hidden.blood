@@ -30,3 +30,19 @@ pub fn raw_acks() {
 pub fn begin_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
     let _ = try kafka.open_txn(mut p)
 }
+
+/// A producer id fetched by hand would carry no sequences: only `Producer.new` and `TransactionalProducer.init`
+/// take one, and keep its sequences with it.
+pub fn producer_id_by_hand() needs { kafka.Kafka } {
+    let _ = try kafka.init_idempotent_id()
+}
+
+/// Coordinator lookups are the group's and the transaction's own bookkeeping.
+pub fn raw_coordinator() needs { kafka.Kafka } {
+    let _ = try kafka.find_coordinator_of("g", 0)
+}
+
+/// The SCRAM exchange runs inside the connection handshake only.
+pub fn scram_by_hand() {
+    let _: Option<kafka.ScramClient> = .None
+}

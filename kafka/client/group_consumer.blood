@@ -127,7 +127,7 @@ pub struct Rebalance {
 
 /// The membership state that heartbeats need. A lease carries a copy so it can heartbeat while the
 /// consumer is lent out, and hands it back through `Processed`.
-struct Liveness {
+priv struct Liveness {
     group_id: str
     group_instance_id: Option<str>
     member: Member = .Unjoined
@@ -138,7 +138,7 @@ struct Liveness {
 }
 
 /// Where this consumer stands in its group.
-enum Member {
+priv enum Member {
     /// Not a member: never joined, or left.
     Unjoined
     /// A member of `generation`, owning its assignment.
@@ -152,7 +152,7 @@ enum Member {
 }
 
 /// The member id requests carry: "" without one.
-fn Member.id(m: Member) -> str {
+priv fn Member.id(m: Member) -> str {
     match m {
         .Joined { id, .. } | .Rebalancing { id, .. } => id.clone()
         .Unjoined | .Lost => ""
@@ -160,7 +160,7 @@ fn Member.id(m: Member) -> str {
 }
 
 /// The generation requests carry: -1 without one.
-fn Member.generation(m: Member) -> i32 {
+priv fn Member.generation(m: Member) -> i32 {
     match m {
         .Joined { generation, .. } | .Rebalancing { generation, .. } => generation
         .Unjoined | .Lost => -1
@@ -168,13 +168,13 @@ fn Member.generation(m: Member) -> i32 {
 }
 
 /// Whether the member still has a generation its commits count in.
-fn Member.has_generation(m: Member) -> bool {
+priv fn Member.has_generation(m: Member) -> bool {
     m is .Joined { .. } | .Rebalancing { .. }
 }
 
 /// How far `m` is from a stable membership, to merge what a lease learned: lost beats rebalancing
 /// beats joined.
-fn Member.rank(m: Member) -> u8 {
+priv fn Member.rank(m: Member) -> u8 {
     match m {
         .Joined { .. } => 0
         .Unjoined => 1
@@ -256,7 +256,7 @@ pub fn GroupConsumer.poll(mut g: GroupConsumer) -> Lease from { g } needs { Kafk
     if g.pending.is_empty() {
         let wait = g.fetch_wait_ms()
         let fetched: Vec<ConsumerRecord> = []
-        g.consumer.poll_into(wait, mut fetched)?
+        poll_into(mut g.consumer, wait, mut fetched)?
         g.pending = fetched
     }
     let queued = std.mem.take(mut g.pending)
@@ -327,7 +327,7 @@ pub fn GroupConsumer.retry(mut g: GroupConsumer, move p: Processed) -> Progress 
 
 /// The offsets `accept` would record for `p` on top of those already accepted, without recording them.
 /// `.None` if `p` is stale.
-fn GroupConsumer.offsets_with(g: GroupConsumer, p: Processed) -> Option<Vec<PartitionOffset>> {
+priv fn offsets_with(g: GroupConsumer, p: Processed) -> Option<Vec<PartitionOffset>> {
     if p.seq != g.seq || g.settled {
         return .None
     }
@@ -351,7 +351,7 @@ fn GroupConsumer.offsets_with(g: GroupConsumer, p: Processed) -> Option<Vec<Part
 /// Per partition, the offset to commit once `leased[..done]` is processed: after its last processed
 /// record, or its fetch position when nothing of it is left. The fetch position also covers the
 /// transaction markers and aborted batches after its last record, so the group shows no phantom lag.
-fn GroupConsumer.progress_offsets(g: GroupConsumer, done: u64) -> Vec<PartitionOffset> {
+priv fn GroupConsumer.progress_offsets(g: GroupConsumer, done: u64) -> Vec<PartitionOffset> {
     let out: Vec<PartitionOffset> = []
     for i in 0..done {
         let r = g.leased[i]
@@ -494,7 +494,7 @@ pub fn Lease.release(move l: Lease) -> Processed {
     l.finish(0)
 }
 
-fn Lease.finish(move l: Lease, count: u64) -> Processed {
+priv fn Lease.finish(move l: Lease, count: u64) -> Processed {
     let Lease { records, seq, live, .. } = l
     let n = std.num.min(count, records.len())
     Processed { seq, count: n, live }
@@ -508,7 +508,7 @@ pub fn Lease.keep_alive(mut l: Lease) -> Membership needs { Kafka } fails { Clie
 }
 
 /// Heartbeats if due. Connection errors forget the coordinator and fail; the next call finds it again.
-fn Liveness.beat(mut lv: Liveness) -> Membership needs { Kafka } fails { ClientError } {
+priv fn Liveness.beat(mut lv: Liveness) -> Membership needs { Kafka } fails { ClientError } {
     let .Joined { id, generation } = lv.member else { return .Rebalancing }
     let member_id = id.clone()
     let generation_id = generation
@@ -547,7 +547,7 @@ fn Liveness.beat(mut lv: Liveness) -> Membership needs { Kafka } fails { ClientE
 }
 
 /// The coordinator, found first if it isn't known.
-fn Liveness.coordinator_node(mut lv: Liveness) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+priv fn Liveness.coordinator_node(mut lv: Liveness) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
     if lv.coordinator is .Some(node) {
         return node
     }
@@ -557,7 +557,7 @@ fn Liveness.coordinator_node(mut lv: Liveness) -> kafka.protocol.NodeId needs { 
 }
 
 /// Heartbeats when due and rejoins if needed, reporting a rejoin as a `Rebalance`.
-fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs { Kafka } fails { ClientError } {
     if g.live.member is .Joined { .. } {
         let _ = g.live.beat()?
     }
@@ -570,7 +570,7 @@ fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs 
     .Some(Rebalance { revoked, assigned: g.owned(), lost })
 }
 
-fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {
+priv fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {
     let out: Vec<TopicPartition> = []
     for p in g.consumer.positions {
         out.push(TopicPartition { topic: p.topic.clone(), partition: p.partition })
@@ -579,7 +579,7 @@ fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {
 }
 
 /// How long a fetch may wait without making the next heartbeat late.
-fn GroupConsumer.fetch_wait_ms(g: GroupConsumer) -> i32 needs { Kafka } {
+priv fn GroupConsumer.fetch_wait_ms(g: GroupConsumer) -> i32 needs { Kafka } {
     let since = Kafka.now() - g.live.last_heartbeat_ns
     let left_ms = if since >= g.live.interval_ns { 0 } else { (g.live.interval_ns - since) / 1_000_000 }
     let configured = duration_ms(g.consumer.config.max_wait)
@@ -587,7 +587,7 @@ fn GroupConsumer.fetch_wait_ms(g: GroupConsumer) -> i32 needs { Kafka } {
 }
 
 /// A lease whose progress never came back counts as unprocessed: its records are fetched again.
-fn GroupConsumer.settle(mut g: GroupConsumer) {
+priv fn GroupConsumer.settle(mut g: GroupConsumer) {
     if !g.settled {
         g.rewind(0)
         g.settled = true
@@ -597,7 +597,7 @@ fn GroupConsumer.settle(mut g: GroupConsumer) {
 
 /// Rewinds every partition with a lent record from `leased[from]` on to its first such record, dropping
 /// what was fetched after it, so the records are delivered again.
-fn GroupConsumer.rewind(mut g: GroupConsumer, from: u64) {
+priv fn GroupConsumer.rewind(mut g: GroupConsumer, from: u64) {
     let back: Vec<PartitionOffset> = []
     for i in from..g.leased.len() {
         let r = g.leased[i]
@@ -612,7 +612,7 @@ fn GroupConsumer.rewind(mut g: GroupConsumer, from: u64) {
 }
 
 /// Drops a partition's fetched records that weren't lent out, moving its position back to the first.
-fn GroupConsumer.unfetch(mut g: GroupConsumer, topic: str, partition: i32) {
+priv fn GroupConsumer.unfetch(mut g: GroupConsumer, topic: str, partition: i32) {
     let first = for r in g.pending {
         if r.topic == topic && r.partition == partition {
             break Option<i64>.Some(r.offset)
@@ -625,7 +625,7 @@ fn GroupConsumer.unfetch(mut g: GroupConsumer, topic: str, partition: i32) {
 }
 
 /// Whether none of a partition's fetched records is left: neither lent from `leased[done]` on nor pending.
-fn GroupConsumer.all_processed(g: GroupConsumer, topic: str, partition: i32, done: u64) -> bool {
+priv fn GroupConsumer.all_processed(g: GroupConsumer, topic: str, partition: i32, done: u64) -> bool {
     for i in done..g.leased.len() {
         let r = g.leased[i]
         if r.topic == topic && r.partition == partition {
@@ -640,11 +640,11 @@ fn GroupConsumer.all_processed(g: GroupConsumer, topic: str, partition: i32, don
     true
 }
 
-fn GroupConsumer.drop_pending(mut g: GroupConsumer, topic: str, partition: i32) {
+priv fn GroupConsumer.drop_pending(mut g: GroupConsumer, topic: str, partition: i32) {
     g.pending.retain { r => !(r.topic == topic && r.partition == partition) }
 }
 
-fn GroupConsumer.record_processed(mut g: GroupConsumer, topic: str, partition: i32, next: i64) {
+priv fn GroupConsumer.record_processed(mut g: GroupConsumer, topic: str, partition: i32, next: i64) {
     g.uncommitted = true
     for o in mut g.processed {
         if o.topic == topic && o.partition == partition {
@@ -657,7 +657,7 @@ fn GroupConsumer.record_processed(mut g: GroupConsumer, topic: str, partition: i
     g.processed.push(PartitionOffset { topic: topic.clone(), partition, offset: next })
 }
 
-fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool {
+priv fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool {
     for o in offsets {
         if o.topic == topic && o.partition == partition {
             return true
@@ -667,7 +667,7 @@ fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool
 }
 
 /// LeaveGroup, unless this is a static member: those keep their partitions through restarts.
-fn GroupConsumer.leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
     if !g.live.member.has_generation() || g.group.membership is .Static { .. } {
         return
     }
@@ -682,7 +682,7 @@ fn GroupConsumer.leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError
 
 /// Reacts to an error code that means this member must rejoin (`Reaction.Rejoin`). Returns whether it
 /// was one. A rebalance keeps the member id; the others mean the membership is gone.
-fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: kafka.protocol.ErrorCode) -> bool {
+priv fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: kafka.protocol.ErrorCode) -> bool {
     if code.reaction() != .Rejoin {
         return false
     }
@@ -697,7 +697,7 @@ fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: kafka.protocol.Erro
 /// Reacts to a coordinator's error code during a join. Returns whether to send the request again:
 /// after a rejoin code (one that ends the membership also drops `member_id`), a coordinator lookup,
 /// or a backoff.
-fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode, mut member_id: str) -> bool {
+priv fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode, mut member_id: str) -> bool {
     if g.lost_membership(code) {
         if g.live.member is .Lost {
             member_id = ""
@@ -711,7 +711,7 @@ fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode
 }
 
 /// Takes in what a lease's heartbeats learned while the consumer was lent out.
-fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
+priv fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
     let Liveness { member, coordinator, last_heartbeat_ns, .. } = from
     if last_heartbeat_ns > lv.last_heartbeat_ns {
         lv.last_heartbeat_ns = last_heartbeat_ns
@@ -726,7 +726,7 @@ fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
 
 /// Sends to the coordinator, finding it first if needed. A connection failure forgets the coordinator.
 /// A static member needs versions that carry its instance id.
-fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsumer, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsumer, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Kafka } fails { ClientError } {
     let coordinator = g.live.coordinator_node()?
     let api = A.api()
     let feature: Option<kafka.protocol.Feature<A>> = if g.group.membership is .Static { .. } { kafka.protocol.static_membership<A>() } else { .None }
@@ -744,7 +744,7 @@ fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsume
 
 /// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
 /// each assigned partition at the group's committed offset (or per the reset policy).
-fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
     Kafka.ensure_topics(g.group.topics)?
     let member_id = g.live.member.id()
     let attempts: u32 = 0
@@ -789,7 +789,7 @@ fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError 
     }
 }
 
-fn GroupConsumer.send_join(mut g: GroupConsumer, member_id: str) -> kafka.protocol.JoinGroupResponse needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.send_join(mut g: GroupConsumer, member_id: str) -> kafka.protocol.JoinGroupResponse needs { Kafka } fails { ClientError } {
     let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.group.topics.clone() })
     let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
     let req = kafka.protocol.JoinGroupRequest {
@@ -806,7 +806,7 @@ fn GroupConsumer.send_join(mut g: GroupConsumer, member_id: str) -> kafka.protoc
     }
 }
 
-fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation: i32, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation: i32, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { Kafka } fails { ClientError } {
     let req = kafka.protocol.SyncGroupRequest {
         group_id: g.group.group_id.clone(),
         generation_id: generation,
@@ -823,7 +823,7 @@ fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation: i32
 }
 
 /// As leader: decode every member's subscription and compute the range assignment.
-fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Kafka } fails { ClientError } {
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
     for m in join.members {
@@ -853,7 +853,7 @@ fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGroupResp
 }
 
 /// Replaces the consumer's partitions with `assignment`, starting each at its committed offset.
-fn GroupConsumer.take_assignment(mut g: GroupConsumer, assignment: kafka.protocol.Assignment) needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.take_assignment(mut g: GroupConsumer, assignment: kafka.protocol.Assignment) needs { Kafka } fails { ClientError } {
     g.consumer.positions.clear()
     g.pending.clear()
     g.leased.clear()
@@ -886,7 +886,7 @@ fn GroupConsumer.take_assignment(mut g: GroupConsumer, assignment: kafka.protoco
 /// OffsetFetch for the assigned partitions. Retries while the coordinator moves or loads, or while
 /// a transaction's offsets are pending. A partition error fails rather than reading as "no committed
 /// offset", which would reset the position.
-fn GroupConsumer.fetch_committed(mut g: GroupConsumer, fetch: [kafka.protocol.OffsetFetchTopic]) -> kafka.protocol.OffsetFetchResponse needs { Kafka } fails { ClientError } {
+priv fn GroupConsumer.fetch_committed(mut g: GroupConsumer, fetch: [kafka.protocol.OffsetFetchTopic]) -> kafka.protocol.OffsetFetchResponse needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let group_id = g.group.group_id.clone()
@@ -908,7 +908,7 @@ fn GroupConsumer.fetch_committed(mut g: GroupConsumer, fetch: [kafka.protocol.Of
 }
 
 /// The response's error code, or else the first partition's.
-fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> Option<kafka.protocol.ErrorCode> {
+priv fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> Option<kafka.protocol.ErrorCode> {
     if r.error.is_some() {
         return r.error
     }
@@ -920,7 +920,7 @@ fn offset_fetch_error(r: kafka.protocol.OffsetFetchResponse) -> Option<kafka.pro
     .None
 }
 
-fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
+priv fn committed_in(r: kafka.protocol.OffsetFetchResponse, topic: str, partition: i32) -> i64 {
     for o in r.offsets {
         if o.topic == topic && o.partition == partition && o.error.is_none() {
             return o.offset
@@ -935,7 +935,7 @@ pub fn find_coordinator(group_id: str) -> kafka.protocol.NodeId needs { Kafka } 
 }
 
 /// The group (`COORDINATOR_GROUP`) or transaction (`COORDINATOR_TRANSACTION`) coordinator of `key`.
-fn find_coordinator_of(key: str, key_type: i8) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+priv fn find_coordinator_of(key: str, key_type: i8) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let reply = call_any { h => kafka.protocol.encode_find_coordinator_request(h, key, key_type) }?

@@ -218,7 +218,7 @@ impl<T: std.Json> Format for Json<T> {
     }
 }
 
-fn json_at(e: std.json.Bad) -> str {
+priv fn json_at(e: std.json.Bad) -> str {
     match e.path() {
         .Some(p) => "$p (byte ${e.offset()})"
         .None => "byte ${e.offset()}"

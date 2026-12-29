@@ -9,47 +9,47 @@ fn rfc_client() -> ScramClient {
 
 test "scram: the RFC 7677 SCRAM-SHA-256 exchange" {
     let c = rfc_client()
-    assert c.first_message() == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
-    let last = c.final_message(RFC_SERVER_FIRST)?
+    assert scram_first_message(c) == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let last = scram_final_message(mut c, RFC_SERVER_FIRST)?
     assert last == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-    c.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?
+    scram_verify_server_final(c, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?
 }
 
 test "scram: a wrong server signature is refused" {
     let c = rfc_client()
-    let _ = c.final_message(RFC_SERVER_FIRST)?
-    let r = try c.verify_server_final("v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    let _ = scram_final_message(mut c, RFC_SERVER_FIRST)?
+    let r = try scram_verify_server_final(c, "v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
     assert r.is_err()
-    let e = try c.verify_server_final("e=invalid-proof")
+    let e = try scram_verify_server_final(c, "e=invalid-proof")
     assert e is .Err(ScramError { reason }) && reason.contains("invalid-proof")
 }
 
 test "scram: a server nonce that does not extend ours is refused" {
     let c = rfc_client()
-    let r = try c.final_message("r=someoneelse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    let r = try scram_final_message(mut c, "r=someoneelse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
     assert r.is_err()
-    let same = try c.final_message("r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    let same = try scram_final_message(mut c, "r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
     assert same.is_err()
 }
 
 test "scram: iteration counts outside Kafka's bounds are refused" {
     let c = rfc_client()
-    let low = try c.final_message("r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1")
+    let low = try scram_final_message(mut c, "r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1")
     assert low.is_err()
-    let high = try c.final_message("r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999")
+    let high = try scram_final_message(mut c, "r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999")
     assert high.is_err()
 }
 
 test "scram: user names escape = and ," {
     let c = ScramClient { mechanism: .Sha512, username: "a=b,c", password: "p", nonce: "n" }
-    assert c.first_message() == "n,,n=a=3Db=2Cc,r=n"
+    assert scram_first_message(c) == "n,,n=a=3Db=2Cc,r=n"
 }
 
 // tools/java-reference/scram.scala: Kafka's ScramFormatter with SCRAM-SHA-512.
 test "scram: the SCRAM-SHA-512 exchange matches the Java client" {
     let c = ScramClient { mechanism: .Sha512, username: "alice", password: "alice-secret", nonce: "fyko+d2lbbFgONRv9qkxdawL" }
-    assert c.first_message() == "n,,n=alice,r=fyko+d2lbbFgONRv9qkxdawL"
-    let last = c.final_message("r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096")?
+    assert scram_first_message(c) == "n,,n=alice,r=fyko+d2lbbFgONRv9qkxdawL"
+    let last = scram_final_message(mut c, "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096")?
     assert last == "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,p=0eJWNsjwKE57CnG3Y3F0j0R878IhiVME7lCPOAQCAaWPmyG5U0rYj97bR1fy0CO/tKkhVsbtMXYafNCsxUbPIA=="
-    c.verify_server_final("v=BV38XWrAjRQ3k7uQ8/+CMb9yC76900pt4gC/IVYbX3RKcVN9TN7A61yHvv3wN6FAnv7HpM8fo4xeJ4MxWWKtTg==")?
+    scram_verify_server_final(c, "v=BV38XWrAjRQ3k7uQ8/+CMb9yC76900pt4gC/IVYbX3RKcVN9TN7A61yHvv3wN6FAnv7HpM8fo4xeJ4MxWWKtTg==")?
 }

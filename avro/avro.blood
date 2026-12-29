@@ -147,7 +147,7 @@ pub fn FieldOpts.applied(o: FieldOpts, s: Schema) -> Schema {
 
 /// The options for what's inside an `Option`, `Vec` or map: the same units and decimals, but the union
 /// order applies only to the field's own `Option`.
-fn FieldOpts.inner(o: FieldOpts) -> FieldOpts {
+pub fn FieldOpts.inner(o: FieldOpts) -> FieldOpts {
     FieldOpts { precision: o.precision, scale: o.scale, unit: o.unit, null_last: false }
 }
 

@@ -29,7 +29,7 @@ pub enum TxnState {
 /// Where a `TransactionalProducer` stands, with the error that fenced it once it is fenced. `TxnState`
 /// is its public face.
 @derive(Copy, Eq)
-enum TxnPhase {
+priv enum TxnPhase {
     Ready
     InTransaction
     MustAbort
@@ -228,7 +228,7 @@ priv fn TransactionalProducer.not_started(p: TransactionalProducer, move e: Clie
 /// Sends `g`'s offsets with `done` as part of `t`. A stale `done` (a later poll superseded its lease)
 /// fails the transaction: its records may already be another member's.
 priv fn txn_offsets(mut p: TransactionalProducer, t: Txn, g: GroupConsumer, done: Processed) -> Result<(), ClientError> needs { Kafka } {
-    let .Some(offsets) = g.offsets_with(done) else {
+    let .Some(offsets) = offsets_with(g, done) else {
         return .Err(txn_config_error("the progress belongs to a lease a later poll superseded"))
     }
     try {
@@ -447,7 +447,7 @@ priv fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, 
     }
     // A failure fails the transaction, and the abort that follows bumps the epoch, which starts the
     // sequences over and hides whatever part of the send was written from read_committed consumers.
-    let done = produce_as(p.config.request(), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))
+    let done = produce_as(produce_config(p.config), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))
     let Produced { metadata, cause, .. } = done
     match move cause {
         .Some(e) => fail e

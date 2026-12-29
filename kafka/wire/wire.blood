@@ -349,13 +349,13 @@ pub fn Decoder.varint(mut d: Decoder) -> i64 fails { Error } {
     bind.unzigzag(d.uvarint()?)
 }
 
-fn Decoder.text(mut d: Decoder, n: u64) -> str fails { Error } {
+priv fn Decoder.text(mut d: Decoder, n: u64) -> str fails { Error } {
     let at = d.r.pos()
     let b = d.take(n)?
     try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail Error.BadUtf8 { at } }
 }
 
-fn Decoder.length(mut d: Decoder, raw: i64) -> u64 fails { Error } {
+priv fn Decoder.length(mut d: Decoder, raw: i64) -> u64 fails { Error } {
     if raw < 0 {
         fail .NegativeLength { at: d.r.pos(), len: raw }
     }

@@ -36,11 +36,11 @@ pub service Network {
 
 /// The live connections of one `Network.Live`, by link id. A closed link leaves an empty slot that the
 /// next one reuses.
-linear struct LiveLinks {
+priv linear struct LiveLinks {
     slots: Vec<Option<Connection>>
 }
 
-fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { std.sys.Net, std.sys.Poll } {
+priv fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { std.sys.Net, std.sys.Poll } {
     let free = for i in 0..links.slots.len_linear() {
         if links.slots.view_linear()[i].is_none() {
             break Option<u64>.Some(i)
@@ -60,18 +60,18 @@ fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { std
 }
 
 /// Takes the connection of link `id` out of its slot, leaving it empty.
-fn LiveLinks.take(mut links: LiveLinks, id: u64) -> Option<Connection> {
+priv fn LiveLinks.take(mut links: LiveLinks, id: u64) -> Option<Connection> {
     std.Vec.take(mut links.slots, id) catch { std.NotFound {} => .None }
 }
 
 /// Puts the connection of link `id` back after an operation took it out. The slot was emptied for
 /// the operation, so nothing is displaced.
-fn LiveLinks.put_back(mut links: LiveLinks, id: u64, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
+priv fn LiveLinks.put_back(mut links: LiveLinks, id: u64, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
     let empty = std.mem.replace(mut links.slots[id], .Some(conn))
     close_slot(move empty)
 }
 
-fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.Poll } {
     match move slot {
         .Some(conn) => conn.close()
         .None => {}
@@ -79,7 +79,7 @@ fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.Poll }
 }
 
 /// Closes every connection left when the `provide` that holds `Network.Live` ends.
-fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs { std.sys.Net, std.sys.Poll } {
     std.sync.Shared.release_mutex_with(move links) { move l =>
         let LiveLinks { slots } = l
         Vec.drain_with(move slots) { move slot => close_slot(move slot) }
@@ -127,7 +127,7 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
 }
 
 /// `n` bytes of the system's randomness.
-fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ConnectionError } {
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ConnectionError } {
     try { std.sys.Random.bytes(n)? } catch {
         e => fail ConnectionError.Io { op: "reading the system's randomness", kind: .Other { code: e.code } }
     }

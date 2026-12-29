@@ -313,7 +313,7 @@ pub struct CallOptions<A: ApiKind> {
     pub timeout: Option<std.time.Duration> = .None
 }
 
-fn Versions.pick<A: ApiKind>(t: Versions, api: Api, move feature: Option<str>) -> Version<A> fails { Unsupported } {
+priv fn Versions.pick<A: ApiKind>(t: Versions, api: Api, move feature: Option<str>) -> Version<A> fails { Unsupported } {
     let broker = t.broker_range(api.key)
     if broker is .Some(r) {
         let top = std.num.min(r.max, api.max)

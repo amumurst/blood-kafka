@@ -16,3 +16,19 @@ pub fn abort_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
 pub fn offsets_by_hand(mut p: kafka.TransactionalProducer) needs { kafka.Kafka } {
     let _ = try p.commit_offsets("g", -1, "", [])
 }
+
+/// Leaving by hand would skip committing accepted progress: `close` commits it, then leaves.
+pub fn leave_by_hand(mut g: kafka.GroupConsumer) needs { kafka.Kafka } {
+    let _ = try g.leave()
+}
+
+/// Rewinding the group's positions by hand would desynchronise them from the lease bookkeeping: `seek` and
+/// `retry` do it.
+pub fn rewind_by_hand(mut g: kafka.GroupConsumer) {
+    g.rewind(0)
+}
+
+/// Pausing goes through `pause` and `resume`.
+pub fn pause_by_hand(mut c: kafka.Consumer) {
+    c.set_paused("t", 0, true)
+}
