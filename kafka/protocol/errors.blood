@@ -21,8 +21,8 @@ pub enum Reaction {
     Fail
 }
 
-/// Every error code of Kafka 3.9 (`Errors.java`), so that a match over them is exhaustive: a code added
-/// here without a `reaction` doesn't compile.
+/// Every error code of Kafka 3.9 (`Errors.java`), and INVALID_REGULAR_EXPRESSION of 4.0, so that a match
+/// over them is exhaustive: a code added here without a `reaction` doesn't compile.
 @derive(Copy, Eq, Show)
 pub enum ErrorCode {
     UnknownServerError
@@ -152,6 +152,9 @@ pub enum ErrorCode {
     InvalidVoterKey
     DuplicateVoter
     VoterNotFound
+    /// Kafka 4.0 (KIP-848): a consumer-protocol member subscribed with a regular expression the broker
+    /// can't parse.
+    InvalidRegularExpression
     /// A code newer than this list, or 0 (which is no error at all).
     Unknown { code: i16 }
 }
@@ -163,8 +166,9 @@ pub struct ErrorRow {
     pub name: str
 }
 
-/// Every error code of Kafka 3.9, in code order. `ErrorCode.of`, `code` and `name` all read it.
-pub const ERRORS: [ErrorRow; 127] = [
+/// Every error code of Kafka 3.9 and INVALID_REGULAR_EXPRESSION (128), in code order. `ErrorCode.of`,
+/// `code` and `name` all read it.
+pub const ERRORS: [ErrorRow; 128] = [
     ErrorRow { code: -1, kind: .UnknownServerError, name: "UNKNOWN_SERVER_ERROR" },
     ErrorRow { code: 1, kind: .OffsetOutOfRange, name: "OFFSET_OUT_OF_RANGE" },
     ErrorRow { code: 2, kind: .CorruptMessage, name: "CORRUPT_MESSAGE" },
@@ -292,6 +296,7 @@ pub const ERRORS: [ErrorRow; 127] = [
     ErrorRow { code: 125, kind: .InvalidVoterKey, name: "INVALID_VOTER_KEY" },
     ErrorRow { code: 126, kind: .DuplicateVoter, name: "DUPLICATE_VOTER" },
     ErrorRow { code: 127, kind: .VoterNotFound, name: "VOTER_NOT_FOUND" },
+    ErrorRow { code: 128, kind: .InvalidRegularExpression, name: "INVALID_REGULAR_EXPRESSION" },
 ]
 
 /// The error code for a response's `code`; `.Unknown` for 0 and for codes newer than the table.
@@ -379,7 +384,8 @@ pub fn ErrorCode.reaction(e: ErrorCode) -> Reaction {
             | .NewLeaderElected | .OffsetMovedToTieredStorage | .UnreleasedInstanceId | .UnsupportedAssignor
             | .MismatchedEndpointType | .UnsupportedEndpointType | .UnknownControllerId
             | .UnknownSubscriptionId | .TelemetryTooLarge | .InvalidRegistration | .InvalidRecordState
-            | .FencedStateEpoch | .InvalidVoterKey | .DuplicateVoter | .VoterNotFound | .Unknown { .. } => .Fail
+            | .FencedStateEpoch | .InvalidVoterKey | .DuplicateVoter | .VoterNotFound | .InvalidRegularExpression
+            | .Unknown { .. } => .Fail
     }
 }
 

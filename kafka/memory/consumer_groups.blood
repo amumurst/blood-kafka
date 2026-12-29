@@ -1,0 +1,763 @@
+/// The consumer group protocol (KIP-848) on the memory broker: ConsumerGroupHeartbeat and
+/// ConsumerGroupDescribe, with the assignment computed by the coordinator.
+///
+/// It models what a client has to get right, not the real coordinator's every detail:
+/// - Members join with epoch 0 and a member id of their own, and are fenced as on Kafka 4.0: an
+///   unknown member id is UNKNOWN_MEMBER_ID, an epoch that is neither the member's current nor its
+///   previous one (a lost response) is FENCED_MEMBER_EPOCH. Epoch -1 leaves; -2 parks a static
+///   member, whose partitions wait for its instance id until its session ends. A second live member
+///   with the same instance id is UNRELEASED_INSTANCE_ID.
+/// - Every change of members or subscriptions bumps the group epoch and computes a new target
+///   (`uniform`, sticky and balanced per topic, the default; or `range`). A member gives partitions
+///   back before anyone else gets them: the coordinator first sends it its assignment without them,
+///   and moves it to the new epoch once a heartbeat says it no longer owns them. A partition another
+///   member still holds is withheld until it is released. A member that doesn't give partitions back
+///   within its rebalance timeout is removed.
+/// - Ghost members (`MemoryControl.add_consumer_ghost`) give partitions back and take new ones at
+///   once.
+/// - Sessions time out as in the classic groups here: only while two or more real members are in the
+///   group, checked when another member is heard from.
+/// - Regular expressions: only literals, `.`, `*` after a literal or `.`, and `\` escapes; anything
+///   else is INVALID_REGULAR_EXPRESSION.
+/// - Commits from a consumer group need OffsetCommit v9 and the member's current epoch
+///   (STALE_MEMBER_EPOCH otherwise). Commits for partitions the member doesn't own are accepted, as a
+///   real broker does, but counted (`MemoryControl.foreign_commits`), so tests can check a client
+///   never makes them.
+namespace kafka
+
+/// The heartbeat interval consumer-protocol members are given (Kafka's
+/// `group.consumer.heartbeat.interval.ms` default).
+pub const MEMORY_CONSUMER_HEARTBEAT_MS: i32 = 5000
+/// The session timeout of consumer-protocol members, in milliseconds (Kafka's
+/// `group.consumer.session.timeout.ms` default).
+pub const MEMORY_CONSUMER_SESSION_MS: u64 = 45_000
+
+priv struct MemCMember {
+    member_id: str
+    instance_id: Option<str> = .None
+    rack_id: Option<str> = .None
+    client_id: str = ""
+    epoch: i32 = 0
+    previous_epoch: i32 = -1
+    topics: Vec<str> = []
+    regex: Option<str> = .None
+    assignor: Option<str> = .None
+    rebalance_timeout_ns: u64 = 0
+    /// What the coordinator lets the member own now: its current assignment.
+    owned: Vec<TopicPartition> = []
+    /// What the assignor wants it to own.
+    target: Vec<TopicPartition> = []
+    /// What the member last said it owns.
+    reported: Vec<TopicPartition> = []
+    /// The assignment last sent to it, `.None` before the first.
+    sent: Option<Vec<TopicPartition>> = .None
+    ghost: bool = false
+    seen_ns: u64 = 0
+    /// When the coordinator first asked it to give partitions back that it still holds; 0 if it holds
+    /// none it shouldn't.
+    revoking_since_ns: u64 = 0
+    /// A static member that left with `STATIC_LEAVE_EPOCH`: kept, partitions too, until its session ends
+    /// or its instance id joins again.
+    parked: bool = false
+}
+
+priv struct MemConsumerGroup {
+    group_id: str
+    /// Goes up with every change of members or subscriptions.
+    epoch: i32 = 0
+    members: Vec<MemCMember> = []
+    /// Commits from members for partitions they didn't own when they made them.
+    foreign_commits: u64 = 0
+    assignor: str = "uniform"
+}
+
+/// The members that are clients, not ghosts.
+priv fn MemConsumerGroup.real_count(g: MemConsumerGroup) -> u64 {
+    let n: u64 = 0
+    for m in g.members {
+        if !m.ghost {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn cg_take_cgroup(mut s: MemState, group_id: str) -> MemConsumerGroup {
+    s.consumer_groups.remove(group_id) ?? MemConsumerGroup { group_id: group_id.clone() }
+}
+
+priv fn cg_put_cgroup(mut s: MemState, move g: MemConsumerGroup) {
+    s.consumer_groups.insert(g.group_id.clone(), g)
+}
+
+/// Whether `group_id` is a consumer-protocol group (any member ever joined it with a heartbeat).
+priv fn cg_is_consumer_group(s: MemState, group_id: str) -> bool {
+    s.consumer_groups.contains(group_id)
+}
+
+priv fn cg_topic_name_of(s: MemState, id: [u8; 16]) -> Option<str> {
+    for t in s.topics {
+        if t.id == id {
+            return .Some(t.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn cg_topic_id_of(s: MemState, name: str) -> [u8; 16] {
+    for t in s.topics {
+        if t.name == name {
+            return t.id
+        }
+    }
+    kafka.protocol.NO_TOPIC_ID
+}
+
+/// Partitions by topic id as partitions by name; ids of unknown topics are left out.
+priv fn cg_by_name(s: MemState, ts: [kafka.protocol.TopicIdPartitions]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for t in ts {
+        let .Some(name) = cg_topic_name_of(s, t.topic_id) else { continue }
+        for p in t.partitions {
+            out.push(TopicPartition { topic: name.clone(), partition: p })
+        }
+    }
+    sort_partitions(mut out)
+    out
+}
+
+/// Partitions by name as partitions by topic id, one entry per topic, partitions in order.
+priv fn cg_by_id(s: MemState, tps: [TopicPartition]) -> Vec<kafka.protocol.TopicIdPartitions> {
+    let names: Vec<str> = []
+    for tp in tps {
+        if !names.contains(tp.topic) {
+            names.push(tp.topic.clone())
+        }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    let out: Vec<kafka.protocol.TopicIdPartitions> = []
+    for n in names {
+        let parts: Vec<i32> = []
+        for tp in tps {
+            if tp.topic == n {
+                parts.push(tp.partition)
+            }
+        }
+        parts.sort()
+        out.push(kafka.protocol.TopicIdPartitions { topic_id: cg_topic_id_of(s, n), partitions: parts })
+    }
+    out
+}
+
+priv fn sort_partitions(mut tps: Vec<TopicPartition>) {
+    tps.sort_by { a, b => a.topic.cmp(b.topic).then(a.partition.cmp(b.partition)) }
+}
+
+priv fn same_partitions(a: [TopicPartition], b: [TopicPartition]) -> bool {
+    a.len() == b.len() && a.all { x => b.any { y => y == x } }
+}
+
+priv fn intersects(a: [TopicPartition], b: [TopicPartition]) -> bool {
+    a.any { x => b.any { y => y == x } }
+}
+
+/// Whether `pattern` matches all of `text`: literals, `.`, `*` after either, and `\` escapes.
+priv fn regex_matches(pattern: str, text: str) -> bool {
+    match_from(pattern, 0, text, 0)
+}
+
+priv fn match_from(p: str, pi: u64, t: str, ti: u64) -> bool {
+    if pi >= p.len() {
+        return ti >= t.len()
+    }
+    let escaped = p.byte(pi) == 0x5c && pi + 1 < p.len()
+    let atom_end = if escaped { pi + 2 } else { pi + 1 }
+    let atom = if escaped { p.byte(pi + 1) } else { p.byte(pi) }
+    let any = !escaped && atom == 0x2e
+    let starred = atom_end < p.len() && p.byte(atom_end) == 0x2a
+    if starred {
+        if match_from(p, atom_end + 1, t, ti) {
+            return true
+        }
+        let i = ti
+        while i < t.len() && (any || t.byte(i) == atom) {
+            i += 1
+            if match_from(p, atom_end + 1, t, i) {
+                return true
+            }
+        }
+        return false
+    }
+    if ti < t.len() && (any || t.byte(ti) == atom) {
+        return match_from(p, atom_end, t, ti + 1)
+    }
+    false
+}
+
+/// Whether the memory broker understands `pattern` (see the namespace's comment).
+priv fn regex_supported(pattern: str) -> bool {
+    if pattern.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    let prev_atom = false
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == 0x5c {
+            if i + 1 >= pattern.len() {
+                return false
+            }
+            i += 2
+            prev_atom = true
+            continue
+        }
+        if b == 0x2a {
+            if !prev_atom {
+                return false
+            }
+            prev_atom = false
+            i += 1
+            continue
+        }
+        // + ? [ ] ( ) { } | ^ $
+        if b == 0x2b || b == 0x3f || b == 0x5b || b == 0x5d || b == 0x28 || b == 0x29 || b == 0x7b || b == 0x7d || b == 0x7c || b == 0x5e || b == 0x24 {
+            return false
+        }
+        prev_atom = true
+        i += 1
+    }
+    true
+}
+
+/// The topics a member is subscribed to now: its names that exist, and the topics its regex matches.
+priv fn cg_subscribed(s: MemState, m: MemCMember) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.topics {
+        let named = m.topics.contains(t.name)
+        let matched = match m.regex {
+            .Some(r) => !t.name.starts_with("__") && regex_matches(r, t.name)
+            .None => false
+        }
+        if named || matched {
+            out.push(t.name.clone())
+        }
+    }
+    out
+}
+
+/// Computes every member's target for the group's current epoch.
+priv fn cg_compute_targets(s: MemState, mut g: MemConsumerGroup) {
+    let assignor = for m in g.members {
+        if m.assignor is .Some(a) {
+            break a.clone()
+        }
+    } else { "uniform" }
+    g.assignor = assignor.clone()
+    let subs: Vec<Vec<str>> = [cg_subscribed(s, m) for m in g.members]
+    let order: Vec<u64> = [i for i in 0..g.members.len()]
+    order.sort_by { a, b => g.members[a].member_id.cmp(g.members[b].member_id) }
+    let targets: Vec<Vec<TopicPartition>> = [Vec.new() for _ in g.members]
+    for t in s.topics {
+        let subscribers: Vec<u64> = []
+        for i in order {
+            if subs[i].contains(t.name) {
+                subscribers.push(i)
+            }
+        }
+        if subscribers.is_empty() {
+            continue
+        }
+        let n = t.partitions.len()
+        let k = subscribers.len()
+        let quota: Vec<u64> = [n / k + (if j < n % k { 1 } else { 0 }) for j in 0..k]
+        let taken: Vec<bool> = [false for _ in 0..n]
+        if assignor == "uniform" {
+            // Sticky: each member keeps what it was meant to have, up to its share.
+            for j in 0..k {
+                let i = subscribers[j]
+                for tp in g.members[i].target {
+                    let p = tp.partition.to_u64()
+                    if tp.topic == t.name && p < n && !taken[p] && cg_count_of(targets[i], t.name) < quota[j] {
+                        taken[p] = true
+                        targets[i].push(tp.clone())
+                    }
+                }
+            }
+        }
+        let j: u64 = 0
+        for p in 0..n {
+            if taken[p] {
+                continue
+            }
+            while cg_count_of(targets[subscribers[j]], t.name) >= quota[j] {
+                j += 1
+            }
+            targets[subscribers[j]].push(TopicPartition { topic: t.name.clone(), partition: p.to_i32() })
+        }
+    }
+    let at: u64 = 0
+    for m in mut g.members {
+        let mine = std.mem.take(mut targets[at])
+        sort_partitions(mut mine)
+        m.target = mine
+        at += 1
+    }
+}
+
+/// How many of `tps` belong to `topic`.
+priv fn cg_count_of(tps: [TopicPartition], topic: str) -> u64 {
+    let n: u64 = 0
+    for tp in tps {
+        if tp.topic == topic {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A change of members or subscriptions: a new group epoch and new targets.
+priv fn cg_bump(s: MemState, mut g: MemConsumerGroup) {
+    g.epoch += 1
+    cg_compute_targets(s, mut g)
+}
+
+/// Whether a member other than `who` holds `tp` (the coordinator hasn't seen it give it back).
+priv fn held_by_other(g: MemConsumerGroup, who: str, tp: TopicPartition) -> bool {
+    for m in g.members {
+        if m.member_id != who && m.owned.contains(tp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Moves member `i` towards its target: partitions it must give back first, then the ones nobody else
+/// holds. Returns the assignment to send if it changed.
+priv fn reconcile(mut g: MemConsumerGroup, i: u64, now: u64) -> Option<Vec<TopicPartition>> {
+    let m = g.members[i]
+    let keep: Vec<TopicPartition> = []
+    let give_back: Vec<TopicPartition> = []
+    for tp in m.owned {
+        if m.target.contains(tp) { keep.push(tp.clone()) } else { give_back.push(tp.clone()) }
+    }
+    let still_holds = m.ghost == false && intersects(m.reported, give_back)
+    let who = m.member_id.clone()
+    if !give_back.is_empty() && still_holds {
+        // Unrevoked: the member is told what it keeps, and stays at its epoch until it lets go.
+        for x in mut g.members {
+            if x.member_id == who && x.revoking_since_ns == 0 {
+                x.revoking_since_ns = now
+            }
+        }
+        return g.send_if_changed(i, keep)
+    }
+    let added: Vec<TopicPartition> = []
+    for tp in g.members[i].target {
+        if !keep.contains(tp) && !held_by_other(g, who, tp) {
+            added.push(tp.clone())
+        }
+    }
+    let next = keep
+    for tp in move added {
+        next.push(tp)
+    }
+    sort_partitions(mut next)
+    let epoch = g.epoch
+    for x in mut g.members {
+        if x.member_id == who {
+            x.owned = next.clone()
+            x.revoking_since_ns = 0
+            if x.epoch != epoch {
+                x.previous_epoch = x.epoch
+                x.epoch = epoch
+            }
+        }
+    }
+    g.send_if_changed(i, next)
+}
+
+priv fn MemConsumerGroup.send_if_changed(mut g: MemConsumerGroup, i: u64, move a: Vec<TopicPartition>) -> Option<Vec<TopicPartition>> {
+    let changed = match g.members[i].sent {
+        .Some(prev) => !same_partitions(prev, a)
+        .None => true
+    }
+    if !changed {
+        return .None
+    }
+    let who = g.members[i].member_id.clone()
+    for x in mut g.members {
+        if x.member_id == who {
+            x.sent = .Some(a.clone())
+        }
+    }
+    .Some(a)
+}
+
+/// Ghosts give back and take partitions at once, as often as it takes for them to settle.
+priv fn settle_ghosts(mut g: MemConsumerGroup, now: u64) {
+    for i in 0..g.members.len() {
+        if g.members[i].ghost {
+            let _ = reconcile(mut g, i, now)
+        }
+    }
+}
+
+/// Removes members whose session or rebalance timeout ran out (see the namespace's comment). `heard`
+/// is the member being heard from now, which is alive.
+priv fn cg_expire_consumer_members(s: MemState, mut g: MemConsumerGroup, heard: str, now: u64) {
+    let several = g.real_count() >= 2
+    let session_ns = MEMORY_CONSUMER_SESSION_MS * 1_000_000
+    let before = g.members.len()
+    g.members.retain { m =>
+        let alive = m.ghost || m.member_id == heard || m.seen_ns + session_ns >= now
+        let session_ok = alive || (!several && !m.parked)
+        let revoke_ok = m.revoking_since_ns == 0 || m.rebalance_timeout_ns == 0 || m.revoking_since_ns + m.rebalance_timeout_ns >= now
+        session_ok && revoke_ok
+    }
+    if g.members.len() < before {
+        cg_bump(s, mut g)
+    }
+}
+
+/// The index of member `member_id`, if it is in the group.
+priv fn MemConsumerGroup.find(g: MemConsumerGroup, member_id: str) -> Option<u64> {
+    for i in 0..g.members.len() {
+        if g.members[i].member_id == member_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn heartbeat_error(code: kafka.protocol.ErrorCode, epoch: i32, message: str) -> kafka.protocol.ConsumerGroupHeartbeatResponse {
+    kafka.protocol.ConsumerGroupHeartbeatResponse { error: .Some(code), error_message: .Some(message.clone()), member_epoch: epoch, heartbeat_interval_ms: 0 }
+}
+
+/// Serves a ConsumerGroupHeartbeat. `err`, if set, is answered instead; a scripted FENCED_MEMBER_EPOCH
+/// or UNKNOWN_MEMBER_ID also makes the coordinator forget the member, so the state matches the answer.
+priv fn cg_consumer_heartbeat(mut s: MemState, req: kafka.protocol.ConsumerGroupHeartbeatRequest, client_id: str, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ConsumerGroupHeartbeatResponse {
+    let now = s.now_ns
+    let g = cg_take_cgroup(mut s, req.group_id)
+    if err is .Some(code) {
+        if code == .FencedMemberEpoch || code == .UnknownMemberId {
+            let before = g.members.len()
+            g.members.retain { m => m.member_id != req.member_id }
+            if g.members.len() < before {
+                cg_bump(s, mut g)
+                settle_ghosts(mut g, now)
+            }
+        }
+        cg_put_cgroup(mut s, g)
+        return heartbeat_error(code, -1, "scripted")
+    }
+    cg_expire_consumer_members(s, mut g, req.member_id, now)
+    let r = cg_consumer_heartbeat_in(s, mut g, req, client_id, now)
+    settle_ghosts(mut g, now)
+    cg_put_cgroup(mut s, g)
+    r
+}
+
+priv fn cg_consumer_heartbeat_in(s: MemState, mut g: MemConsumerGroup, req: kafka.protocol.ConsumerGroupHeartbeatRequest, client_id: str, now: u64) -> kafka.protocol.ConsumerGroupHeartbeatResponse {
+    if req.member_id == "" {
+        return heartbeat_error(.InvalidRequest, -1, "MemberId can't be empty.")
+    }
+    if req.subscribed_topic_regex is .Some(r) && !regex_supported(r) {
+        return heartbeat_error(.InvalidRegularExpression, -1, "the memory broker doesn't understand the regular expression $r")
+    }
+    if req.server_assignor is .Some(a) && a != "uniform" && a != "range" {
+        return heartbeat_error(.UnsupportedAssignor, -1, "no server assignor $a")
+    }
+    if req.member_epoch == kafka.protocol.LEAVE_EPOCH {
+        g.members.retain { m => m.member_id != req.member_id }
+        cg_bump(s, mut g)
+        return kafka.protocol.ConsumerGroupHeartbeatResponse { member_id: .Some(req.member_id.clone()), member_epoch: kafka.protocol.LEAVE_EPOCH, heartbeat_interval_ms: 0 }
+    }
+    if req.member_epoch == kafka.protocol.STATIC_LEAVE_EPOCH {
+        for m in mut g.members {
+            if m.member_id == req.member_id {
+                m.parked = true
+                m.seen_ns = now
+            }
+        }
+        return kafka.protocol.ConsumerGroupHeartbeatResponse { member_id: .Some(req.member_id.clone()), member_epoch: kafka.protocol.STATIC_LEAVE_EPOCH, heartbeat_interval_ms: 0 }
+    }
+    if req.member_epoch == kafka.protocol.JOIN_EPOCH {
+        let joined = cg_join_consumer(s, mut g, req, client_id, now)
+        if joined is .Some(refused) {
+            return refused
+        }
+    }
+    let .Some(i) = g.find(req.member_id) else {
+        return heartbeat_error(.UnknownMemberId, -1, "unknown member ${req.member_id}")
+    }
+    let reported: Vec<TopicPartition> = match req.topic_partitions {
+        .Some(ts) => cg_by_name(s, ts)
+        .None => g.members[i].reported.clone()
+    }
+    let m = g.members[i]
+    if req.member_epoch != kafka.protocol.JOIN_EPOCH && req.member_epoch != m.epoch {
+        // A lost response: the member is one epoch behind and owns nothing it shouldn't. Otherwise fenced.
+        let behind_ok = req.member_epoch == m.previous_epoch && reported.all { tp => m.owned.contains(tp) }
+        if !behind_ok {
+            return heartbeat_error(.FencedMemberEpoch, -1, "member epoch ${req.member_epoch} is not ${m.epoch}")
+        }
+    }
+    let resubscribed = req.member_epoch != kafka.protocol.JOIN_EPOCH && cg_update_subscription(s, mut g, i, req)
+    for x in mut g.members {
+        if x.member_id == req.member_id {
+            x.reported = reported.clone()
+            x.seen_ns = now
+        }
+    }
+    if resubscribed {
+        cg_bump(s, mut g)
+    }
+    let assignment = reconcile(mut g, i, now)
+    let mine = g.members[i]
+    kafka.protocol.ConsumerGroupHeartbeatResponse {
+        member_id: .Some(mine.member_id.clone()),
+        member_epoch: mine.epoch,
+        heartbeat_interval_ms: MEMORY_CONSUMER_HEARTBEAT_MS,
+        assignment: match assignment {
+            .Some(a) => .Some(cg_by_id(s, a))
+            .None => .None
+        },
+    }
+}
+
+/// A join (epoch 0): checks what a first heartbeat must carry, takes over a parked static member's
+/// place, or resets a member that rejoins after being fenced. `.Some` is the refusal to send.
+priv fn cg_join_consumer(s: MemState, mut g: MemConsumerGroup, req: kafka.protocol.ConsumerGroupHeartbeatRequest, client_id: str, now: u64) -> Option<kafka.protocol.ConsumerGroupHeartbeatResponse> {
+    if req.rebalance_timeout_ms < 0 {
+        return .Some(heartbeat_error(.InvalidRequest, -1, "RebalanceTimeoutMs must be provided in first request."))
+    }
+    let empty_owned = match req.topic_partitions {
+        .Some(ts) => ts.is_empty()
+        .None => false
+    }
+    if !empty_owned {
+        return .Some(heartbeat_error(.InvalidRequest, -1, "TopicPartitions must be empty when (re-)joining."))
+    }
+    if req.subscribed_topic_names.is_none() && req.subscribed_topic_regex.is_none() {
+        return .Some(heartbeat_error(.InvalidRequest, -1, "Either SubscribedTopicNames or SubscribedTopicRegex must be non-null when (re-)joining."))
+    }
+    let member = MemCMember {
+        member_id: req.member_id.clone(),
+        instance_id: req.instance_id.clone(),
+        rack_id: req.rack_id.clone(),
+        client_id: client_id.clone(),
+        topics: req.subscribed_topic_names.clone() ?? [],
+        regex: req.subscribed_topic_regex.clone(),
+        assignor: req.server_assignor.clone(),
+        rebalance_timeout_ns: req.rebalance_timeout_ms.to_u64() * 1_000_000,
+        seen_ns: now,
+    }
+    if req.instance_id is .Some(instance) {
+        let holder = for m in g.members {
+            if m.instance_id == .Some(instance.clone()) {
+                break Option<(str, bool)>.Some((m.member_id.clone(), m.parked))
+            }
+        } else { .None }
+        if holder is .Some((id, parked)) {
+            if !parked && id != req.member_id {
+                return .Some(heartbeat_error(.UnreleasedInstanceId, -1, "instance $instance is still held by member $id"))
+            }
+            // The static member comes back: under its new member id, with what it owned.
+            for m in mut g.members {
+                if m.member_id == id {
+                    m.member_id = req.member_id.clone()
+                    m.parked = false
+                    m.seen_ns = now
+                    m.sent = .None
+                    m.reported = []
+                    m.client_id = client_id.clone()
+                }
+            }
+            return .None
+        }
+    }
+    let before = g.members.len()
+    g.members.retain { m => m.member_id != req.member_id }
+    let _ = before
+    g.members.push(member)
+    cg_bump(s, mut g)
+    .None
+}
+
+/// Takes a changed subscription or assignor from a heartbeat. Returns whether anything changed.
+priv fn cg_update_subscription(s: MemState, mut g: MemConsumerGroup, i: u64, req: kafka.protocol.ConsumerGroupHeartbeatRequest) -> bool {
+    let _ = s
+    let m = g.members[i]
+    let names_changed = match req.subscribed_topic_names {
+        .Some(ns) => !(ns.len() == m.topics.len() && ns.all { n => m.topics.contains(n) })
+        .None => false
+    }
+    let regex_changed = req.subscribed_topic_regex.is_some() && req.subscribed_topic_regex != m.regex
+    let assignor_changed = req.server_assignor.is_some() && req.server_assignor != m.assignor
+    if !(names_changed || regex_changed || assignor_changed) {
+        return false
+    }
+    for x in mut g.members {
+        if x.member_id == req.member_id {
+            if req.subscribed_topic_names is .Some(ns) {
+                x.topics = ns.clone()
+            }
+            if req.subscribed_topic_regex.is_some() {
+                x.regex = req.subscribed_topic_regex.clone()
+            }
+            if req.server_assignor.is_some() {
+                x.assignor = req.server_assignor.clone()
+            }
+        }
+    }
+    true
+}
+
+/// The error an OffsetCommit or TxnOffsetCommit to consumer group `group_id` gets, if any. Commits for
+/// partitions the member doesn't own are counted, not refused. `version_ok`: an OffsetCommit of v9 or
+/// newer (or a TxnOffsetCommit, which has no such floor).
+priv fn cg_consumer_commit_error(mut s: MemState, group_id: str, member_id: str, epoch: i32, partitions: [TopicPartition], version_ok: bool) -> Option<kafka.protocol.ErrorCode> {
+    let g = cg_take_cgroup(mut s, group_id)
+    let code: Option<kafka.protocol.ErrorCode> = if epoch < 0 && member_id == "" && g.members.is_empty() {
+        .None
+    } else if g.find(member_id) is .Some(i) {
+        let m = g.members[i]
+        if !version_ok {
+            .Some(.UnsupportedVersion)
+        } else if epoch != m.epoch {
+            .Some(.StaleMemberEpoch)
+        } else {
+            if !(partitions.all { tp => m.owned.contains(tp) }) {
+                g.foreign_commits += 1
+            }
+            .None
+        }
+    } else {
+        .Some(.UnknownMemberId)
+    }
+    cg_put_cgroup(mut s, g)
+    code
+}
+
+/// The partitions of an offset commit's topics.
+priv fn commit_partitions(topics: [kafka.protocol.OffsetCommitTopic]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for t in topics {
+        for p in t.partitions {
+            out.push(TopicPartition { topic: t.topic.clone(), partition: p.partition })
+        }
+    }
+    out
+}
+
+/// Serves a ConsumerGroupDescribe.
+priv fn cg_describe_consumer_groups(s: MemState, req: kafka.protocol.ConsumerGroupDescribeRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DescribedConsumerGroup> {
+    let out: Vec<kafka.protocol.DescribedConsumerGroup> = []
+    for id in req.group_ids {
+        let found = s.consumer_groups.lookup(id)
+        let .Some(g) = found else {
+            out.push(kafka.protocol.DescribedConsumerGroup { error: .Some(err ?? .GroupIdNotFound), error_message: .Some("Group $id is not a consumer group."), group_id: id.clone(), group_state: "Dead", group_epoch: -1, assignment_epoch: -1, assignor_name: "", members: [] })
+            continue
+        }
+        if err.is_some() {
+            out.push(kafka.protocol.DescribedConsumerGroup { error: err, group_id: id.clone(), group_state: "", group_epoch: -1, assignment_epoch: -1, assignor_name: "", members: [] })
+            continue
+        }
+        let members: Vec<kafka.protocol.DescribedConsumerMember> = []
+        let settled = true
+        for m in g.members {
+            if m.epoch != g.epoch || !same_partitions(m.owned, m.target) {
+                settled = false
+            }
+            members.push(kafka.protocol.DescribedConsumerMember {
+                member_id: m.member_id.clone(), instance_id: m.instance_id.clone(), rack_id: m.rack_id.clone(), member_epoch: m.epoch,
+                client_id: m.client_id.clone(), client_host: "/memory", subscribed_topic_names: m.topics.clone(), subscribed_topic_regex: m.regex.clone(),
+                assignment: cg_described(s, m.owned), target_assignment: cg_described(s, m.target), member_type: 1,
+            })
+        }
+        let state = if g.members.is_empty() { "Empty" } else if settled { "Stable" } else { "Reconciling" }
+        out.push(kafka.protocol.DescribedConsumerGroup { group_id: id.clone(), group_state: state, group_epoch: g.epoch, assignment_epoch: g.epoch, assignor_name: g.assignor.clone(), members })
+    }
+    out
+}
+
+priv fn cg_described(s: MemState, tps: [TopicPartition]) -> Vec<kafka.protocol.DescribedTopicPartitions> {
+    let out: Vec<kafka.protocol.DescribedTopicPartitions> = []
+    for t in cg_by_id(s, tps) {
+        out.push(kafka.protocol.DescribedTopicPartitions { topic_id: t.topic_id, topic: cg_topic_name_of(s, t.topic_id) ?? "", partitions: t.partitions.clone() })
+    }
+    out
+}
+
+/// A ghost member of consumer group `group_id` (see `MemoryControl.add_consumer_ghost`).
+priv fn cg_add_consumer_ghost(mut s: MemState, group_id: str, member_id: str, topics: Vec<str>) {
+    let now = s.now_ns
+    let g = cg_take_cgroup(mut s, group_id)
+    g.members.retain { m => m.member_id != member_id }
+    g.members.push(MemCMember { member_id: member_id.clone(), topics: topics.clone(), ghost: true, seen_ns: now })
+    cg_bump(s, mut g)
+    settle_ghosts(mut g, now)
+    cg_put_cgroup(mut s, g)
+}
+
+/// Removes a member of a consumer group, as its leaving would; returns whether there was one.
+priv fn cg_remove_consumer_member(mut s: MemState, group_id: str, member_id: str) -> bool {
+    if !cg_is_consumer_group(s, group_id) {
+        return false
+    }
+    let now = s.now_ns
+    let g = cg_take_cgroup(mut s, group_id)
+    let before = g.members.len()
+    g.members.retain { m => m.member_id != member_id }
+    let removed = g.members.len() < before
+    if removed {
+        cg_bump(s, mut g)
+        settle_ghosts(mut g, now)
+    }
+    cg_put_cgroup(mut s, g)
+    removed
+}
+
+/// Removes every real member of a consumer group, as if their sessions timed out.
+priv fn cg_expire_consumer_group(mut s: MemState, group_id: str) {
+    if !cg_is_consumer_group(s, group_id) {
+        return
+    }
+    let now = s.now_ns
+    let g = cg_take_cgroup(mut s, group_id)
+    g.members.retain { m => m.ghost }
+    cg_bump(s, mut g)
+    settle_ghosts(mut g, now)
+    cg_put_cgroup(mut s, g)
+}
+
+/// What the coordinator lets member `member_id` own now (its current assignment), or `.None` if the
+/// group isn't a consumer group.
+priv fn cg_consumer_assignment(s: MemState, group_id: str, member_id: str) -> Option<Vec<TopicPartition>> {
+    let .Some(g) = s.consumer_groups.lookup(group_id) else { return .None }
+    for m in g.members {
+        if m.member_id == member_id {
+            return .Some(m.owned.clone())
+        }
+    }
+    .Some([])
+}
+
+/// A consumer group member's epoch, -1 if there is no such member.
+priv fn cg_consumer_member_epoch(s: MemState, group_id: str, member_id: str) -> i32 {
+    let .Some(g) = s.consumer_groups.lookup(group_id) else { return -1 }
+    for m in g.members {
+        if m.member_id == member_id {
+            return m.epoch
+        }
+    }
+    -1
+}
+
+/// `MemoryControl.foreign_commits`.
+priv fn cg_foreign_commit_count(s: MemState, group_id: str) -> u64 {
+    match s.consumer_groups.lookup(group_id) {
+        .Some(g) => g.foreign_commits
+        .None => 0
+    }
+}

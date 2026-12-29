@@ -63,13 +63,16 @@ pub struct GroupConfig {
     /// `max.poll.records`: the most records one lease holds; the rest wait in the consumer for the next
     /// `poll`.
     pub max_poll_records: RecordCount = MAX_POLL_RECORDS
+    /// `group.protocol`: the classic protocol, or the consumer group protocol of Kafka 4.0 (KIP-848),
+    /// whose coordinator computes the assignment (see `GroupProtocol`).
+    pub protocol: GroupProtocol = .Classic
 }
 
 /// Fails if `g` can't work: an empty group id or static instance id, or timings that contradict each
 /// other.
 priv fn check_group(g: GroupConfig) fails { ClientError } {
     require_id(g.group_id, "GroupConfig.group_id")?
-    if g.topics.is_empty() && g.pattern.is_none() {
+    if g.topics.is_empty() && g.pattern.is_none() && !subscribes_by_regex(g.protocol) {
         fail config_error("GroupConfig.topics must name at least one topic, or GroupConfig.pattern be set.")
     }
     if !g.topics.is_empty() && g.pattern.is_some() {
@@ -95,6 +98,7 @@ priv fn check_group(g: GroupConfig) fails { ClientError } {
     if !shorter(g.heartbeat_interval, g.session_timeout) {
         fail config_error("GroupConfig.heartbeat_interval (${show_duration(g.heartbeat_interval)}) must be shorter than session_timeout (${show_duration(g.session_timeout)}), or the coordinator removes the member between heartbeats.")
     }
+    check_protocol(g)?
     if g.rebalance_timeout.ns <= 0 {
         fail config_error("GroupConfig.rebalance_timeout must be positive.")
     }
@@ -166,6 +170,8 @@ priv struct Liveness {
     coordinator: Option<kafka.protocol.NodeId> = .None
     interval_ns: u64
     last_heartbeat_ns: u64 = 0
+    /// The consumer group protocol's state (kafka/client/consumer_group.blood); inactive for the classic one.
+    consumer: ConsumerMember = ConsumerMember {}
 }
 
 /// Where this consumer stands in its group.
@@ -281,7 +287,7 @@ pub linear struct GroupConsumer {
 /// the group configuration can't work (see `GroupConfig`).
 pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { ClientError } {
     check_group(group)?
-    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval) }
+    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval), consumer: consumer_member_for(group) }
     let consumer = Consumer.new(group.consumer.clone())
     let subscribed = group.topics.clone()
     GroupConsumer { group, consumer, live, subscribed }
@@ -545,6 +551,18 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer) -> Commit needs { Kaf
             }
         }
         let .Some(error) = outcome else { break }
+        // The consumer protocol: a heartbeat response was lost, so the member's epoch moved on. Learn it
+        // and commit again; the partitions are still this member's (the coordinator moves a member to
+        // a new epoch only once it gave back what it had to).
+        if error == .StaleMemberEpoch && g.live.consumer.active && attempt < Kafka.settings().retries {
+            consumer_refresh_epoch(mut g.live)?
+            if !g.live.member.has_generation() {
+                return .Rebalancing
+            }
+            req.generation_id = g.live.member.generation()
+            attempt += 1
+            continue
+        }
         // Rejoin codes refuse the commit; a moved or loading coordinator only delays it.
         if g.lost_membership(error) {
             return .Rebalancing
@@ -656,6 +674,9 @@ pub fn Lease.keep_alive(mut l: Lease) -> Membership needs { Kafka } fails { Clie
 
 /// Heartbeats if due. Connection errors forget the coordinator and fail; the next call finds it again.
 priv fn Liveness.beat(mut lv: Liveness) -> Membership needs { Kafka } fails { ClientError } {
+    if lv.consumer.active {
+        return consumer_beat(mut lv)?
+    }
     let .Joined { id, generation } = lv.member else { return .Rebalancing }
     let member_id = id.clone()
     let generation_id = generation
@@ -705,6 +726,9 @@ priv fn Liveness.coordinator_node(mut lv: Liveness) -> kafka.protocol.NodeId nee
 
 /// Heartbeats when due and rejoins if needed, reporting a rejoin as a `Rebalance`.
 priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs { Kafka } fails { ClientError } {
+    if g.live.consumer.active {
+        return consumer_ensure_member(mut g)?
+    }
     g.match_pattern()?
     if g.live.member is .Joined { .. } {
         let _ = g.live.beat()?
@@ -862,6 +886,9 @@ priv fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) ->
 /// LeaveGroup if the coordinator knows this member (also mid-join), unless this is a static member:
 /// those keep their partitions through restarts.
 priv fn GroupConsumer.leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+    if g.live.consumer.active {
+        return consumer_leave(mut g)?
+    }
     if g.live.member.id() == "" || g.group.membership is .Static { .. } {
         return
     }
@@ -903,14 +930,19 @@ priv fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.Erro
 
 /// Takes in what a lease's heartbeats learned while the consumer was lent out.
 priv fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
-    let Liveness { member, coordinator, last_heartbeat_ns, .. } = from
+    let Liveness { member, coordinator, last_heartbeat_ns, interval_ns, consumer, .. } = from
     if last_heartbeat_ns > lv.last_heartbeat_ns {
         lv.last_heartbeat_ns = last_heartbeat_ns
     }
     if coordinator.is_none() {
         lv.coordinator = .None
     }
-    if member.rank() > lv.member.rank() {
+    if consumer.beats > lv.consumer.beats {
+        // The consumer protocol: the copy that heard from the coordinator last knows the epoch.
+        lv.member = member
+        lv.consumer = consumer
+        lv.interval_ns = interval_ns
+    } else if member.rank() > lv.member.rank() {
         lv.member = member
     }
 }
@@ -1243,4 +1275,10 @@ priv fn GroupConsumer.subscription_for(g: GroupConsumer, assignor: Assignor) -> 
         .CooperativeSticky => .Some(kafka.protocol.encode_cooperative_user_data(g.assigned_generation))
     }
     kafka.protocol.Subscription { topics: g.subscribed.clone(), user_data, owned_partitions: owned, generation_id: generation, rack_id: rack }
+}
+
+/// `GroupConsumer.fetch_committed`, for kafka/client/consumer_group.blood (a priv method stays in its
+/// file).
+priv fn fetch_committed_of(mut g: GroupConsumer, fetch: [kafka.protocol.OffsetFetchTopic]) -> kafka.protocol.OffsetFetchResponse needs { Kafka } fails { ClientError } {
+    g.fetch_committed(fetch)?
 }

@@ -166,6 +166,14 @@ pub service MemoryControl {
     /// DeleteAcls answer SECURITY_DISABLED, as on a broker without `authorizer.class.name`. The memory
     /// broker's authorizer stores ACLs but enforces none.
     fn set_authorizer(on: bool);
+    /// A member of a consumer-protocol group that only exists to be assigned partitions: it gives
+    /// partitions back and takes new ones at once. Bumps the group epoch.
+    fn add_consumer_ghost(group_id: str, member_id: str, topics: Vec<str>);
+    /// A consumer-protocol member's epoch, or -1 if the group has no such member.
+    fn member_epoch(group_id: str, member_id: str) -> i32;
+    /// How many commits to a consumer-protocol group named partitions the committing member didn't own
+    /// at that point. A real broker takes them too; a correct client never sends one.
+    fn foreign_commits(group_id: str) -> u64;
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -350,6 +358,8 @@ priv struct MemResponse {
 priv struct MemState {
     topics: Vec<MemTopic> = []
     groups: Map<str, MemGroup> = Map.new()
+    /// Consumer-protocol (KIP-848) groups, in kafka/memory/consumer_groups.blood.
+    consumer_groups: Map<str, MemConsumerGroup> = Map.new()
     txns: Map<str, MemTxn> = Map.new()
     faults: Vec<MemFault> = []
     responses: Vec<MemResponse> = []
@@ -541,6 +551,7 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn expire_members(group_id: str) {
         state.with_mutex { s =>
+            cg_expire_consumer_group(mut s, group_id)
             let g = s.take_group(group_id)
             g.members.retain { m => m.ghost }
             g.rebalancing = true
@@ -550,6 +561,9 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn remove_member(group_id: str, member_id: str) {
         state.with_mutex { s =>
+            if cg_remove_consumer_member(mut s, group_id, member_id) {
+                return
+            }
             let g = s.take_group(group_id)
             g.members.retain { m => m.member_id != member_id }
             if !g.members.is_empty() {
@@ -576,6 +590,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
     }
 
     fn assignment_of(group_id: str, member_id: str) -> Vec<TopicPartition> {
+        let consumer = state.with_mutex { s => cg_consumer_assignment(s, group_id, member_id) }
+        if consumer is .Some(owned) {
+            return owned
+        }
         let raw = state.with_mutex { s =>
             let g = s.take_group(group_id)
             let found = for m in g.members {
@@ -600,6 +618,9 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn generation(group_id: str) -> i32 {
         state.with_mutex { s =>
+            if s.consumer_groups.lookup(group_id) is .Some(cg) {
+                return cg.epoch
+            }
             let g = s.take_group(group_id)
             let generation = g.generation
             s.put_group(g)
@@ -752,6 +773,18 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn fetches_from(node: kafka.protocol.NodeId) -> u64 {
         state.with_mutex { s => s.fetches.lookup(node) ?? 0 }
+    }
+
+    fn add_consumer_ghost(group_id: str, member_id: str, topics: Vec<str>) {
+        state.with_mutex { s => cg_add_consumer_ghost(mut s, group_id, member_id, topics) }
+    }
+
+    fn member_epoch(group_id: str, member_id: str) -> i32 {
+        state.with_mutex { s => cg_consumer_member_epoch(s, group_id, member_id) }
+    }
+
+    fn foreign_commits(group_id: str) -> u64 {
+        state.with_mutex { s => cg_foreign_commit_count(s, group_id) }
     }
 }
 
@@ -1159,7 +1192,9 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
     if key == kafka.protocol.JOIN_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.JoinGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_join_group_request(mut d, v)?
-        let code = s.coordinator_error(node, req.group_id, err)
+        let routed = s.coordinator_error(node, req.group_id, err)
+        // A group the consumer protocol runs: mixing protocols in one group isn't modelled here.
+        let code = if routed.is_none() && s.consumer_groups.lookup(req.group_id) is .Some(cg) && !cg.members.is_empty() { Option<kafka.protocol.ErrorCode>.Some(.InconsistentGroupProtocol) } else { routed }
         let r = s.join(req, code)
         if r.error.is_none() {
             let g = s.take_group(req.group_id)
@@ -1208,7 +1243,7 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
         let .Some(v) = h.version<kafka.protocol.OffsetCommitApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_offset_commit_request(mut d, v)?
         let code = s.coordinator_error(node, req.group_id, err)
-        return .Reply { frame: kafka.protocol.encode_offset_commit_response(v, id, s.commit(req, code)) }
+        return .Reply { frame: kafka.protocol.encode_offset_commit_response(v, id, s.commit(req, code, v.number)) }
     }
     if key == kafka.protocol.OFFSET_FETCH.key {
         let .Some(v) = h.version<kafka.protocol.OffsetFetchApi>(s.offered) else { return .Drop }
@@ -1332,6 +1367,20 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
         let filters = kafka.protocol.decode_delete_acls_request(mut d, v)?
         return .Reply { frame: kafka.protocol.encode_delete_acls_response(v, id, mem_delete_acls(mut s, filters, err)) }
     }
+    if key == kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key {
+        let .Some(v) = h.version<kafka.protocol.ConsumerGroupHeartbeatApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_consumer_group_heartbeat_request(mut d, v)?
+        let routed = s.coordinator_error(node, req.group_id, err)
+        let classic = s.groups.lookup(req.group_id) is .Some(cg) && cg.real_members() > 0
+        let code = if routed.is_none() && classic { Option<kafka.protocol.ErrorCode>.Some(.InconsistentGroupProtocol) } else { routed }
+        let r = cg_consumer_heartbeat(mut s, req, h.client_id ?? "", code)
+        return .Reply { frame: kafka.protocol.encode_consumer_group_heartbeat_response(v, id, r) }
+    }
+    if key == kafka.protocol.CONSUMER_GROUP_DESCRIBE.key {
+        let .Some(v) = h.version<kafka.protocol.ConsumerGroupDescribeApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_consumer_group_describe_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_consumer_group_describe_response(v, id, cg_describe_consumer_groups(s, req, err)) }
+    }
     // Not implemented here (SASL, other admin requests): close, as for anything unparseable.
     .Drop
 }
@@ -1348,6 +1397,7 @@ pub fn memory_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.DESCRIBE_CONFIGS, kafka.protocol.INCREMENTAL_ALTER_CONFIGS, kafka.protocol.LIST_GROUPS,
         kafka.protocol.DESCRIBE_GROUPS, kafka.protocol.DELETE_GROUPS, kafka.protocol.OFFSET_DELETE,
         kafka.protocol.DESCRIBE_ACLS, kafka.protocol.CREATE_ACLS, kafka.protocol.DELETE_ACLS,
+        kafka.protocol.CONSUMER_GROUP_HEARTBEAT, kafka.protocol.CONSUMER_GROUP_DESCRIBE,
     ]
     [kafka.protocol.ApiVersionRange { key: a.key, min: a.min, max: a.max } for a in served]
 }
@@ -1358,7 +1408,8 @@ pub fn memory_versions() -> Vec<kafka.protocol.ApiVersionRange> {
 pub fn oldest_versions() -> Vec<kafka.protocol.ApiVersionRange> {
     let out: Vec<kafka.protocol.ApiVersionRange> = []
     for r in memory_versions() {
-        if r.key == kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key || r.key == kafka.protocol.OFFSET_DELETE.key {
+        // Newer than Kafka 2.1: IncrementalAlterConfigs (2.3), OffsetDelete (2.4), and the consumer group protocol's APIs (4.0).
+        if r.key == kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key || r.key == kafka.protocol.OFFSET_DELETE.key || r.key == kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key || r.key == kafka.protocol.CONSUMER_GROUP_DESCRIBE.key {
             continue
         }
         let top = if r.key == kafka.protocol.API_VERSIONS.key { 2 } else { r.min }
@@ -1719,9 +1770,11 @@ priv fn MemState.membership_error(mut s: MemState, group_id: str, member_id: str
 
 /// Commits from the current generation are accepted even while a rebalance is pending, as on a real
 /// broker; a member outside the generation is refused. Generation -1 is a simple (non-member) commit.
-priv fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.PartitionError> {
+priv fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest, err: Option<kafka.protocol.ErrorCode>, version: i16) -> Vec<kafka.protocol.PartitionError> {
     let code: Option<kafka.protocol.ErrorCode> = if err.is_some() {
         err
+    } else if cg_is_consumer_group(s, req.group_id) {
+        cg_consumer_commit_error(mut s, req.group_id, req.member_id, req.generation_id, commit_partitions(req.topics), version >= 9)
     } else if req.generation_id < 0 {
         // A simple commit (an admin client, a consumer outside the group) only goes into a group without
         // real members, as Kafka checks it.
@@ -2236,7 +2289,7 @@ priv fn MemState.txn_offset_commit(mut s: MemState, req: kafka.protocol.TxnOffse
                 code = .Some(.InvalidTxnState)
             }
             if code.is_none() && req.generation_id >= 0 {
-                code = s.membership_error(req.group_id, req.member_id, req.generation_id, false)
+                code = if cg_is_consumer_group(s, req.group_id) { cg_consumer_commit_error(mut s, req.group_id, req.member_id, req.generation_id, commit_partitions(req.topics), true) } else { s.membership_error(req.group_id, req.member_id, req.generation_id, false) }
             }
             if code.is_none() {
                 for topic in req.topics {

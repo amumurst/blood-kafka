@@ -104,6 +104,8 @@ pub fn kafka_3_9_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 2 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key, min: 0, max: 1 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.OFFSET_DELETE.key, min: 0, max: 0 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key, min: 0, max: 0 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CONSUMER_GROUP_DESCRIBE.key, min: 0, max: 0 },
     ]
 }
 
@@ -139,5 +141,7 @@ pub fn kafka_4_0_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 2 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key, min: 0, max: 1 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.OFFSET_DELETE.key, min: 0, max: 0 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CONSUMER_GROUP_DESCRIBE.key, min: 0, max: 1 },
     ]
 }

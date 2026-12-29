@@ -11,6 +11,10 @@ pub const LEAVE_EPOCH: i32 = -1
 /// so a restart with the same instance id gets it back.
 pub const STATIC_LEAVE_EPOCH: i32 = -2
 
+/// What needs ConsumerGroupHeartbeat v1, as errors name it: a broker older than Kafka 4.0 fails with
+/// this instead of a silent classic member.
+pub const CONSUMER_PROTOCOL: Feature<ConsumerGroupHeartbeatApi> = Feature { from: 1, name: "the consumer group protocol (GroupProtocol.Consumer, KIP-848, Kafka 4.0 or newer)" }
+
 /// Partitions of one topic, by topic id.
 pub struct TopicIdPartitions {
     pub topic_id: [u8; 16]

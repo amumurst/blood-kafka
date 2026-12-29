@@ -12,9 +12,9 @@ test "error codes map to names and retry classes" {
     assert ErrorCode.of(16).needs_coordinator_refresh()
 }
 
-test "every code of Kafka 3.9 round-trips, and codes outside it are unknown" {
+test "every code of Kafka 3.9 and INVALID_REGULAR_EXPRESSION round-trip, and codes outside them are unknown" {
     let known: u64 = 0
-    for n in 0..=128u64 {
+    for n in 0..=129u64 {
         let code = n.to_i16() - 1
         let kind = ErrorCode.of(code)
         if kind is .Unknown { .. } {
@@ -26,14 +26,15 @@ test "every code of Kafka 3.9 round-trips, and codes outside it are unknown" {
         assert kind.code() == code
         assert kind.name() != "ERROR_$code"
     }
-    assert known == 127
-    assert ErrorCode.of(128) == .Unknown { code: 128 }
-    assert ErrorCode.of(128).reaction() == .Fail
+    assert known == 128
+    assert ErrorCode.of(129) == .Unknown { code: 129 }
+    assert ErrorCode.of(129).reaction() == .Fail
+    assert ErrorCode.InvalidRegularExpression.reaction() == .Fail
 }
 
 test "each code lands in one reaction, as in the Java client" {
     let counts: Map<str, u64> = Map.new()
-    for n in 0..=128u64 {
+    for n in 0..=129u64 {
         let r = ErrorCode.of(n.to_i16() - 1).reaction()
         let key = std.text.show(r)
         let seen = (counts.lookup(key) ?? 0) + 1
@@ -45,8 +46,8 @@ test "each code lands in one reaction, as in the Java client" {
     assert counts.lookup("Reaction.Rejoin") == .Some(5)
     assert counts.lookup("Reaction.Fence") == .Some(3)
     assert counts.lookup("Reaction.Abort") == .Some(5)
-    // 81 codes, plus 0 and 99, which are unknown.
-    assert counts.lookup("Reaction.Fail") == .Some(83)
+    // 82 codes, plus 0 and 99, which are unknown.
+    assert counts.lookup("Reaction.Fail") == .Some(84)
 
     assert ErrorCode.CoordinatorLoadInProgress.reaction() == .Retry
     assert ErrorCode.NetworkException.reaction() == .RefreshMetadata

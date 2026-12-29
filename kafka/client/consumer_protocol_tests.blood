@@ -1,0 +1,63 @@
+namespace kafka
+
+// GroupConsumer with the consumer group protocol (KIP-848) against the memory broker: joining,
+// incremental hand-overs with commit before revoke, fencing, static members, regular expressions,
+// a broker without the protocol, and describing the group.
+
+fn kip848_config(group_id: str) -> GroupConfig {
+    GroupConfig { group_id: group_id.clone(), topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) }, protocol: .Consumer(ConsumerProtocol {}) }
+}
+
+/// The partitions of `t` a member owns, as numbers, in order.
+fn kip848_owned(g: GroupConsumer) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for p in g.assignment() {
+        out.push(p.partition)
+    }
+    out.sort()
+    out
+}
+
+/// Polls and commits everything; returns the values and the rebalance, if the poll reported one.
+fn kip848_take(mut g: GroupConsumer) -> (Vec<str>, Option<Rebalance>) needs { Kafka } fails { ClientError } {
+    let lease = g.poll()?
+    let out: Vec<str> = []
+    for i in 0..lease.len() {
+        out.push(text(lease.records[i].value))
+    }
+    let r = lease.rebalance.clone()
+    let _ = g.commit(lease.done())?
+    (out, r)
+}
+
+fn partition_numbers(tps: [TopicPartition]) -> Vec<i32> {
+    let out = [tp.partition for tp in tps]
+    out.sort()
+    out
+}
+
+test "consumer protocol: one member joins, gets every partition, and commits with its member epoch" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 3)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(1, "b"), memory_record(2, "c")])?
+            let g = GroupConsumer.new(kip848_config("g"))?
+            defer g.close()
+            let (got, r) = kip848_take(mut g)?
+            assert got.len() == 3
+            let joined = r ?? Rebalance { revoked: [], assigned: [], lost: true }
+            assert partition_numbers(joined.assigned) == [0, 1, 2]
+            assert joined.revoked.is_empty() && !joined.lost
+            assert kip848_owned(g) == [0, 1, 2]
+            assert g.member_id().len() == 32
+            assert g.generation_id() == MemoryControl.member_epoch("g", g.member_id())
+            assert g.generation_id() >= 1
+            for p in 0..3i32 {
+                assert MemoryControl.committed("g", "t", p) == 1
+            }
+            assert MemoryControl.version_used(kafka.protocol.OFFSET_COMMIT.key) == 9
+            assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 0
+            assert MemoryControl.foreign_commits("g") == 0
+        }
+    }
+}

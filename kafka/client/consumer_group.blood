@@ -1,0 +1,674 @@
+/// The consumer group protocol (KIP-848, Kafka 4.0) for `GroupConsumer`: one heartbeat request,
+/// ConsumerGroupHeartbeat, joins, stays alive and leaves, and the coordinator computes the
+/// assignment and hands it out incrementally in heartbeat responses.
+///
+/// The leases and their guarantees are the same as with the classic protocol, because an assignment
+/// is taken over only in `poll`, never while a lease is out:
+/// - A heartbeat from `Lease.keep_alive` or `tick` only stores what the coordinator sent; if it takes
+///   partitions away, the heartbeat answers `.Rebalancing`, and the coordinator waits (up to the
+///   rebalance timeout) for the member to give them back.
+/// - The next `poll` commits the accepted progress first if any of it is for a partition being given
+///   back (commit before revoke), drops the partition with its fetched records and accepted offsets,
+///   so nothing of it can be committed afterwards, starts the new partitions at their committed
+///   offsets, and tells the coordinator at once.
+/// - A member the coordinator fenced (FENCED_MEMBER_EPOCH, UNKNOWN_MEMBER_ID) loses its partitions
+///   without committing, as with the classic protocol, and rejoins with the same member id.
+namespace kafka
+
+/// Which group protocol a `GroupConsumer` speaks (Java's `group.protocol`).
+pub enum GroupProtocol {
+    /// JoinGroup, SyncGroup and Heartbeat, with the assignment computed by the group's leader (range)
+    /// and eager rebalancing. Java's `group.protocol=classic`. Works with every broker from Kafka 2.1.
+    Classic
+    /// ConsumerGroupHeartbeat (KIP-848): the coordinator computes the assignment and moves partitions
+    /// one at a time, so members keep the others through a rebalance. Java's `group.protocol=consumer`.
+    /// Needs Kafka 4.0 or newer: an older broker fails the first `poll` with `ClientError.Unsupported`
+    /// naming the protocol. `GroupConfig.session_timeout` and `heartbeat_interval` don't apply (the
+    /// broker's `group.consumer.session.timeout.ms` and `group.consumer.heartbeat.interval.ms` do).
+    Consumer { settings: ConsumerProtocol }
+}
+
+/// Settings of the consumer group protocol.
+pub struct ConsumerProtocol {
+    /// `group.remote.assignor`: which of the broker's assignors computes the assignment.
+    pub assignor: ServerAssignor = .BrokerDefault
+    /// Subscribes to the topics the broker matches with this regular expression, instead of
+    /// `GroupConfig.topics` (which must then be empty). Java's `subscribe(SubscriptionPattern)`. The
+    /// broker evaluates it (RE2/J syntax), so topics created later join the subscription.
+    pub regex: Option<TopicRegex> = .None
+}
+
+/// A broker-side assignor (`group.remote.assignor`).
+@derive(Eq)
+pub enum ServerAssignor {
+    /// The broker's `group.consumer.assignors` default (`uniform` on Kafka 4.0).
+    BrokerDefault
+    /// `uniform`: spreads partitions evenly over the members and moves as few as it can.
+    Uniform
+    /// `range`: each member gets a range of each topic's partitions, as the classic range assignor.
+    Range
+    /// An assignor plugged into the broker under this name.
+    Named { name: str }
+}
+
+/// The name the heartbeat carries, `.None` for the broker's default.
+priv fn ServerAssignor.wire(a: ServerAssignor) -> Option<str> {
+    match a {
+        .BrokerDefault => .None
+        .Uniform => .Some("uniform")
+        .Range => .Some("range")
+        .Named { name } => .Some(name.clone())
+    }
+}
+
+/// A regular expression for the broker to match topic names with (KIP-848 regex subscriptions, RE2/J
+/// syntax). The client doesn't evaluate it; a broker that can't parse it fails the join with
+/// INVALID_REGULAR_EXPRESSION.
+pub struct TopicRegex {
+    priv pattern: str
+}
+
+/// A regular expression subscription. Fails for an empty pattern.
+pub fn TopicRegex.new(pattern: str) -> TopicRegex fails { ClientError } {
+    require_id(pattern, "A TopicRegex pattern")?
+    TopicRegex { pattern: pattern.clone() }
+}
+
+/// The pattern, as the broker gets it.
+pub fn TopicRegex.pattern(r: TopicRegex) -> str {
+    r.pattern.clone()
+}
+
+/// Whether `p` subscribes by regular expression.
+priv fn subscribes_by_regex(p: GroupProtocol) -> bool {
+    p is .Consumer { settings } && settings.regex.is_some()
+}
+
+/// The consumer protocol's half of `check_group`.
+priv fn check_protocol(g: GroupConfig) fails { ClientError } {
+    if subscribes_by_regex(g.protocol) && !g.topics.is_empty() {
+        fail config_error("GroupConfig.topics must be empty when ConsumerProtocol.regex subscribes by regular expression.")
+    }
+    if g.protocol is .Consumer { settings } && settings.assignor is .Named { name } {
+        require_id(name, "ServerAssignor.Named's name")?
+    }
+}
+
+/// Partitions of one topic as the coordinator names them (by id) and as the consumer does (by name).
+priv struct ResolvedTopic {
+    name: str
+    id: [u8; 16]
+}
+
+/// What the consumer protocol keeps between heartbeats. It travels in `Liveness`, so a lease's
+/// heartbeats have it too.
+priv struct ConsumerMember {
+    /// Whether this consumer speaks the consumer protocol.
+    active: bool = false
+    /// Made up by the member before it first joins (KIP-1082) and kept for its whole life.
+    member_id: str = ""
+    names: Vec<str> = []
+    regex: Option<str> = .None
+    assignor: Option<str> = .None
+    rack: Option<str> = .None
+    rebalance_timeout_ms: i32 = -1
+    /// The partitions this member owns, by name and by topic id, as `poll` last took them over.
+    owned: Vec<TopicPartition> = []
+    owned_ids: Vec<kafka.protocol.TopicIdPartitions> = []
+    /// What the last heartbeat said it owns; `.None` before one did.
+    reported: Option<Vec<TopicPartition>> = .None
+    /// The next heartbeat sends every field (a join, or after an error), so the coordinator answers
+    /// with the whole assignment.
+    full: bool = true
+    /// The next heartbeat goes out whether it is due or not: the owned partitions changed.
+    urgent: bool = false
+    /// The assignment the coordinator sent that `poll` hasn't taken over yet.
+    target: Option<Vec<kafka.protocol.TopicIdPartitions>> = .None
+    /// Topic ids learned so far.
+    known: Vec<ResolvedTopic> = []
+    /// Heartbeat responses so far: of two copies of the state (a lease's and the consumer's), the one
+    /// with more is newer.
+    beats: u64 = 0
+}
+
+/// The consumer protocol state for a `GroupConsumer` of `g`; inactive for the classic protocol.
+priv fn consumer_member_for(g: GroupConfig) -> ConsumerMember {
+    let .Consumer { settings } = g.protocol else { return ConsumerMember {} }
+    ConsumerMember {
+        active: true,
+        names: g.topics.clone(),
+        regex: match settings.regex {
+            .Some(r) => .Some(r.pattern())
+            .None => .None
+        },
+        assignor: settings.assignor.wire(),
+        rack: if g.consumer.rack.is_empty() { .None } else { .Some(g.consumer.rack.clone()) },
+        rebalance_timeout_ms: wire_ms(g.rebalance_timeout),
+    }
+}
+
+/// 32 hex digits from the cluster's random generator: a member id of the consumer's own (KIP-1082).
+priv fn new_member_id() -> str needs { Kafka } {
+    let out = ""
+    for _ in 0..2 {
+        let r = Kafka.random()
+        for i in 0..16u64 {
+            let nibble = ((r >> (60 - 4 * i).to_u32()) & 0xf).to_u8()
+            out.push_byte(if nibble < 10 { 0x30 + nibble } else { 0x57 + nibble })
+        }
+    }
+    out
+}
+
+/// Whether `target` leaves out a partition in `owned`: the coordinator wants some back.
+priv fn takes_back(owned: [kafka.protocol.TopicIdPartitions], target: [kafka.protocol.TopicIdPartitions]) -> bool {
+    for o in owned {
+        for p in o.partitions {
+            let kept = for t in target {
+                if t.topic_id == o.topic_id && t.partitions.contains(p) {
+                    break true
+                }
+            } else { false }
+            if !kept {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn same_set(a: [TopicPartition], b: [TopicPartition]) -> bool {
+    a.len() == b.len() && a.all { x => b.any { y => y == x } }
+}
+
+/// The heartbeat to send in `epoch`. A full one carries every field; otherwise only what changed.
+priv fn consumer_request(lv: Liveness, epoch: i32) -> kafka.protocol.ConsumerGroupHeartbeatRequest {
+    let c = lv.consumer
+    let joining = epoch == kafka.protocol.JOIN_EPOCH
+    let full = c.full || joining
+    let owned_changed = match c.reported {
+        .Some(r) => !same_set(r, c.owned)
+        .None => true
+    }
+    kafka.protocol.ConsumerGroupHeartbeatRequest {
+        group_id: lv.group_id.clone(),
+        member_id: c.member_id.clone(),
+        member_epoch: epoch,
+        instance_id: if full { lv.group_instance_id.clone() } else { .None },
+        rack_id: if full { c.rack.clone() } else { .None },
+        rebalance_timeout_ms: if full { c.rebalance_timeout_ms } else { -1 },
+        subscribed_topic_names: if full && c.regex.is_none() { .Some(c.names.clone()) } else { .None },
+        subscribed_topic_regex: if full { c.regex.clone() } else { .None },
+        server_assignor: if full { c.assignor.clone() } else { .None },
+        topic_partitions: if joining { .Some([]) } else if full || owned_changed { .Some(c.owned_ids.clone()) } else { .None },
+    }
+}
+
+/// The group coordinator, found first if it isn't known.
+priv fn consumer_coordinator(mut lv: Liveness) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+    if lv.coordinator is .Some(node) {
+        return node
+    }
+    let node = find_coordinator(lv.group_id)?
+    lv.coordinator = .Some(node)
+    node
+}
+
+/// Sends one heartbeat in `epoch` and returns the answer. A failed request forgets the coordinator
+/// and makes the next heartbeat a full one; a broker without the consumer protocol fails with
+/// `ClientError.Unsupported` naming it.
+priv fn consumer_send(mut lv: Liveness, epoch: i32) -> kafka.protocol.ConsumerGroupHeartbeatResponse needs { Kafka } fails { ClientError } {
+    let node = consumer_coordinator(mut lv)?
+    let req = consumer_request(lv, epoch)
+    let sent = try call(node, kafka.protocol.CallOptions { feature: Option<kafka.protocol.Feature<kafka.protocol.ConsumerGroupHeartbeatApi>>.Some(kafka.protocol.CONSUMER_PROTOCOL) }) { h => kafka.protocol.encode_consumer_group_heartbeat_request(h, req) }
+    let reply = match move sent {
+        .Ok(r) => r
+        .Err(e) => {
+            lv.coordinator = .None
+            lv.consumer.full = true
+            fail e
+        }
+    }
+    let r = try { kafka.protocol.decode_consumer_group_heartbeat_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail decode_error("consumer group heartbeat response", move e)
+    }
+    lv.last_heartbeat_ns = Kafka.now()
+    lv.consumer.beats += 1
+    if r.error.is_none() {
+        lv.consumer.full = false
+        lv.consumer.urgent = false
+        lv.consumer.reported = .Some(lv.consumer.owned.clone())
+        if r.heartbeat_interval_ms > 0 {
+            lv.interval_ns = r.heartbeat_interval_ms.to_u64() * 1_000_000
+        }
+    } else {
+        lv.consumer.full = true
+    }
+    r
+}
+
+/// Takes in a heartbeat answer: the epoch, and an assignment to take over at the next `poll`. Fails
+/// for an error retrying can't help with (UNRELEASED_INSTANCE_ID, UNSUPPORTED_ASSIGNOR,
+/// INVALID_REGULAR_EXPRESSION, authorization, ...).
+priv fn consumer_take(mut lv: Liveness, move r: kafka.protocol.ConsumerGroupHeartbeatResponse) -> Membership fails { ClientError } {
+    let kafka.protocol.ConsumerGroupHeartbeatResponse { error, error_message, member_epoch, assignment, .. } = r
+    if error is .Some(code) {
+        match code.reaction() {
+            .Rejoin => {
+                // Fenced or forgotten: the partitions are someone else's now. Rejoin with the same id.
+                lv.member = .Lost
+                return .Rebalancing
+            }
+            .RefreshCoordinator => {
+                lv.coordinator = .None
+                return consumer_standing(lv)
+            }
+            .Retry | .RefreshMetadata => return consumer_standing(lv)
+            .Fence | .Abort | .Fail => fail ClientError.Broker { context: "consumer group heartbeat for ${lv.group_id}", error: code, message: error_message }
+        }
+    }
+    if assignment is .Some(a) {
+        lv.consumer.target = .Some(a)
+    }
+    let giving_back = match lv.consumer.target {
+        .Some(t) => takes_back(lv.consumer.owned_ids, t)
+        .None => false
+    }
+    let id = lv.consumer.member_id.clone()
+    lv.member = if giving_back { Member.Rebalancing { id, generation: member_epoch } } else { Member.Joined { id, generation: member_epoch } }
+    consumer_standing(lv)
+}
+
+/// What `keep_alive` and `tick` answer without a heartbeat.
+priv fn consumer_standing(lv: Liveness) -> Membership {
+    if lv.member is .Joined { .. } { .Stable } else { .Rebalancing }
+}
+
+/// `Liveness.beat` for the consumer protocol: heartbeats when due (or at once, after the owned
+/// partitions changed), keeping what the coordinator sends for the next `poll`.
+priv fn consumer_beat(mut lv: Liveness) -> Membership needs { Kafka } fails { ClientError } {
+    let epoch = match lv.member {
+        .Joined { generation, .. } | .Rebalancing { generation, .. } => generation
+        .Unjoined | .Lost | .Pending { .. } => return .Rebalancing
+    }
+    let now = Kafka.now()
+    if !lv.consumer.urgent && now - lv.last_heartbeat_ns < lv.interval_ns {
+        return consumer_standing(lv)
+    }
+    let r = consumer_send(mut lv, epoch)?
+    consumer_take(mut lv, move r)?
+}
+
+/// A full heartbeat now, to learn the member's current epoch (after a commit was refused with
+/// STALE_MEMBER_EPOCH: a heartbeat response was lost).
+priv fn consumer_refresh_epoch(mut lv: Liveness) needs { Kafka } fails { ClientError } {
+    lv.consumer.full = true
+    lv.consumer.urgent = true
+    let _ = consumer_beat(mut lv)?
+}
+
+/// Joins with epoch 0 (and the member id made up once), retrying while the coordinator moves or loads.
+priv fn consumer_join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+    if !g.group.topics.is_empty() {
+        Kafka.ensure_topics(g.group.topics)?
+    }
+    if g.live.consumer.member_id.is_empty() {
+        g.live.consumer.member_id = new_member_id()
+    }
+    let attempts: u32 = 0
+    loop {
+        attempts += 1
+        let r = consumer_send(mut g.live, kafka.protocol.JOIN_EPOCH)?
+        let error = r.error
+        let message = r.error_message.clone()
+        if error.is_none() {
+            let _ = consumer_take(mut g.live, move r)?
+            if g.live.consumer.target.is_none() {
+                g.live.consumer.target = .Some([])
+            }
+            return
+        }
+        let .Some(code) = error else { return }
+        let retry = code.is_retriable() || code.reaction() == .Rejoin
+        if code.needs_coordinator_refresh() {
+            g.live.coordinator = .None
+        }
+        if !retry || attempts >= 50 {
+            fail ClientError.Broker { context: "join consumer group ${g.group.group_id}", error: code, message }
+        }
+        retry_wait(attempts)
+    }
+}
+
+/// `GroupConsumer.ensure_member` for the consumer protocol: heartbeats when due, rejoins after being
+/// fenced (the partitions were lost), and takes over what the coordinator assigned. Reports a change
+/// of partitions, and every join, as a `Rebalance` with the partitions given back (`revoked`) and the
+/// new ones (`assigned`).
+priv fn consumer_ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs { Kafka } fails { ClientError } {
+    if in_generation(g.live.member) {
+        let _ = consumer_beat(mut g.live)?
+    }
+    let revoked: Vec<TopicPartition> = []
+    let assigned: Vec<TopicPartition> = []
+    let lost = false
+    let joined = false
+    for _ in 0..10 {
+        if !in_generation(g.live.member) {
+            lost = lost || (g.live.member is .Lost)
+            for tp in move consumer_drop_all(mut g) {
+                revoked.push(tp)
+            }
+            consumer_join(mut g)?
+            joined = true
+        }
+        for _ in 0..10 {
+            let .Some(target) = std.mem.take(mut g.live.consumer.target) else { break }
+            let (gone, added) = consumer_reconcile(mut g, target)?
+            let changed = !gone.is_empty() || !added.is_empty()
+            for tp in move gone {
+                revoked.push(tp)
+            }
+            for tp in move added {
+                assigned.push(tp)
+            }
+            if !changed || !in_generation(g.live.member) {
+                break
+            }
+            // Tell the coordinator at once: it moves the member on, and hands what was given back to others.
+            let _ = consumer_beat(mut g.live)?
+        }
+        if in_generation(g.live.member) {
+            break
+        }
+    }
+    if !in_generation(g.live.member) {
+        fail ClientError.Broker { context: "joining consumer group ${g.group.group_id}", error: kafka.protocol.ErrorCode.FencedMemberEpoch, message: .Some("fenced again after every rejoin") }
+    }
+    if revoked.is_empty() && assigned.is_empty() && !joined {
+        return .None
+    }
+    if !revoked.is_empty() {
+        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: revoked.clone(), lost })
+    }
+    if !assigned.is_empty() || joined {
+        Kafka.event(.Assigned { group: g.group.group_id.clone(), partitions: assigned.clone() })
+    }
+    .Some(Rebalance { revoked, assigned, lost })
+}
+
+/// Drops every partition, its fetched records and its accepted offsets, without committing: the
+/// membership was lost. Returns the partitions.
+priv fn consumer_drop_all(mut g: GroupConsumer) -> Vec<TopicPartition> {
+    let out = g.live.consumer.owned.clone()
+    g.consumer.positions.clear()
+    g.pending.clear()
+    g.leased.clear()
+    g.processed.clear()
+    g.uncommitted = false
+    g.live.consumer.owned = []
+    g.live.consumer.owned_ids = []
+    g.live.consumer.target = .None
+    out
+}
+
+/// The name of topic `id`, from what the consumer knows, the cached metadata of the subscribed topics,
+/// or else the metadata of every topic.
+priv fn consumer_topic_name(mut g: GroupConsumer, id: [u8; 16], mut loaded_all: bool) -> Option<str> needs { Kafka } fails { ClientError } {
+    for k in g.live.consumer.known {
+        if k.id == id {
+            return .Some(k.name.clone())
+        }
+    }
+    for n in g.group.topics {
+        if Kafka.topic(n) is .Some(info) && info.topic_id == id {
+            g.live.consumer.known.push(ResolvedTopic { name: n.clone(), id })
+            return .Some(n.clone())
+        }
+    }
+    if loaded_all {
+        return .None
+    }
+    loaded_all = true
+    let all = Kafka.all_topics()?
+    for info in all {
+        if !(g.live.consumer.known.any { k => k.name == info.name }) {
+            g.live.consumer.known.push(ResolvedTopic { name: info.name.clone(), id: info.topic_id })
+        }
+    }
+    for k in g.live.consumer.known {
+        if k.id == id {
+            return .Some(k.name.clone())
+        }
+    }
+    .None
+}
+
+/// Takes over `target`: gives back the partitions it leaves out (committing the accepted progress
+/// first if any of it is theirs), then starts the new ones at their committed offsets. Returns the
+/// partitions given back and the new ones. Topic ids no metadata names yet stay pending for the next
+/// `poll`.
+priv fn consumer_reconcile(mut g: GroupConsumer, move target: Vec<kafka.protocol.TopicIdPartitions>) -> (Vec<TopicPartition>, Vec<TopicPartition>) needs { Kafka } fails { ClientError } {
+    let wanted: Vec<TopicPartition> = []
+    let wanted_ids: Vec<kafka.protocol.TopicIdPartitions> = []
+    let unresolved = false
+    let loaded_all = false
+    for t in target {
+        let .Some(name) = consumer_topic_name(mut g, t.topic_id, mut loaded_all)? else {
+            unresolved = true
+            continue
+        }
+        wanted_ids.push(kafka.protocol.TopicIdPartitions { topic_id: t.topic_id, partitions: t.partitions.clone() })
+        for p in t.partitions {
+            wanted.push(TopicPartition { topic: name.clone(), partition: p })
+        }
+    }
+    let gone: Vec<TopicPartition> = []
+    for tp in g.live.consumer.owned {
+        if !wanted.contains(tp) {
+            gone.push(tp.clone())
+        }
+    }
+    let added: Vec<TopicPartition> = []
+    for tp in wanted {
+        if !g.live.consumer.owned.contains(tp) {
+            added.push(tp.clone())
+        }
+    }
+    if unresolved {
+        g.live.consumer.target = .Some(target)
+    }
+    if gone.is_empty() && added.is_empty() {
+        return (gone, added)
+    }
+    if !gone.is_empty() {
+        let theirs = g.processed.any { o => gone.any { tp => tp.topic == o.topic && tp.partition == o.partition } }
+        if theirs && g.uncommitted && g.in_doubt.is_none() {
+            // Commit before giving back: the next owner starts where this member finished.
+            let _ = g.commit_accepted()?
+            if !in_generation(g.live.member) {
+                return ([], [])
+            }
+        }
+        g.consumer.positions.retain { p => !gone.any { tp => tp.topic == p.topic && tp.partition == p.partition } }
+        g.pending.retain { r => !gone.any { tp => tp.topic == r.topic && tp.partition == r.partition } }
+        g.processed.retain { o => !gone.any { tp => tp.topic == o.topic && tp.partition == o.partition } }
+    }
+    if !added.is_empty() {
+        consumer_start(mut g, added)?
+    }
+    let still = g.live.consumer.owned.clone()
+    still.retain { tp => !gone.contains(tp) }
+    for tp in added {
+        still.push(tp.clone())
+    }
+    g.live.consumer.owned = still
+    g.live.consumer.owned_ids = owned_by_id(g.live.consumer.known, g.live.consumer.owned)
+    g.live.consumer.urgent = true
+    (gone, added)
+}
+
+/// `owned` grouped by topic id.
+priv fn owned_by_id(known: [ResolvedTopic], owned: [TopicPartition]) -> Vec<kafka.protocol.TopicIdPartitions> {
+    let out: Vec<kafka.protocol.TopicIdPartitions> = []
+    for k in known {
+        let parts: Vec<i32> = []
+        for tp in owned {
+            if tp.topic == k.name {
+                parts.push(tp.partition)
+            }
+        }
+        if !parts.is_empty() {
+            parts.sort()
+            out.push(kafka.protocol.TopicIdPartitions { topic_id: k.id, partitions: parts })
+        }
+    }
+    out
+}
+
+/// Starts each of `added` at the group's committed offset, or as the reset policy says.
+priv fn consumer_start(mut g: GroupConsumer, added: [TopicPartition]) needs { Kafka } fails { ClientError } {
+    let names = [tp.topic.clone() for tp in added]
+    let parts = [tp.partition for tp in added]
+    let fetch = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.OffsetFetchTopic { topic, partitions } }
+    let committed = fetch_committed_of(mut g, fetch)?
+    let reset: StartFrom = match g.consumer.config.reset {
+        .Latest => .Latest
+        .Earliest | .Fail => .Earliest
+    }
+    for tp in added {
+        let offset = committed_in(committed, tp.topic, tp.partition)
+        let start: StartFrom = if offset >= 0 { .Offset { offset } } else { reset }
+        let one: Vec<i32> = [tp.partition]
+        g.consumer.assign(tp.topic, .Some(one), start)?
+    }
+}
+
+/// Leaves the group: epoch -1, or -2 for a static member, whose partitions then wait for it (within
+/// the session timeout) instead of moving.
+priv fn consumer_leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+    if !in_generation(g.live.member) {
+        return
+    }
+    let epoch = if g.group.membership is .Static { .. } { kafka.protocol.STATIC_LEAVE_EPOCH } else { kafka.protocol.LEAVE_EPOCH }
+    let _ = consumer_send(mut g.live, epoch)?
+    g.live.member = .Unjoined
+}
+
+/// Whether `m` has an epoch its commits count in (`Member.has_generation`, which stays in its file).
+priv fn in_generation(m: Member) -> bool {
+    m is .Joined { .. } | .Rebalancing { .. }
+}
+
+// ---------------------------------------------------------------- describing a consumer group
+
+/// Where a consumer-protocol group stands, as its coordinator says (KIP-848).
+@derive(Eq, Show)
+pub enum ConsumerGroupState {
+    /// No members.
+    Empty
+    /// The group epoch moved and the coordinator is computing the new target assignment.
+    Assigning
+    /// Members are moving towards the target: giving partitions back or waiting for them.
+    Reconciling
+    /// Every member owns its target.
+    Stable
+    /// The group is being removed.
+    Dead
+    /// A state newer than this client.
+    Other { name: str }
+}
+
+priv fn consumer_group_state(name: str) -> ConsumerGroupState {
+    match name {
+        "Empty" => .Empty
+        "Assigning" => .Assigning
+        "Reconciling" => .Reconciling
+        "Stable" => .Stable
+        "Dead" => .Dead
+        _ => .Other { name: name.clone() }
+    }
+}
+
+/// One member of a described consumer group.
+pub struct ConsumerGroupMember {
+    pub member_id: str
+    /// `group.instance.id` of a static member.
+    pub instance_id: Option<str>
+    /// `client.rack`, if the member sent one.
+    pub rack: Option<str>
+    /// The member's epoch: the group epoch it has caught up with.
+    pub epoch: i32
+    pub client_id: str
+    pub client_host: str
+    pub topics: Vec<str>
+    pub regex: Option<str>
+    /// What the member owns now.
+    pub assignment: Vec<TopicPartition>
+    /// What the assignor wants it to own once partitions have moved.
+    pub target: Vec<TopicPartition>
+}
+
+/// A consumer-protocol group, as `describe_consumer_group` returns it.
+pub struct ConsumerGroupDescription {
+    pub group_id: str
+    pub state: ConsumerGroupState
+    /// Goes up with every change of members or subscriptions.
+    pub epoch: i32
+    /// The epoch the target assignment was computed at.
+    pub assignment_epoch: i32
+    /// The server assignor that computed it.
+    pub assignor: str
+    pub members: Vec<ConsumerGroupMember>
+}
+
+priv fn described_partitions(ts: [kafka.protocol.DescribedTopicPartitions]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for t in ts {
+        for p in t.partitions {
+            out.push(TopicPartition { topic: t.topic.clone(), partition: p })
+        }
+    }
+    out
+}
+
+/// Describes consumer-protocol group `group_id` with ConsumerGroupDescribe (Java's
+/// `Admin.describeConsumerGroups` for a group of `group.protocol=consumer` members): its state, epochs,
+/// assignor, and every member with what it owns and what it is meant to own. Needs Kafka 4.0 or newer
+/// (`ClientError.Unsupported` otherwise); a group that isn't a consumer-protocol group fails with
+/// GROUP_ID_NOT_FOUND.
+pub fn describe_consumer_group(group_id: str) -> ConsumerGroupDescription needs { Kafka } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let ids: Vec<str> = [group_id.clone()]
+        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_consumer_group_describe_request(h, ids, false) }?
+        let groups = try { kafka.protocol.decode_consumer_group_describe_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("consumer group describe response", move e)
+        }
+        let found = for g in groups {
+            if g.group_id == group_id {
+                break Option<kafka.protocol.DescribedConsumerGroup>.Some(g.clone())
+            }
+        } else { .None }
+        let .Some(g) = found else {
+            fail ClientError.Broker { context: "describe consumer group $group_id", error: kafka.protocol.ErrorCode.GroupIdNotFound, message: .Some("the response doesn't name the group") }
+        }
+        if g.error is .Some(error) {
+            if !error.is_retriable() || attempt >= Kafka.settings().retries {
+                fail ClientError.Broker { context: "describe consumer group $group_id", error, message: g.error_message.clone() }
+            }
+            attempt += 1
+            retry_wait(attempt)
+            continue
+        }
+        let members: Vec<ConsumerGroupMember> = []
+        for m in g.members {
+            members.push(ConsumerGroupMember {
+                member_id: m.member_id.clone(), instance_id: m.instance_id.clone(), rack: m.rack_id.clone(), epoch: m.member_epoch,
+                client_id: m.client_id.clone(), client_host: m.client_host.clone(), topics: m.subscribed_topic_names.clone(),
+                regex: m.subscribed_topic_regex.clone(), assignment: described_partitions(m.assignment), target: described_partitions(m.target_assignment),
+            })
+        }
+        return ConsumerGroupDescription { group_id: g.group_id.clone(), state: consumer_group_state(g.group_state), epoch: g.group_epoch, assignment_epoch: g.assignment_epoch, assignor: g.assignor_name.clone(), members }
+    }
+}
