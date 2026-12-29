@@ -39,46 +39,92 @@ pub struct GroupConfig {
     /// `group.id`: must not be empty.
     pub group_id: str
     /// The topics to subscribe to (Java's `subscribe(topics)`): fixed for the consumer's life. Leave it
-    /// empty when subscribing by `pattern`.
+    /// empty when the protocol subscribes by pattern (`ClassicProtocol.pattern`) or by regular
+    /// expression (`ConsumerProtocol.regex`).
     pub topics: Vec<str> = []
-    /// Subscribe to every topic that matches instead (Java's `subscribe(Pattern)`), as the topics come
-    /// and go. Set either this or `topics`.
-    pub pattern: Option<TopicPattern> = .None
     /// How the member fetches: sizes, wait, isolation and where to start without a committed offset.
     pub consumer: ConsumerConfig = ConsumerConfig {}
     /// `group.instance.id`, as a choice between a dynamic and a static member.
     pub membership: GroupMembership = .Dynamic
+    /// `max.poll.interval.ms` (the rebalance timeout): how long the coordinator waits for a member to
+    /// rejoin (classic) or to give partitions back (consumer protocol), which bounds how long a lease
+    /// can be held once a rebalance starts.
+    pub rebalance_timeout: std.time.Duration = std.time.seconds(300)
+    /// `max.poll.records`: the most records one lease holds; the rest wait in the consumer for the next
+    /// `poll`.
+    pub max_poll_records: RecordCount = MAX_POLL_RECORDS
+    /// `group.protocol`, with the settings that only make sense for that protocol: the classic one
+    /// (the default), or the consumer group protocol of Kafka 4.0 (KIP-848).
+    pub protocol: GroupProtocol = .Classic(ClassicProtocol {})
+}
+
+/// Which group protocol a `GroupConsumer` speaks (Java's `group.protocol`), and its settings. Each
+/// variant carries only what applies to it, so a cooperative consumer-protocol member or a classic
+/// member with a broker-side regular expression can't be written down.
+pub enum GroupProtocol {
+    /// JoinGroup, SyncGroup and Heartbeat, with the assignment computed by the group's leader from the
+    /// assignors the members offer. Java's `group.protocol=classic`. Works with every broker from
+    /// Kafka 2.1.
+    Classic { settings: ClassicProtocol }
+    /// ConsumerGroupHeartbeat (KIP-848): the coordinator computes the assignment and moves partitions
+    /// one at a time, so members keep the others through a rebalance. Java's `group.protocol=consumer`.
+    /// Needs Kafka 4.0 or newer: an older broker fails the first `poll` with `ClientError.Unsupported`
+    /// naming the protocol. The broker owns the session timeout and heartbeat interval
+    /// (`group.consumer.session.timeout.ms`, `group.consumer.heartbeat.interval.ms`).
+    Consumer { settings: ConsumerProtocol }
+}
+
+/// Settings of the classic group protocol.
+pub struct ClassicProtocol {
     /// `partition.assignment.strategy`: eager rebalancing with assignors in order of preference, or
     /// cooperative rebalancing (KIP-429). Java's default is `[range, cooperative-sticky]`, which runs
     /// eager rebalancing with range; here the default is range alone.
     pub rebalancing: Rebalancing = .Eager { assignors: [.Range] }
+    /// Subscribe to every topic that matches instead of `GroupConfig.topics` (Java's
+    /// `subscribe(Pattern)`), matched by the client as the topics come and go. Set either this or
+    /// `GroupConfig.topics`.
+    pub pattern: Option<TopicPattern> = .None
     /// `session.timeout.ms`: the coordinator removes a member it hasn't heard from for this long.
     pub session_timeout: std.time.Duration = std.time.seconds(45)
-    /// `max.poll.interval.ms` (the JoinGroup rebalance timeout): how long the coordinator waits for
-    /// members to rejoin, which bounds how long a lease can be held once a rebalance starts.
-    pub rebalance_timeout: std.time.Duration = std.time.seconds(300)
     /// `heartbeat.interval.ms`: how often the member heartbeats. Must be shorter than `session_timeout`
     /// (Java recommends at most a third of it).
     pub heartbeat_interval: std.time.Duration = std.time.seconds(3)
-    /// `max.poll.records`: the most records one lease holds; the rest wait in the consumer for the next
-    /// `poll`.
-    pub max_poll_records: RecordCount = MAX_POLL_RECORDS
-    /// `group.protocol`: the classic protocol, or the consumer group protocol of Kafka 4.0 (KIP-848),
-    /// whose coordinator computes the assignment (see `GroupProtocol`).
-    pub protocol: GroupProtocol = .Classic
 }
 
-/// Fails if `g` can't work: an empty group id or static instance id, or timings that contradict each
-/// other.
+/// The classic protocol's settings of `g`; the defaults for a consumer-protocol member, which never
+/// joins the classic way (its heartbeat interval comes from the coordinator).
+priv fn classic_of(g: GroupConfig) -> ClassicProtocol {
+    match g.protocol {
+        .Classic { settings } => settings.clone()
+        .Consumer { .. } => ClassicProtocol {}
+    }
+}
+
+/// Fails if `g` can't work: an empty group id or static instance id, no subscription or two, or
+/// settings that contradict each other.
 priv fn check_group(g: GroupConfig) fails { ClientError } {
     require_id(g.group_id, "GroupConfig.group_id")?
-    if g.topics.is_empty() && g.pattern.is_none() && !subscribes_by_regex(g.protocol) {
-        fail config_error("GroupConfig.topics must name at least one topic, or GroupConfig.pattern be set.")
+    if g.membership is .Static { instance_id } {
+        require_id(instance_id, "The static member's instance_id")?
     }
-    if !g.topics.is_empty() && g.pattern.is_some() {
-        fail config_error("Set GroupConfig.topics or GroupConfig.pattern, not both.")
+    match g.protocol {
+        .Classic { settings } => check_classic(g, settings)?
+        .Consumer { settings } => check_protocol(g, settings)?
     }
-    let offered = g.rebalancing.assignors()
+    if g.rebalance_timeout.ns <= 0 {
+        fail config_error("GroupConfig.rebalance_timeout must be positive.")
+    }
+}
+
+/// The classic protocol's half of `check_group`.
+priv fn check_classic(g: GroupConfig, c: ClassicProtocol) fails { ClientError } {
+    if g.topics.is_empty() && c.pattern.is_none() {
+        fail config_error("GroupConfig.topics must name at least one topic, or ClassicProtocol.pattern be set.")
+    }
+    if !g.topics.is_empty() && c.pattern.is_some() {
+        fail config_error("Set GroupConfig.topics or ClassicProtocol.pattern, not both.")
+    }
+    let offered = c.rebalancing.assignors()
     if offered.is_empty() {
         fail config_error("Rebalancing.Eager must offer at least one assignor.")
     }
@@ -89,18 +135,11 @@ priv fn check_group(g: GroupConfig) fails { ClientError } {
             }
         }
     }
-    if g.membership is .Static { instance_id } {
-        require_id(instance_id, "The static member's instance_id")?
+    if c.heartbeat_interval.ns <= 0 {
+        fail config_error("ClassicProtocol.heartbeat_interval must be positive.")
     }
-    if g.heartbeat_interval.ns <= 0 {
-        fail config_error("GroupConfig.heartbeat_interval must be positive.")
-    }
-    if !shorter(g.heartbeat_interval, g.session_timeout) {
-        fail config_error("GroupConfig.heartbeat_interval (${show_duration(g.heartbeat_interval)}) must be shorter than session_timeout (${show_duration(g.session_timeout)}), or the coordinator removes the member between heartbeats.")
-    }
-    check_protocol(g)?
-    if g.rebalance_timeout.ns <= 0 {
-        fail config_error("GroupConfig.rebalance_timeout must be positive.")
+    if !shorter(c.heartbeat_interval, c.session_timeout) {
+        fail config_error("ClassicProtocol.heartbeat_interval (${show_duration(c.heartbeat_interval)}) must be shorter than session_timeout (${show_duration(c.session_timeout)}), or the coordinator removes the member between heartbeats.")
     }
 }
 
@@ -287,19 +326,19 @@ pub linear struct GroupConsumer {
 /// the group configuration can't work (see `GroupConfig`).
 pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { ClientError } {
     check_group(group)?
-    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval), consumer: consumer_member_for(group) }
+    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(classic_of(group).heartbeat_interval), consumer: consumer_member_for(group) }
     let consumer = Consumer.new(group.consumer.clone())
     let subscribed = group.topics.clone()
     GroupConsumer { group, consumer, live, subscribed }
 }
 
-/// The topics the member subscribes to now: `GroupConfig.topics`, or those `GroupConfig.pattern`
+/// The topics the member subscribes to now: `GroupConfig.topics`, or those `ClassicProtocol.pattern`
 /// matched when it last looked (empty before the first `poll`).
 pub fn GroupConsumer.subscription(g: GroupConsumer) -> Vec<str> {
     g.subscribed.clone()
 }
 
-/// The assignor the group runs, as of the last join: one of `GroupConfig.rebalancing`'s, the one every
+/// The assignor the group runs, as of the last join: one of `ClassicProtocol.rebalancing`'s, the one every
 /// member offers that most of them prefer. `.None` before the first join.
 pub fn GroupConsumer.assignor(g: GroupConsumer) -> Option<Assignor> {
     g.chosen
@@ -739,7 +778,7 @@ priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> n
     let before = g.owned()
     let lost = g.live.member.was_lost()
     // Cooperative: the partitions assigned again stay; only those that move are revoked, after the join.
-    let planned = g.group.rebalancing.is_cooperative() && !lost
+    let planned = classic_of(g.group).rebalancing.is_cooperative() && !lost
     if !planned && !before.is_empty() {
         Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: before.clone(), lost })
     }
@@ -762,10 +801,10 @@ priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> n
     .Some(Rebalance { revoked, assigned, lost: false })
 }
 
-/// With `GroupConfig.pattern`: matches it against the cluster's topics before a join, and every
+/// With `ClassicProtocol.pattern`: matches it against the cluster's topics before a join, and every
 /// `metadata_max_age` otherwise. A changed subscription makes a joined member rejoin.
 priv fn GroupConsumer.match_pattern(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
-    let .Some(pattern) = g.group.pattern else { return }
+    let .Some(pattern) = classic_of(g.group).pattern else { return }
     let now = Kafka.now()
     let joined = g.live.member is .Joined { .. }
     let due = match g.matched_at {
@@ -972,7 +1011,7 @@ priv fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupCo
 /// was taken incrementally (cooperative, membership kept) rather than in place of everything owned.
 priv fn GroupConsumer.join(mut g: GroupConsumer) -> bool needs { Kafka } fails { ClientError } {
     // A pattern's topics were just listed; a named topic that doesn't exist (yet) fails the join.
-    if g.group.pattern.is_none() {
+    if classic_of(g.group).pattern.is_none() {
         Kafka.ensure_topics(g.subscribed)?
     }
     let attempts: u32 = 0
@@ -995,7 +1034,7 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) -> bool needs { Kafka } fails {
             }
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error, message: .None }
         }
-        let .Some(chosen) = chosen_assignor(join.protocol_name, g.group.rebalancing.assignors()) else {
+        let .Some(chosen) = chosen_assignor(join.protocol_name, classic_of(g.group).rebalancing.assignors()) else {
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.ErrorCode.InconsistentGroupProtocol, message: .Some("group chose ${join.protocol_name}") }
         }
         g.chosen = .Some(chosen)
@@ -1015,7 +1054,7 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) -> bool needs { Kafka } fails {
         let assignment = try { kafka.protocol.decode_assignment(sync.assignment)? } catch {
             e => fail decode_error("group assignment", move e)
         }
-        let incremental = g.group.rebalancing.is_cooperative() && !lost
+        let incremental = classic_of(g.group).rebalancing.is_cooperative() && !lost
         let revoked = if incremental { g.update_assignment(assignment)? } else {
             g.take_assignment(assignment)?
             Vec.new()
@@ -1071,12 +1110,12 @@ priv fn GroupConsumer.release(mut g: GroupConsumer, revoked: Vec<TopicPartition>
 
 priv fn GroupConsumer.send_join(mut g: GroupConsumer, member_id: str) -> kafka.protocol.JoinGroupResponse needs { Kafka } fails { ClientError } {
     let protocols: Vec<kafka.protocol.GroupProtocol> = []
-    for a in g.group.rebalancing.assignors() {
+    for a in classic_of(g.group).rebalancing.assignors() {
         protocols.push(kafka.protocol.GroupProtocol { name: a.name(), metadata: kafka.protocol.encode_subscription(g.subscription_for(a)) })
     }
     let req = kafka.protocol.JoinGroupRequest {
         group_id: g.group.group_id.clone(),
-        session_timeout_ms: wire_ms(g.group.session_timeout),
+        session_timeout_ms: wire_ms(classic_of(g.group).session_timeout),
         rebalance_timeout_ms: wire_ms(g.group.rebalance_timeout),
         member_id: member_id.clone(),
         group_instance_id: g.group.membership.instance_id(),
@@ -1266,7 +1305,7 @@ pub fn committed_offset(group_id: str, topic: str, partition: i32) -> i64 needs 
 priv fn GroupConsumer.subscription_for(g: GroupConsumer, assignor: Assignor) -> kafka.protocol.Subscription {
     let lost = g.live.member.was_lost()
     let generation = if lost { -1 } else { g.assigned_generation }
-    let owned = if g.group.rebalancing.is_cooperative() && !lost { group_partitions(g.owned()) } else { Vec.new() }
+    let owned = if classic_of(g.group).rebalancing.is_cooperative() && !lost { group_partitions(g.owned()) } else { Vec.new() }
     let rack: Option<str> = if g.consumer.config.rack.is_empty() { .None } else { .Some(g.consumer.config.rack.clone()) }
     let user_data: Option<Vec<u8>> = match assignor {
         .Range | .RoundRobin => .None

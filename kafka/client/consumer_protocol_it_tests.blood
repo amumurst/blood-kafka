@@ -94,6 +94,9 @@ fn scenario_consumer_protocol_pair(topic: str, group: str) needs { Kafka, std.sy
     check(d.members.len() == 2, "the group describes two members, not ${d.members.len()}")?
     check(d.members.all { m => m.epoch == d.epoch }, "both members at the group epoch ${d.epoch}")?
     check(a.member_id().len() == 32 && b.member_id().len() == 32, "members made up their ids")?
+    let described = describe_groups([group.clone()])?
+    check(described.len() == 1 && described[0].group_type == .Consumer, "describe_groups finds a consumer-protocol group")?
+    check(described[0].members.len() == 2, "describe_groups shows two members, not ${described[0].members.len()}")?
 }
 
 test "memory: two members on the consumer group protocol split a topic and hand partitions over" {

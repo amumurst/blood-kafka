@@ -316,13 +316,13 @@ test "consumer protocol: a regular expression subscribes to the topics the broke
     }
 }
 
-test "consumer protocol: settings that contradict each other fail in GroupConsumer.new" {
+test "consumer protocol: a subscription by topics and regex, by neither, or an unnamed assignor fail in GroupConsumer.new" {
     let both = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { regex: .Some(TopicRegex.new("t.*")?) }) })
-    assert closed_reason(both).contains("regex")
+    assert closed_reason(both) == "Set GroupConfig.topics or ConsumerProtocol.regex, not both."
     let neither = try GroupConsumer.new(GroupConfig { group_id: "g", topics: [], protocol: .Consumer(ConsumerProtocol {}) })
-    assert closed_reason(neither).starts_with("GroupConfig.topics must name at least one topic")
+    assert closed_reason(neither) == "GroupConfig.topics must name at least one topic, or ConsumerProtocol.regex be set."
     let unnamed = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { assignor: .Named { name: "" } }) })
-    assert closed_reason(unnamed) != ""
+    assert closed_reason(unnamed) == "ServerAssignor.Named's name must not be empty."
     let empty = try TopicRegex.new("")
     assert empty is .Err(ClientError.Config { .. })
 }
@@ -378,7 +378,7 @@ test "consumer protocol: describe_consumer_group shows the members, their epochs
             assert d.members.len() == 1
             let m = d.members[0]
             assert m.member_id == a.member_id()
-            assert m.instance_id == .Some("i-1")
+            assert m.group_instance_id == .Some("i-1")
             assert m.epoch == d.epoch
             assert m.topics == ["t"]
             assert m.assignment.len() == 2
@@ -403,4 +403,41 @@ test "consumer protocol: the range server assignor gives contiguous ranges" {
             assert d.assignor == "range"
         }
     }
+}
+
+test "consumer protocol: list_groups and describe_groups cover both kinds; describe_consumer_group only its own; delete waits for the members" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(kip848_config("new"))?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            let c = GroupConsumer.new(GroupConfig { group_id: "old", topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            defer c.close()
+            let l = c.poll()?
+            let _ = c.accept(l.release())
+            let listed = [format_listing(x) for x in list_groups()?]
+            assert listed == ["new consumer Stable", "old consumer Stable"]
+            // describe_groups covers both kinds (Kafka answers DescribeGroups as if a consumer-protocol group didn't exist).
+            let classic = describe_groups(["new", "old"])?
+            assert classic[0].group_type == .Consumer && classic[0].state is .Stable && classic[0].protocol == "uniform"
+            assert classic[0].members.len() == 1 && classic[0].members[0].member_id == a.member_id()
+            assert classic[0].members[0].assignment is .Consumer { partitions, .. } && partitions.len() == 2
+            assert classic[1].group_type == .Classic && classic[1].state is .Stable && classic[1].members.len() == 1
+            let d = describe_consumer_group("new")?
+            assert d.state is .Stable && d.members.len() == 1
+            let refused = try describe_consumer_group("old")
+            assert refused is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.GroupIdNotFound, .. })
+            let busy = try delete_groups(["new"])
+            assert busy is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.NonEmptyGroup, .. })
+        }
+    }
+}
+
+fn format_listing(g: GroupListing) -> str {
+    let state = match g.state {
+        .Some(s) => s.kafka_name()
+        .None => "?"
+    }
+    "${g.group_id} ${g.protocol_type} $state"
 }

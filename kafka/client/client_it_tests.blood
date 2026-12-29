@@ -358,7 +358,7 @@ test "broker: shares a group with a Java consumer" {
             it_topics(it_names())?
             let t = it_names()
             let topics: Vec<str> = [t.produce.clone()]
-            let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
+            let g = GroupConsumer.new(GroupConfig { group_id: group, protocol: .Classic(ClassicProtocol { heartbeat_interval: std.time.seconds(1) }), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
             defer g.close()
             let start = std.sys.Clock.now()
             let last: str = ""
@@ -398,7 +398,7 @@ test "broker: shares a cooperative group with a Java consumer" {
             it_topics(it_names())?
             let t = it_names()
             let topics: Vec<str> = [t.produce.clone()]
-            let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
+            let g = GroupConsumer.new(GroupConfig { group_id: group, protocol: .Classic(ClassicProtocol { heartbeat_interval: std.time.seconds(1), rebalancing: .Cooperative }), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
             defer g.close()
             let start = std.sys.Clock.now()
             let shared = false

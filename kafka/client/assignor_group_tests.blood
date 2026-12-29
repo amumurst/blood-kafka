@@ -4,7 +4,7 @@ namespace kafka
 // partitions over, ghosts, the protocol vote, and subscribing by pattern.
 
 fn coop_config() -> GroupConfig {
-    GroupConfig { group_id: "coop", topics: ["t"], rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+    GroupConfig { group_id: "coop", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing: .Cooperative }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
 }
 
 /// Partition numbers of `tps`, sorted.
@@ -151,7 +151,7 @@ test "eager assignors in a group: sticky keeps partitions across a rebalance, ro
         MemoryControl.create_topic("t", 4)
         MemoryControl.create_topic("u", 2)
         provide { Kafka.Live(memory_config()) } {
-            let s = GroupConsumer.new(GroupConfig { group_id: "sticky", topics: ["t"], rebalancing: .Eager { assignors: [.Sticky] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            let s = GroupConsumer.new(GroupConfig { group_id: "sticky", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing: .Eager { assignors: [.Sticky] } }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
             defer s.close()
             let _ = poll_values(mut s, false)?
             MemoryControl.add_member("sticky", "a-ghost", ["t"])            // sorts first: range would move 0 and 1
@@ -162,7 +162,7 @@ test "eager assignors in a group: sticky keeps partitions across a rebalance, ro
             assert moved(r).0 == all                                     // eager: everything revoked first
             assert numbers(owned_of(s)) == kept                            // and its own given back
             assert s.assignor() == .Some(Assignor.Sticky)
-            let rr = GroupConsumer.new(GroupConfig { group_id: "rr", topics: ["t", "u"], rebalancing: .Eager { assignors: [.RoundRobin] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            let rr = GroupConsumer.new(GroupConfig { group_id: "rr", topics: ["t", "u"], protocol: .Classic(ClassicProtocol { rebalancing: .Eager { assignors: [.RoundRobin] } }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
             defer rr.close()
             MemoryControl.add_member("rr", "z-ghost", ["t", "u"])
             let _ = poll_values(mut rr, false)?
@@ -181,7 +181,7 @@ test "protocol vote: the group runs the assignor everyone offers, and refuses a 
         MemoryControl.create_topic("t", 2)
         provide { Kafka.Live(memory_config()) } {
             // The first step of moving to cooperative: offer cooperative-sticky first, range after.
-            let upgrading = GroupConfig { group_id: "vote", topics: ["t"], rebalancing: .Eager { assignors: [.CooperativeSticky, .Range] }, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+            let upgrading = GroupConfig { group_id: "vote", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing: .Eager { assignors: [.CooperativeSticky, .Range] } }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
             let a = GroupConsumer.new(upgrading.clone())?
             defer a.close()
             let _ = poll_values(mut a, false)?
@@ -195,7 +195,7 @@ test "protocol vote: the group runs the assignor everyone offers, and refuses a 
             let _ = poll_values(mut b, false)?
             assert a.assignor() == .Some(Assignor.Range)                 // the only one both offer
             assert b.assignor() == .Some(Assignor.Range)
-            let c = GroupConsumer.new(GroupConfig { group_id: "vote", topics: ["t"], rebalancing: .Eager { assignors: [.RoundRobin] } })?
+            let c = GroupConsumer.new(GroupConfig { group_id: "vote", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing: .Eager { assignors: [.RoundRobin] } }) })?
             let refused = try c.poll()
             let code: Option<kafka.protocol.ErrorCode> = match move refused {
                 .Ok(l) => {
@@ -243,7 +243,7 @@ test "pattern subscription: matching topics join on the next metadata refresh, d
         MemoryControl.create_topic("orders.eu", 2)
         MemoryControl.create_topic("payments", 1)
         provide { Kafka.Live(memory_config()) } {
-            let g = GroupConsumer.new(GroupConfig { group_id: "pat", pattern: .Some(.Glob { glob: "orders.*" }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+            let g = GroupConsumer.new(GroupConfig { group_id: "pat", protocol: .Classic(ClassicProtocol { pattern: .Some(.Glob { glob: "orders.*" }) }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
             defer g.close()
             assert g.subscription().is_empty()
             let _ = poll_values(mut g, false)?

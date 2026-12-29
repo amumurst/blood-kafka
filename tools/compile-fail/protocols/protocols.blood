@@ -1,0 +1,24 @@
+/// Code that must not compile: each function mixes settings of the two group protocols. Each
+/// `GroupProtocol` variant carries only its own settings, so `tools/compile-fail/check.sh` expects
+/// `blood check` to refuse every one of them.
+namespace protocols
+
+/// Cooperative rebalancing is the classic protocol's; the consumer protocol's coordinator moves partitions itself.
+pub fn cooperative_consumer_protocol() -> kafka.GroupConfig {
+    kafka.GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(kafka.ConsumerProtocol { rebalancing: .Cooperative }) }
+}
+
+/// A client-side topic pattern is the classic protocol's; the consumer protocol subscribes by a broker-side regex.
+pub fn pattern_in_consumer_protocol() -> kafka.GroupConfig {
+    kafka.GroupConfig { group_id: "g", protocol: .Consumer(kafka.ConsumerProtocol { pattern: .Some(.Prefix { prefix: "t" }) }) }
+}
+
+/// The broker-side regular expression only exists in the consumer protocol.
+pub fn regex_in_classic_protocol(r: kafka.TopicRegex) -> kafka.GroupConfig {
+    kafka.GroupConfig { group_id: "g", protocol: .Classic(kafka.ClassicProtocol { regex: .Some(r.clone()) }) }
+}
+
+/// The session timeout is the broker's with the consumer protocol (group.consumer.session.timeout.ms).
+pub fn session_timeout_in_consumer_protocol() -> kafka.GroupConfig {
+    kafka.GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(kafka.ConsumerProtocol { session_timeout: std.time.seconds(10) }) }
+}

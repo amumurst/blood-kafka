@@ -7,6 +7,7 @@
 #   methods/  calls methods `kafka` keeps private                -> dot_call
 #   linear/   drops a lease, progress, consumer or producer     -> linear_not_consumed
 #   views/    changes a group consumer while a lease is out     -> live_view
+#   protocols/ mixes the classic and the consumer protocol's settings -> extra_struct_field
 #   forged/   builds a kafka.avro writer or schema by hand       -> privacy_violation
 # A refusal names its function, or (for name lookup, which runs before functions are known) the line
 # after the case's `pub fn`, so each case keeps its offending statement there.
@@ -68,5 +69,6 @@ run_case hidden unbound_name || fail=1
 run_case methods dot_call || fail=1
 run_case linear linear_not_consumed || fail=1
 run_case views live_view || fail=1
+run_case protocols extra_struct_field || fail=1
 run_case forged privacy_violation avro kafka_avro || fail=1
 exit $fail

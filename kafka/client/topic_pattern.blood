@@ -3,7 +3,7 @@
 /// small closed set of matchers: prefixes, globs, and their unions and differences.
 namespace kafka
 
-/// Which topics a `GroupConsumer` subscribes to when `GroupConfig.pattern` is set. The consumer
+/// Which topics a `GroupConsumer` subscribes to when `ClassicProtocol.pattern` is set. The consumer
 /// matches it against the cluster's topics (internal ones excluded, as Java's default
 /// `exclude.internal.topics` does) when it first joins, before every rejoin, and every
 /// `ClientConfig.metadata_max_age` (Java's `metadata.max.age.ms`) after that: a new topic that matches

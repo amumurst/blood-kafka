@@ -76,7 +76,7 @@ priv fn settings() -> (kafka.ProducerConfig, kafka.GroupConfig, kafka.TxnConfig)
         group_id: "orders",                                           // group.id
         topics: ["orders"],
         membership: .Static { instance_id: "orders-1" },              // group.instance.id
-        session_timeout: std.time.seconds(30),                        // session.timeout.ms
+        protocol: .Classic(kafka.ClassicProtocol { session_timeout: std.time.seconds(30) }),   // session.timeout.ms
         max_poll_records: 100,                                        // max.poll.records
         consumer: kafka.ConsumerConfig { isolation: .ReadCommitted, reset: .Latest, rack: "eu-north-1a" },
     }

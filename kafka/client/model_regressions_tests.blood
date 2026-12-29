@@ -120,7 +120,7 @@ test "model regression: an expired cooperative member doesn't commit over the me
             for p in 0..2i32 {
                 let _ = send_plain([memory_record(p, "a$p"), memory_record(p, "b$p")])?
             }
-            let config = GroupConfig { group_id: "c", topics: ["t"], rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+            let config = GroupConfig { group_id: "c", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing: .Cooperative }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
             let x = GroupConsumer.new(config.clone())?
             defer x.close()
             let first = x.poll()?

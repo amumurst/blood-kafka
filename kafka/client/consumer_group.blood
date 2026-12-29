@@ -15,19 +15,6 @@
 ///   without committing, as with the classic protocol, and rejoins with the same member id.
 namespace kafka
 
-/// Which group protocol a `GroupConsumer` speaks (Java's `group.protocol`).
-pub enum GroupProtocol {
-    /// JoinGroup, SyncGroup and Heartbeat, with the assignment computed by the group's leader (range)
-    /// and eager rebalancing. Java's `group.protocol=classic`. Works with every broker from Kafka 2.1.
-    Classic
-    /// ConsumerGroupHeartbeat (KIP-848): the coordinator computes the assignment and moves partitions
-    /// one at a time, so members keep the others through a rebalance. Java's `group.protocol=consumer`.
-    /// Needs Kafka 4.0 or newer: an older broker fails the first `poll` with `ClientError.Unsupported`
-    /// naming the protocol. `GroupConfig.session_timeout` and `heartbeat_interval` don't apply (the
-    /// broker's `group.consumer.session.timeout.ms` and `group.consumer.heartbeat.interval.ms` do).
-    Consumer { settings: ConsumerProtocol }
-}
-
 /// Settings of the consumer group protocol.
 pub struct ConsumerProtocol {
     /// `group.remote.assignor`: which of the broker's assignors computes the assignment.
@@ -79,17 +66,15 @@ pub fn TopicRegex.pattern(r: TopicRegex) -> str {
     r.pattern.clone()
 }
 
-/// Whether `p` subscribes by regular expression.
-priv fn subscribes_by_regex(p: GroupProtocol) -> bool {
-    p is .Consumer { settings } && settings.regex.is_some()
-}
-
 /// The consumer protocol's half of `check_group`.
-priv fn check_protocol(g: GroupConfig) fails { ClientError } {
-    if subscribes_by_regex(g.protocol) && !g.topics.is_empty() {
-        fail config_error("GroupConfig.topics must be empty when ConsumerProtocol.regex subscribes by regular expression.")
+priv fn check_protocol(g: GroupConfig, c: ConsumerProtocol) fails { ClientError } {
+    if g.topics.is_empty() && c.regex.is_none() {
+        fail config_error("GroupConfig.topics must name at least one topic, or ConsumerProtocol.regex be set.")
     }
-    if g.protocol is .Consumer { settings } && settings.assignor is .Named { name } {
+    if !g.topics.is_empty() && c.regex.is_some() {
+        fail config_error("Set GroupConfig.topics or ConsumerProtocol.regex, not both.")
+    }
+    if c.assignor is .Named { name } {
         require_id(name, "ServerAssignor.Named's name")?
     }
 }
@@ -563,118 +548,4 @@ priv fn consumer_leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError
 /// Whether `m` has an epoch its commits count in (`Member.has_generation`, which stays in its file).
 priv fn in_generation(m: Member) -> bool {
     m is .Joined { .. } | .Rebalancing { .. }
-}
-
-// ---------------------------------------------------------------- describing a consumer group
-
-/// Where a consumer-protocol group stands, as its coordinator says (KIP-848).
-@derive(Eq, Show)
-pub enum ConsumerGroupState {
-    /// No members.
-    Empty
-    /// The group epoch moved and the coordinator is computing the new target assignment.
-    Assigning
-    /// Members are moving towards the target: giving partitions back or waiting for them.
-    Reconciling
-    /// Every member owns its target.
-    Stable
-    /// The group is being removed.
-    Dead
-    /// A state newer than this client.
-    Other { name: str }
-}
-
-priv fn consumer_group_state(name: str) -> ConsumerGroupState {
-    match name {
-        "Empty" => .Empty
-        "Assigning" => .Assigning
-        "Reconciling" => .Reconciling
-        "Stable" => .Stable
-        "Dead" => .Dead
-        _ => .Other { name: name.clone() }
-    }
-}
-
-/// One member of a described consumer group.
-pub struct ConsumerGroupMember {
-    pub member_id: str
-    /// `group.instance.id` of a static member.
-    pub instance_id: Option<str>
-    /// `client.rack`, if the member sent one.
-    pub rack: Option<str>
-    /// The member's epoch: the group epoch it has caught up with.
-    pub epoch: i32
-    pub client_id: str
-    pub client_host: str
-    pub topics: Vec<str>
-    pub regex: Option<str>
-    /// What the member owns now.
-    pub assignment: Vec<TopicPartition>
-    /// What the assignor wants it to own once partitions have moved.
-    pub target: Vec<TopicPartition>
-}
-
-/// A consumer-protocol group, as `describe_consumer_group` returns it.
-pub struct ConsumerGroupDescription {
-    pub group_id: str
-    pub state: ConsumerGroupState
-    /// Goes up with every change of members or subscriptions.
-    pub epoch: i32
-    /// The epoch the target assignment was computed at.
-    pub assignment_epoch: i32
-    /// The server assignor that computed it.
-    pub assignor: str
-    pub members: Vec<ConsumerGroupMember>
-}
-
-priv fn described_partitions(ts: [kafka.protocol.DescribedTopicPartitions]) -> Vec<TopicPartition> {
-    let out: Vec<TopicPartition> = []
-    for t in ts {
-        for p in t.partitions {
-            out.push(TopicPartition { topic: t.topic.clone(), partition: p })
-        }
-    }
-    out
-}
-
-/// Describes consumer-protocol group `group_id` with ConsumerGroupDescribe (Java's
-/// `Admin.describeConsumerGroups` for a group of `group.protocol=consumer` members): its state, epochs,
-/// assignor, and every member with what it owns and what it is meant to own. Needs Kafka 4.0 or newer
-/// (`ClientError.Unsupported` otherwise); a group that isn't a consumer-protocol group fails with
-/// GROUP_ID_NOT_FOUND.
-pub fn describe_consumer_group(group_id: str) -> ConsumerGroupDescription needs { Kafka } fails { ClientError } {
-    let attempt: u32 = 0
-    loop {
-        let coordinator = find_coordinator(group_id)?
-        let ids: Vec<str> = [group_id.clone()]
-        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_consumer_group_describe_request(h, ids, false) }?
-        let groups = try { kafka.protocol.decode_consumer_group_describe_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
-            e => fail decode_error("consumer group describe response", move e)
-        }
-        let found = for g in groups {
-            if g.group_id == group_id {
-                break Option<kafka.protocol.DescribedConsumerGroup>.Some(g.clone())
-            }
-        } else { .None }
-        let .Some(g) = found else {
-            fail ClientError.Broker { context: "describe consumer group $group_id", error: kafka.protocol.ErrorCode.GroupIdNotFound, message: .Some("the response doesn't name the group") }
-        }
-        if g.error is .Some(error) {
-            if !error.is_retriable() || attempt >= Kafka.settings().retries {
-                fail ClientError.Broker { context: "describe consumer group $group_id", error, message: g.error_message.clone() }
-            }
-            attempt += 1
-            retry_wait(attempt)
-            continue
-        }
-        let members: Vec<ConsumerGroupMember> = []
-        for m in g.members {
-            members.push(ConsumerGroupMember {
-                member_id: m.member_id.clone(), instance_id: m.instance_id.clone(), rack: m.rack_id.clone(), epoch: m.member_epoch,
-                client_id: m.client_id.clone(), client_host: m.client_host.clone(), topics: m.subscribed_topic_names.clone(),
-                regex: m.subscribed_topic_regex.clone(), assignment: described_partitions(m.assignment), target: described_partitions(m.target_assignment),
-            })
-        }
-        return ConsumerGroupDescription { group_id: g.group_id.clone(), state: consumer_group_state(g.group_state), epoch: g.group_epoch, assignment_epoch: g.assignment_epoch, assignor: g.assignor_name.clone(), members }
-    }
 }

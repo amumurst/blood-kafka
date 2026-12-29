@@ -70,7 +70,7 @@ pub fn token_by_hand() needs { kafka.Network } {
 
 /// Switching a live member to the other group protocol would leave the coordinator with a member it can't reach.
 pub fn switch_protocol(mut g: kafka.GroupConsumer) {
-    g.group.protocol = .Classic
+    g.group.protocol = .Classic(kafka.ClassicProtocol {})
 }
 
 /// A regular expression made up past `TopicRegex.new` would skip its check (an empty pattern).

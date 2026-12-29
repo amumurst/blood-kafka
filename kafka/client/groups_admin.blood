@@ -114,6 +114,15 @@ pub enum MemberPartitions {
     Raw { metadata: Vec<u8>, assignment: Vec<u8> }
 }
 
+/// Which group protocol a group's members speak (Java's `GroupType`).
+@derive(Copy, Eq, Show)
+pub enum GroupType {
+    /// The classic protocol (JoinGroup and SyncGroup), or a group that only holds committed offsets.
+    Classic
+    /// The consumer group protocol (KIP-848, `GroupProtocol.Consumer`).
+    Consumer
+}
+
 /// A member of a group (Java's `MemberDescription`).
 pub struct MemberDescription {
     pub member_id: str
@@ -125,14 +134,17 @@ pub struct MemberDescription {
     pub assignment: MemberPartitions
 }
 
-/// A group as `describe_groups` finds it (Java's `ConsumerGroupDescription`).
+/// A group as `describe_groups` finds it (Java's `ConsumerGroupDescription`), of either protocol.
 pub struct GroupDescription {
     pub group_id: str
     pub state: GroupState
     pub protocol_type: str
-    /// The protocol the members agreed on: for a consumer group, the assignor ("range", "cooperative-sticky").
+    /// The protocol the members agreed on: for a consumer group, the assignor ("range", "cooperative-sticky";
+    /// the server assignor, such as "uniform", for a consumer-protocol group).
     pub protocol: str
     pub members: Vec<MemberDescription>
+    /// Which group protocol the members speak (Java's `GroupType`).
+    pub group_type: GroupType
     /// The broker coordinating the group.
     pub coordinator: kafka.protocol.NodeId
 }
@@ -142,13 +154,15 @@ pub fn GroupDescription.is_active(g: GroupDescription) -> bool {
     !(g.state is .Empty | .Dead)
 }
 
-/// Each group, in the order given (Java's `Admin.describeConsumerGroups`). A group that doesn't exist
-/// is `Dead` with no members, as Kafka reports it.
+/// Each group, in the order given (Java's `Admin.describeConsumerGroups`), whichever protocol its
+/// members speak. A group that doesn't exist is `Dead` with no members, as Kafka reports it.
 pub fn describe_groups(group_ids: [str]) -> Vec<GroupDescription> needs { Kafka } fails { ClientError } {
     [describe_group(id)? for id in group_ids]
 }
 
-/// One group, from its coordinator, retrying while the coordinator moves or loads.
+/// One group, from its coordinator, retrying while the coordinator moves or loads. Kafka reports a
+/// consumer-protocol group (KIP-848) to DescribeGroups as if it didn't exist, so such an answer is
+/// checked with ConsumerGroupDescribe, as Java's admin client does.
 priv fn describe_group(group_id: str) -> GroupDescription needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
@@ -161,6 +175,12 @@ priv fn describe_group(group_id: str) -> GroupDescription needs { Kafka } fails 
         let .Some(g) = groups.get_cloned(0) else {
             fail ClientError.Decode { context: "describe groups response", error: .UnknownCode { what: "missing group $group_id", code: 0 } }
         }
+        let missing = (g.error.is_none() && g.members.is_empty() && GroupState.parse(g.state) == .Dead) || g.error == .Some(.GroupIdNotFound)
+        if missing {
+            if consumer_protocol_group(group_id)? is .Some(d) {
+                return d
+            }
+        }
         if g.error is .Some(error) {
             if error.is_retriable() && attempt < Kafka.settings().retries {
                 attempt += 1
@@ -171,8 +191,24 @@ priv fn describe_group(group_id: str) -> GroupDescription needs { Kafka } fails 
         }
         let consumer = g.protocol_type == "consumer"
         let members: Vec<MemberDescription> = [MemberDescription { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(), assignment: member_assignment(consumer, m.metadata, m.assignment) } for m in g.members]
-        return GroupDescription { group_id: g.group_id.clone(), state: GroupState.parse(g.state), protocol_type: g.protocol_type.clone(), protocol: g.protocol.clone(), members, coordinator }
+        return GroupDescription { group_id: g.group_id.clone(), state: GroupState.parse(g.state), protocol_type: g.protocol_type.clone(), protocol: g.protocol.clone(), members, group_type: .Classic, coordinator }
     }
+}
+
+/// `group_id` as a consumer-protocol group, in `describe_groups`' terms; `.None` if it isn't one.
+priv fn consumer_protocol_group(group_id: str) -> Option<GroupDescription> needs { Kafka } fails { ClientError } {
+    let described = try describe_consumer_group(group_id)
+    let d = match move described {
+        .Ok(d) => d
+        .Err(ClientError.Broker { error: .GroupIdNotFound, .. }) => return .None
+        .Err(ClientError.Unsupported { .. }) => return .None                 // before Kafka 4.0: there are none
+        .Err(e) => fail e
+    }
+    let members: Vec<MemberDescription> = [MemberDescription {
+        member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(),
+        assignment: .Consumer { topics: m.topics.clone(), partitions: m.assignment.clone() },
+    } for m in d.members]
+    .Some(GroupDescription { group_id: d.group_id.clone(), state: d.state, protocol_type: "consumer", protocol: d.assignor.clone(), members, group_type: .Consumer, coordinator: d.coordinator })
 }
 
 /// A member's metadata and assignment, decoded if the group speaks the consumer protocol.
@@ -346,5 +382,89 @@ priv fn commit_outside_group(group_id: str, offsets: [PartitionOffset]) needs { 
             continue
         }
         fail ClientError.Broker { context: "committing offsets of group $group_id for ${f.topic}-${f.partition}", error, message: .None }
+    }
+}
+
+// ---------------------------------------------------------------- consumer-protocol groups (KIP-848)
+
+/// A member of a consumer-protocol group, as `describe_consumer_group` finds it.
+pub struct ConsumerGroupMember {
+    pub member_id: str
+    /// A static member's `group.instance.id`.
+    pub group_instance_id: Option<str>
+    pub client_id: str
+    /// Where the member connects from, as the broker saw it (such as "/10.0.0.1").
+    pub client_host: str
+    /// `client.rack`, if the member sent one.
+    pub rack: Option<str>
+    /// The member's epoch: the group epoch it has caught up with.
+    pub epoch: i32
+    /// What it subscribed to: topic names, or a broker-side regular expression.
+    pub topics: Vec<str>
+    pub regex: Option<str>
+    /// What the member owns now.
+    pub assignment: Vec<TopicPartition>
+    /// What the assignor wants it to own once partitions have moved.
+    pub target: Vec<TopicPartition>
+}
+
+/// A group of `GroupProtocol.Consumer` members, as `describe_consumer_group` finds it (Java's
+/// `ConsumerGroupDescription` of a group whose type is `consumer`).
+pub struct ConsumerGroupDescription {
+    pub group_id: str
+    /// `Empty`, `Assigning`, `Reconciling`, `Stable` or `Dead`.
+    pub state: GroupState
+    /// Goes up with every change of members or subscriptions.
+    pub epoch: i32
+    /// The epoch the target assignment was computed at.
+    pub assignment_epoch: i32
+    /// The server assignor that computed it.
+    pub assignor: str
+    pub members: Vec<ConsumerGroupMember>
+    /// The broker coordinating the group.
+    pub coordinator: kafka.protocol.NodeId
+}
+
+priv fn described_partitions(ts: [kafka.protocol.DescribedTopicPartitions]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for t in ts {
+        for p in t.partitions {
+            out.push(TopicPartition { topic: t.topic.clone(), partition: p })
+        }
+    }
+    out
+}
+
+/// Describes a group whose members speak the consumer group protocol (`GroupProtocol.Consumer`),
+/// with ConsumerGroupDescribe: its state, epochs, server assignor, and each member with what it owns
+/// and what it is meant to own. Needs Kafka 4.0 or newer (`ClientError.Unsupported` otherwise). A
+/// classic group, or none, fails with GROUP_ID_NOT_FOUND. `describe_groups` describes groups of
+/// either protocol, with less detail (no epochs or target assignments).
+pub fn describe_consumer_group(group_id: str) -> ConsumerGroupDescription needs { Kafka } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let ids: Vec<str> = [group_id.clone()]
+        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_consumer_group_describe_request(h, ids, false) }?
+        let groups = try { kafka.protocol.decode_consumer_group_describe_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("consumer group describe response", move e)
+        }
+        let .Some(g) = groups.get_cloned(0) else {
+            fail ClientError.Decode { context: "consumer group describe response", error: .UnknownCode { what: "missing group $group_id", code: 0 } }
+        }
+        if g.error is .Some(error) {
+            if error.is_retriable() && attempt < Kafka.settings().retries {
+                attempt += 1
+                retry_wait(attempt)
+                continue
+            }
+            fail ClientError.Broker { context: "describing consumer group $group_id", error, message: g.error_message.clone() }
+        }
+        let members: Vec<ConsumerGroupMember> = [ConsumerGroupMember {
+            member_id: m.member_id.clone(), group_instance_id: m.instance_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(),
+            rack: m.rack_id.clone(), epoch: m.member_epoch, topics: m.subscribed_topic_names.clone(), regex: m.subscribed_topic_regex.clone(),
+            assignment: described_partitions(m.assignment), target: described_partitions(m.target_assignment),
+        } for m in g.members]
+        return ConsumerGroupDescription { group_id: g.group_id.clone(), state: GroupState.parse(g.group_state), epoch: g.group_epoch, assignment_epoch: g.assignment_epoch, assignor: g.assignor_name.clone(), members, coordinator }
     }
 }

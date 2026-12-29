@@ -676,18 +676,14 @@ priv fn cg_describe_consumer_groups(s: MemState, req: kafka.protocol.ConsumerGro
             continue
         }
         let members: Vec<kafka.protocol.DescribedConsumerMember> = []
-        let settled = true
         for m in g.members {
-            if m.epoch != g.epoch || !same_partitions(m.owned, m.target) {
-                settled = false
-            }
             members.push(kafka.protocol.DescribedConsumerMember {
                 member_id: m.member_id.clone(), instance_id: m.instance_id.clone(), rack_id: m.rack_id.clone(), member_epoch: m.epoch,
                 client_id: m.client_id.clone(), client_host: "/memory", subscribed_topic_names: m.topics.clone(), subscribed_topic_regex: m.regex.clone(),
                 assignment: cg_described(s, m.owned), target_assignment: cg_described(s, m.target), member_type: 1,
             })
         }
-        let state = if g.members.is_empty() { "Empty" } else if settled { "Stable" } else { "Reconciling" }
+        let state = cg_state(g)
         out.push(kafka.protocol.DescribedConsumerGroup { group_id: id.clone(), group_state: state, group_epoch: g.epoch, assignment_epoch: g.epoch, assignor_name: g.assignor.clone(), members })
     }
     out
@@ -772,4 +768,14 @@ priv fn cg_foreign_commit_count(s: MemState, group_id: str) -> u64 {
         .Some(g) => g.foreign_commits
         .None => 0
     }
+}
+
+/// The group's state as Kafka names it: `Empty`, `Stable` once every member owns its target at the
+/// group epoch, `Reconciling` while partitions move.
+priv fn cg_state(g: MemConsumerGroup) -> str {
+    if g.members.is_empty() {
+        return "Empty"
+    }
+    let settled = g.members.all { m => m.epoch == g.epoch && same_partitions(m.owned, m.target) }
+    if settled { "Stable" } else { "Reconciling" }
 }

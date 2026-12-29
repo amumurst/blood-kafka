@@ -69,12 +69,21 @@ committed, and its records were or will be delivered again) or `.Rebalancing` (t
 coordinator refused the commit for a rebalance: the records may come again, here or to another member). Processing is
 at least once; for exactly once, see [Transactions](transactions.md).
 
-The consumer works in the same group as Java consumers. By default it speaks the classic group protocol (join, sync,
-heartbeat, leave); `GroupConfig.protocol` picks the consumer group protocol of Kafka 4.0 instead (KIP-848, below).
+The consumer works in the same group as Java consumers. `GroupConfig.protocol` picks the group protocol, and each
+choice carries only the settings that apply to it:
+
+- `.Classic(ClassicProtocol { .. })`, the default (Java's `group.protocol=classic`): join, sync, heartbeat and
+  leave, with the assignors and rebalancing below, subscription by `topics` or a client-side `pattern`, and the
+  member's own `session_timeout` and `heartbeat_interval`.
+- `.Consumer(ConsumerProtocol { .. })` (`group.protocol=consumer`, Kafka 4.0, KIP-848): the broker assigns, with a
+  server assignor, subscription by `topics` or a broker-side `regex`, and the broker's timings. See
+  [below](#the-consumer-group-protocol-kip-848).
+
+So a cooperative consumer-protocol member, or a classic one with a broker-side regular expression, doesn't compile.
 
 ### Assignors and rebalancing
 
-`GroupConfig.rebalancing` picks the rebalance protocol and the assignors the member offers (Java's
+`ClassicProtocol.rebalancing` picks the rebalance protocol and the assignors the member offers (Java's
 `partition.assignment.strategy`). The assignors are the Java client's, with the same protocol names and the same
 assignments, so Blood and Java members can share a group:
 
@@ -116,7 +125,8 @@ priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kaf
         include: std.Box.new(kafka.TopicPattern.Glob { glob: "orders.*" }),
         exclude: std.Box.new(kafka.TopicPattern.Glob { glob: "*.dlt" }),
     }
-    let config = kafka.GroupConfig { group_id: "orders", pattern: .Some(pattern), rebalancing: .Cooperative }
+    let classic = kafka.ClassicProtocol { pattern: .Some(pattern), rebalancing: .Cooperative }
+    let config = kafka.GroupConfig { group_id: "orders", protocol: .Classic(classic) }
     let g = kafka.GroupConsumer.new(config)?
     defer g.close()
     let seen: Vec<str> = []
@@ -134,11 +144,11 @@ priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kaf
 
 ### Subscribing by pattern
 
-`GroupConfig.pattern` subscribes to every topic that matches a `kafka.TopicPattern` instead of a fixed list (Java's
+`ClassicProtocol.pattern` subscribes to every topic that matches a `kafka.TopicPattern` instead of a fixed list (Java's
 `subscribe(Pattern)`). There are no regular expressions: a pattern is a `.Prefix`, a `.Glob` (`*` any run, `?` one
 character), or `.AnyOf` and `.Except` of those. Internal topics never match. The consumer matches the cluster's topics
 when it joins and every `ClientConfig.metadata_max_age` (Java's `metadata.max.age.ms`, 5 minutes) after that; a new
-topic that matches, or a deleted one, rejoins the group. Set `topics` or `pattern`, not both.
+topic that matches, or a deleted one, rejoins the group. Set `GroupConfig.topics` or `pattern`, not both.
 
 ### The consumer group protocol (KIP-848)
 
@@ -177,8 +187,8 @@ What stays the same: leases, `commit`, `accept`, `keep_alive`, `tick`, `close` a
   next owner starts where this member finished. A member never commits for a partition it no longer owns.
 - The member makes up its id (32 hex digits, `member_id()`) and `generation_id()` is its member epoch. A commit the
   coordinator refuses with `STALE_MEMBER_EPOCH` is retried once the heartbeat has caught up.
-- The broker owns the timing: `session_timeout`, `heartbeat_interval` and the assignor list are the broker's
-  (`group.consumer.*`), so those `GroupConfig` fields are not sent. `rebalance_timeout` still is.
+- The broker owns the timing: the session timeout and heartbeat interval are the broker's (`group.consumer.*`),
+  which is why `ConsumerProtocol` has no such fields. `GroupConfig.rebalance_timeout` is sent.
 - `ConsumerProtocol.assignor` picks the broker's assignor (`.Uniform`, `.Range`, or `.Named { name }` for a custom
   one); `.BrokerDefault` sends none. `ConsumerProtocol.regex` subscribes by an RE2 regular expression the broker
   evaluates, with `GroupConfig.topics` left empty; Blood doesn't parse it, and a bad one fails the first `poll` with
@@ -186,8 +196,8 @@ What stays the same: leases, `commit`, `accept`, `keep_alive`, `tick`, `close` a
 - On a broker without ConsumerGroupHeartbeat version 1, the first `poll` fails with `ClientError.Unsupported` naming
   the consumer group protocol. There is no silent fallback to the classic protocol: switch `protocol` back.
 
-`describe_consumer_group(group_id)` returns the group's state, epochs, assignor and each member's epoch, subscription
-and assigned and target partitions (ConsumerGroupDescribe).
+`describe_consumer_group(group_id)` (see [Admin](admin.md#consumer-groups)) returns the group's state, epochs, assignor
+and each member's epoch, subscription and assigned and target partitions (ConsumerGroupDescribe).
 
 ### Batching commits
 
@@ -217,9 +227,9 @@ Heartbeats go out from `poll`, so call it more often than the session timeout. W
 
 | Setting | Default | Java |
 |---|---|---|
-| `GroupConfig.session_timeout` | 45 s | `session.timeout.ms` |
-| `GroupConfig.heartbeat_interval` | 3 s | `heartbeat.interval.ms`; must be shorter than `session_timeout` |
-| `GroupConfig.rebalance_timeout` | 300 s | `max.poll.interval.ms` (the JoinGroup rebalance timeout) |
+| `ClassicProtocol.session_timeout` | 45 s | `session.timeout.ms` (the consumer protocol: the broker's) |
+| `ClassicProtocol.heartbeat_interval` | 3 s | `heartbeat.interval.ms`; must be shorter than `session_timeout` (the consumer protocol: the broker's) |
+| `GroupConfig.rebalance_timeout` | 300 s | `max.poll.interval.ms` (the rebalance timeout, both protocols) |
 | `GroupConfig.max_poll_records` | 500 | `max.poll.records`: the most records one lease holds |
 | `GroupConfig.membership` | `.Dynamic` | `.Static { instance_id }` is `group.instance.id` (Kafka 2.3 or newer) |
 

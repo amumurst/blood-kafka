@@ -29,7 +29,7 @@ fn pair_config(variant: u64) -> GroupConfig {
         3 => .Eager { assignors: [.RoundRobin] }
         _ => .Eager { assignors: [.Range] }
     }
-    GroupConfig { group_id: "pair", topics: ["t"], rebalancing, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+    GroupConfig { group_id: "pair", topics: ["t"], protocol: .Classic(ClassicProtocol { rebalancing }), consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
 }
 
 /// The partitions of `t` a member owns, as numbers, in order.

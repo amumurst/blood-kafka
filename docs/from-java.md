@@ -43,13 +43,13 @@ and choices are enums.
 |---|---|---|
 | `group.id` | `GroupConfig.group_id` | must not be empty |
 | `subscribe(topics)` | `GroupConfig.topics` | fixed for the consumer's life |
-| `subscribe(Pattern)` | `GroupConfig.pattern: .Some(TopicPattern...)` | prefixes, globs, `AnyOf` and `Except` instead of a regular expression; matched again every `metadata_max_age` |
-| `partition.assignment.strategy` | `GroupConfig.rebalancing` | `.Eager { assignors: [.Range] }` (default), `.RoundRobin`, `.Sticky`, `.CooperativeSticky`; `.Cooperative` for KIP-429 |
+| `subscribe(Pattern)` | `ClassicProtocol.pattern: .Some(TopicPattern...)` | prefixes, globs, `AnyOf` and `Except` instead of a regular expression; matched again every `metadata_max_age` |
+| `partition.assignment.strategy` | `ClassicProtocol.rebalancing` | `.Eager { assignors: [.Range] }` (default), `.RoundRobin`, `.Sticky`, `.CooperativeSticky`; `.Cooperative` for KIP-429 |
 | `assign(partitions)` | `Consumer.assign(topic, partitions, start)` | |
 | `group.instance.id` | `GroupConfig.membership: .Static { instance_id }` | Kafka 2.3 or newer |
-| `session.timeout.ms` | `GroupConfig.session_timeout` | 45 s |
-| `heartbeat.interval.ms` | `GroupConfig.heartbeat_interval` | 3 s; must be shorter than `session_timeout` |
-| `max.poll.interval.ms` | `GroupConfig.rebalance_timeout` | 300 s; the JoinGroup rebalance timeout |
+| `session.timeout.ms` | `ClassicProtocol.session_timeout` | 45 s; the broker's with the consumer protocol |
+| `heartbeat.interval.ms` | `ClassicProtocol.heartbeat_interval` | 3 s; must be shorter than `session_timeout`; the broker's with the consumer protocol |
+| `max.poll.interval.ms` | `GroupConfig.rebalance_timeout` | 300 s; the rebalance timeout of both protocols |
 | `max.poll.records` | `GroupConfig.max_poll_records` | 500 |
 | `fetch.max.wait.ms` | `ConsumerConfig.max_wait` | 500 ms |
 | `fetch.min.bytes`, `fetch.max.bytes` | `ConsumerConfig.min_bytes`, `max_bytes` | 1 byte, 50 MiB |
@@ -60,10 +60,10 @@ and choices are enums.
 | `seekToBeginning`, `seekToEnd`, `seek`, `offsetsForTimes` + `seek` | `StartFrom.Earliest`, `.Latest`, `.Offset { offset }`, `.Timestamp { at }` | with `assign` or `seek_to` |
 | `commitSync(offsets)` | `g.commit(lease.done())` | only processed records can be committed |
 | `ConsumerRebalanceListener` | `lease.rebalance` | a value on the poll that rejoined: `revoked` and `assigned` are what changed (`onPartitionsRevoked`, `onPartitionsAssigned`), `lost` is `onPartitionsLost` |
-| `group.protocol=consumer` (KIP-848) | `GroupConfig.protocol: .Consumer(ConsumerProtocol { .. })` | Kafka 4.0 or newer; `.Classic` is the default |
+| `group.protocol=classic`, `group.protocol=consumer` (KIP-848) | `GroupConfig.protocol: .Classic(ClassicProtocol { .. })` (default), `.Consumer(ConsumerProtocol { .. })` | the consumer protocol needs Kafka 4.0 or newer; each variant holds only the settings that apply to it |
 | `group.remote.assignor` | `ConsumerProtocol.assignor` | `.BrokerDefault`, `.Uniform`, `.Range`, `.Named { name }` |
-| `subscribe(SubscriptionPattern)` | `ConsumerProtocol.regex: .Some(TopicRegex.new(re2)?)` | consumer protocol only, with `GroupConfig.topics` empty; the broker evaluates it |
-| `Admin.describeConsumerGroups` (consumer protocol) | `kafka.describe_consumer_group(group_id)` | ConsumerGroupDescribe |
+| `subscribe(SubscriptionPattern)` | `ConsumerProtocol.regex: .Some(TopicRegex.new(re2)?)` | with `GroupConfig.topics` empty; the broker evaluates it |
+| `Admin.describeConsumerGroups` (a group of consumer-protocol members) | `kafka.describe_consumer_group(group_id)` | ConsumerGroupDescribe; `describe_groups` reports such a group as `Dead` |
 
 ## Transactions (`TxnConfig`)
 

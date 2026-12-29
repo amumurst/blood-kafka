@@ -191,7 +191,8 @@ priv fn rewind(group_id: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.Cl
 | Call | Java |
 |---|---|
 | `list_groups(states)` | `Admin.listConsumerGroups`, with `inStates`; every broker is asked |
-| `describe_groups(group_ids)` | `Admin.describeConsumerGroups` |
+| `describe_groups(group_ids)` | `Admin.describeConsumerGroups`, for groups of either protocol |
+| `describe_consumer_group(group_id)` | `Admin.describeConsumerGroups` of a consumer-protocol group, with its epochs and target assignment (Kafka 4.0, KIP-848) |
 | `delete_groups(group_ids)` | `Admin.deleteConsumerGroups` |
 | `delete_group_offsets(group_id, partitions)` | `Admin.deleteConsumerGroupOffsets` (Kafka 2.4 or newer) |
 | `alter_group_offsets(group_id, offsets)` | `Admin.alterConsumerGroupOffsets` |
@@ -202,6 +203,14 @@ A `GroupDescription` has the `state` (a `GroupState`: `Stable`, `PreparingRebala
 members. A member of a `consumer` group has its subscription and partitions decoded (`MemberPartitions.Consumer`);
 other protocols keep the coordinator's bytes (`.Raw`). A group nobody knows is described as `Dead`, as Java does.
 Filtering `list_groups` by state needs Kafka 2.6 or newer; without a filter, an older broker's listings have no state.
+
+Groups of both protocols (`GroupProtocol.Classic` and `.Consumer`) are listed, with protocol type `consumer`.
+`describe_groups` describes both too: Kafka answers DescribeGroups as if a consumer-protocol group didn't exist, so
+for such an answer it asks ConsumerGroupDescribe as well, as Java's admin client does; `group_type` says which kind it
+found (`.Classic` or `.Consumer`), and the `protocol` of a consumer-protocol group is its server assignor.
+`describe_consumer_group` gives the consumer protocol's own view, ConsumerGroupDescribe as is: the group epoch and
+assignment epoch, and each member's epoch, rack, subscription (topics or a regular expression), and its current and
+target partitions; it refuses a classic group with `GROUP_ID_NOT_FOUND`.
 
 `ResetTo` is `.Earliest`, `.Latest`, `.Time(t)` (the first offset at or after `t`, or the end) or `.Offset(n)` (moved into
 the log when outside it). Changing a group's offsets while it has members would race with their commits, so

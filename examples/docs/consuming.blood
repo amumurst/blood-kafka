@@ -81,7 +81,8 @@ priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kaf
         include: std.Box.new(kafka.TopicPattern.Glob { glob: "orders.*" }),
         exclude: std.Box.new(kafka.TopicPattern.Glob { glob: "*.dlt" }),
     }
-    let config = kafka.GroupConfig { group_id: "orders", pattern: .Some(pattern), rebalancing: .Cooperative }
+    let classic = kafka.ClassicProtocol { pattern: .Some(pattern), rebalancing: .Cooperative }
+    let config = kafka.GroupConfig { group_id: "orders", protocol: .Classic(classic) }
     let g = kafka.GroupConsumer.new(config)?
     defer g.close()
     let seen: Vec<str> = []
