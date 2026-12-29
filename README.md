@@ -101,10 +101,11 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 - Kafka **2.1 or newer**, up to 4.x. Each connection negotiates, per API, the newest version both sides speak.
 - `Producer`: idempotent by default, Java-compatible partitioning, batches and requests cut by size, retries with
   backoff until a delivery deadline, all five codecs, and a `SendError` that says what became of every record.
-- `Consumer` with manual assignment, and `GroupConsumer` (the classic group protocol with range, round robin, sticky and
-  cooperative sticky assignors, eager or cooperative rebalancing, subscription by topic pattern, static membership)
-  that commits only processed records and works in the same group as Java consumers. `read_committed`, offsets by
-  time, and rack-aware fetching from a follower (KIP-392).
+- `Consumer` with manual assignment, and `GroupConsumer` that commits only processed records and works in the same
+  group as Java consumers: the classic group protocol (range, round robin, sticky and cooperative sticky assignors,
+  eager or cooperative rebalancing, subscription by topic pattern), or the consumer group protocol of Kafka 4.0
+  (KIP-848: the broker assigns, partitions move one at a time, subscription by a broker-side regular expression);
+  static membership with both. `read_committed`, offsets by time, and rack-aware fetching from a follower (KIP-392).
 - Requests to several brokers overlap without threads (sends, fetches, offset lookups), and an idempotent producer keeps
   up to five batches per partition in flight.
 - Transactions: consume-transform-produce exactly once with `transaction_with`, or the owned `open` API, where a

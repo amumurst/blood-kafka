@@ -69,8 +69,8 @@ committed, and its records were or will be delivered again) or `.Rebalancing` (t
 coordinator refused the commit for a rebalance: the records may come again, here or to another member). Processing is
 at least once; for exactly once, see [Transactions](transactions.md).
 
-The consumer works in the same group as Java consumers. It speaks the classic group protocol (join, sync, heartbeat,
-leave), not KIP-848.
+The consumer works in the same group as Java consumers. By default it speaks the classic group protocol (join, sync,
+heartbeat, leave); `GroupConfig.protocol` picks the consumer group protocol of Kafka 4.0 instead (KIP-848, below).
 
 ### Assignors and rebalancing
 
@@ -139,6 +139,55 @@ priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kaf
 character), or `.AnyOf` and `.Except` of those. Internal topics never match. The consumer matches the cluster's topics
 when it joins and every `ClientConfig.metadata_max_age` (Java's `metadata.max.age.ms`, 5 minutes) after that; a new
 topic that matches, or a deleted one, rejoins the group. Set `topics` or `pattern`, not both.
+
+### The consumer group protocol (KIP-848)
+
+`GroupConfig.protocol: .Consumer(ConsumerProtocol { .. })` is Java's `group.protocol=consumer` (Kafka 4.0 or newer).
+The broker assigns the partitions and hands them over one at a time through heartbeats, so a member joining or leaving
+doesn't stop the rest of the group:
+
+<!-- from: examples/docs/consuming.blood#consumer_protocol -->
+```blood
+/// Consumes every `orders-*` topic in a consumer-protocol group (KIP-848, Kafka 4.0 or newer): the
+/// broker assigns the partitions, and moves them one at a time instead of stopping the whole group.
+priv fn consume_orders_topics() -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let protocol = kafka.GroupProtocol.Consumer(kafka.ConsumerProtocol {
+        assignor: .Uniform,                                         // group.remote.assignor
+        regex: .Some(kafka.TopicRegex.new("orders-.*")?),           // matched by the broker (RE2)
+    })
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders-all", topics: [], protocol })?
+    defer g.close()
+    let lease = g.poll()?                                           // a broker before 4.0: ClientError.Unsupported
+    if lease.rebalance is .Some(r) {
+        let _ = r.revoked                                           // only the partitions that moved away
+    }
+    let _ = g.commit(lease.done())?
+    [p.topic.clone() for p in g.assignment()]
+}
+```
+
+What stays the same: leases, `commit`, `accept`, `keep_alive`, `tick`, `close` and static membership
+(`GroupConfig.membership`, a static `close` leaves with epoch -2 so a restart keeps its partitions). What changes:
+
+- A `Rebalance` lists only what moved: `revoked` are the partitions given back, `assigned` the new ones; partitions
+  the member keeps appear in neither. `lost` still means they were taken away (the member was fenced or its session
+  ended) and the progress on them was not committed.
+- A heartbeat during a lease only notes the new assignment, and `keep_alive` answers `.Rebalancing` if partitions
+  must go back. They go at the next `poll`: it first commits the accepted progress on them, then lets go, so the
+  next owner starts where this member finished. A member never commits for a partition it no longer owns.
+- The member makes up its id (32 hex digits, `member_id()`) and `generation_id()` is its member epoch. A commit the
+  coordinator refuses with `STALE_MEMBER_EPOCH` is retried once the heartbeat has caught up.
+- The broker owns the timing: `session_timeout`, `heartbeat_interval` and the assignor list are the broker's
+  (`group.consumer.*`), so those `GroupConfig` fields are not sent. `rebalance_timeout` still is.
+- `ConsumerProtocol.assignor` picks the broker's assignor (`.Uniform`, `.Range`, or `.Named { name }` for a custom
+  one); `.BrokerDefault` sends none. `ConsumerProtocol.regex` subscribes by an RE2 regular expression the broker
+  evaluates, with `GroupConfig.topics` left empty; Blood doesn't parse it, and a bad one fails the first `poll` with
+  `INVALID_REGULAR_EXPRESSION`. `ConsumerConfig.rack` is sent as the member's rack.
+- On a broker without ConsumerGroupHeartbeat version 1, the first `poll` fails with `ClientError.Unsupported` naming
+  the consumer group protocol. There is no silent fallback to the classic protocol: switch `protocol` back.
+
+`describe_consumer_group(group_id)` returns the group's state, epochs, assignor and each member's epoch, subscription
+and assigned and target partitions (ConsumerGroupDescribe).
 
 ### Batching commits
 

@@ -6,7 +6,8 @@
 #
 # broker    a plain broker on localhost:9092: `blood test --tag broker`, after the Java transactional
 #           producer (tools/java-reference/txn-producer.scala) wrote the read_committed topic.
-# java      a plain broker and two Java consumer-group members (range, cooperative-sticky): `blood test --tag java`.
+# java      a plain broker and two Java consumer-group members (range, cooperative-sticky), and on 4.0 and later a
+#           third with group.protocol=consumer (group-member-848.scala): `blood test --tag java`.
 # sasl      tools/sasl-broker.sh (SASL_PLAINTEXT on 9093): `blood test --tag sasl`.
 # tls       tools/tls-broker.sh (SSL on 9094, SASL_SSL on 9095): `blood test --tag tls`.
 # registry  tools/registry-broker.sh (broker 9092, Schema Registry 8081): `blood test --tag registry`,
@@ -201,30 +202,45 @@ target_broker() {
     create_topic "$txn_topic" 1 >/dev/null || return 1
     echo "writing $txn_topic with the Java transactional producer"
     scala tools/java-reference/txn-producer.scala -- localhost:9092 "$txn_topic" || return 1
-    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_TXN_TOPIC="$txn_topic" \
+    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_VERSION="$version" KAFKA_IT_TXN_TOPIC="$txn_topic" \
         blood test --tag broker
 }
 
 target_java() {
     start_broker || return 1
     local topic="it-produce-$run" group="mixed-$run" coop_group="mixed-coop-$run" seconds=20
-    local log coop_log
+    local topic848="it-kip848-mixed-$run" group848="mixed848-$run"
+    local log coop_log log848
     log=$(mktemp)
     coop_log=$(mktemp)
-    dirs+=("$log" "$coop_log")
+    log848=$(mktemp)
+    dirs+=("$log" "$coop_log" "$log848")
     create_topic "$topic" 3 >/dev/null || return 1
     # The Java members outlive the Blood ones (the tests run one after the other); teardown stops them.
     echo "starting the Java group members in $group (range) and $coop_group (cooperative-sticky)"
-    scala tools/java-reference/group-member.scala -- localhost:9092 "$group" "$topic" $((seconds * 2 + 120)) range >"$log" 2>&1 &
+    scala tools/java-reference/group-member.scala -- localhost:9092 "$group" "$topic" $((seconds * 3 + 120)) range >"$log" 2>&1 &
     pids+=($!)
-    scala tools/java-reference/group-member.scala -- localhost:9092 "$coop_group" "$topic" $((seconds * 2 + 120)) cooperative-sticky >"$coop_log" 2>&1 &
+    scala tools/java-reference/group-member.scala -- localhost:9092 "$coop_group" "$topic" $((seconds * 3 + 120)) cooperative-sticky >"$coop_log" 2>&1 &
     pids+=($!)
     if ! wait_for "the Java members" 150 sh -c 'grep -q "java assigned" "$1" && grep -q "java assigned" "$2"' sh "$log" "$coop_log"; then
         tail -20 "$log" "$coop_log" >&2
         return 1
     fi
-    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_MIXED_GROUP="$group" KAFKA_IT_MIXED_COOP_GROUP="$coop_group" \
-        KAFKA_IT_MIXED_SECONDS="$seconds" blood test --tag java
+    if [ "$major" -ge 4 ]; then
+        # A consumer group protocol (KIP-848) member, in a group of its own.
+        create_topic "$topic848" 4 >/dev/null || return 1
+        echo "starting the Java consumer-protocol member in $group848"
+        scala tools/java-reference/group-member-848.scala -- localhost:9092 "$group848" "$topic848" $((seconds * 3 + 180)) >"$log848" 2>&1 &
+        pids+=($!)
+        if ! wait_for "the Java consumer-protocol member" 150 grep -q "java assigned" "$log848"; then
+            tail -20 "$log848" >&2
+            return 1
+        fi
+    fi
+    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_VERSION="$version" \
+        KAFKA_IT_MIXED_GROUP="$group" KAFKA_IT_MIXED_COOP_GROUP="$coop_group" KAFKA_IT_MIXED_SECONDS="$seconds" \
+        KAFKA_IT_MIXED_848_GROUP="$group848" KAFKA_IT_MIXED_848_TOPIC="$topic848" \
+        blood test --tag java
     local status=$?
     echo "  The range Java member's view:"
     sed 's/^/    /' "$log"
@@ -234,6 +250,10 @@ target_java() {
     if sed '/^java closing/q' "$coop_log" | grep -q -e "java revoked 0,1,2" -e "java lost"; then
         echo "  the cooperative-sticky Java member gave up all its partitions" >&2
         status=1
+    fi
+    if [ "$major" -ge 4 ]; then
+        echo "  The consumer-protocol Java member's view:"
+        sed 's/^/    /' "$log848"
     fi
     return $status
 }

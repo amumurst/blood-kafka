@@ -53,7 +53,8 @@ retriable broker codes and unknown topics are; the rest aren't.
 
 ## Broker error codes and what the client does
 
-Every error code of Kafka 3.9 is a variant of `kafka.protocol.ErrorCode` (`Unknown { code }` for a newer one), and
+Every error code of Kafka 3.9, and `INVALID_REGULAR_EXPRESSION` (128, Kafka 4.0), is a variant of
+`kafka.protocol.ErrorCode` (`Unknown { code }` for a newer one), and
 `ErrorCode.reaction()` puts each one in exactly one class. The match has no wildcard, so a code added without a class
 doesn't compile. The classes follow the Java client's exceptions:
 
@@ -62,16 +63,17 @@ doesn't compile. The classes follow the Java client's exceptions:
 | `Retry` | sends the request again after a backoff | `REQUEST_TIMED_OUT`, `COORDINATOR_LOAD_IN_PROGRESS`, `NOT_ENOUGH_REPLICAS`, `CONCURRENT_TRANSACTIONS` |
 | `RefreshMetadata` | reloads metadata (leaders, topics, controller), then retries | `NOT_LEADER_OR_FOLLOWER`, `UNKNOWN_TOPIC_OR_PARTITION`, `NOT_CONTROLLER` |
 | `RefreshCoordinator` | looks up the group or transaction coordinator again, then retries | `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE` |
-| `Rejoin` | the group member rejoins; a commit is refused with `.Rebalancing` | `REBALANCE_IN_PROGRESS`, `ILLEGAL_GENERATION`, `UNKNOWN_MEMBER_ID` |
+| `Rejoin` | the group member rejoins; a commit is refused with `.Rebalancing` | `REBALANCE_IN_PROGRESS`, `ILLEGAL_GENERATION`, `UNKNOWN_MEMBER_ID`, `FENCED_MEMBER_EPOCH` |
 | `Fence` | the transactional producer is fenced for good | `PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH` |
 | `Abort` | the transaction must be aborted; the producer goes on | `TRANSACTION_ABORTABLE`, `OUT_OF_ORDER_SEQUENCE_NUMBER` |
-| `Fail` | the error goes to the caller | authorization errors, `FENCED_INSTANCE_ID`, `MESSAGE_TOO_LARGE`, unknown codes |
+| `Fail` | the error goes to the caller | authorization errors, `FENCED_INSTANCE_ID`, `UNRELEASED_INSTANCE_ID`, `INVALID_REGULAR_EXPRESSION`, `MESSAGE_TOO_LARGE`, unknown codes |
 
 Retries stop after `ClientConfig.retries`, except for producing, which retries until `delivery_timeout` (see
 [Producing](producing.md)). A few requests handle a code their own way first: a fetch resets an `OFFSET_OUT_OF_RANGE`
 position (per `OffsetReset`) and fails on `CORRUPT_MESSAGE` (fetching again returns the same bytes), an idempotent
 produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a produce splits a batch refused with
-`MESSAGE_TOO_LARGE` or `RECORD_LIST_TOO_LARGE`, a join retries `MEMBER_ID_REQUIRED` with the id it was given, and
+`MESSAGE_TOO_LARGE` or `RECORD_LIST_TOO_LARGE`, a join retries `MEMBER_ID_REQUIRED` with the id it was given, a
+consumer-protocol commit refused with `STALE_MEMBER_EPOCH` is retried after a heartbeat, and
 `create_topics(.., .CreateIfMissing)` accepts `TOPIC_ALREADY_EXISTS`.
 
 ## "No common version"

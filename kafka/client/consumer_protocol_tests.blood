@@ -320,7 +320,7 @@ test "consumer protocol: settings that contradict each other fail in GroupConsum
     let both = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { regex: .Some(TopicRegex.new("t.*")?) }) })
     assert closed_reason(both).contains("regex")
     let neither = try GroupConsumer.new(GroupConfig { group_id: "g", topics: [], protocol: .Consumer(ConsumerProtocol {}) })
-    assert closed_reason(neither) == "GroupConfig.topics must name at least one topic."
+    assert closed_reason(neither).starts_with("GroupConfig.topics must name at least one topic")
     let unnamed = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { assignor: .Named { name: "" } }) })
     assert closed_reason(unnamed) != ""
     let empty = try TopicRegex.new("")

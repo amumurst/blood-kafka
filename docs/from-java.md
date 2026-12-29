@@ -60,6 +60,10 @@ and choices are enums.
 | `seekToBeginning`, `seekToEnd`, `seek`, `offsetsForTimes` + `seek` | `StartFrom.Earliest`, `.Latest`, `.Offset { offset }`, `.Timestamp { at }` | with `assign` or `seek_to` |
 | `commitSync(offsets)` | `g.commit(lease.done())` | only processed records can be committed |
 | `ConsumerRebalanceListener` | `lease.rebalance` | a value on the poll that rejoined: `revoked` and `assigned` are what changed (`onPartitionsRevoked`, `onPartitionsAssigned`), `lost` is `onPartitionsLost` |
+| `group.protocol=consumer` (KIP-848) | `GroupConfig.protocol: .Consumer(ConsumerProtocol { .. })` | Kafka 4.0 or newer; `.Classic` is the default |
+| `group.remote.assignor` | `ConsumerProtocol.assignor` | `.BrokerDefault`, `.Uniform`, `.Range`, `.Named { name }` |
+| `subscribe(SubscriptionPattern)` | `ConsumerProtocol.regex: .Some(TopicRegex.new(re2)?)` | consumer protocol only, with `GroupConfig.topics` empty; the broker evaluates it |
+| `Admin.describeConsumerGroups` (consumer protocol) | `kafka.describe_consumer_group(group_id)` | ConsumerGroupDescribe |
 
 ## Transactions (`TxnConfig`)
 
@@ -112,8 +116,9 @@ and choices are enums.
   with it (Java's default; see [Producing](producing.md#concurrent-requests)); requests to different brokers always
   overlap.
 - **`key.serializer`, `value.serializer` as classes.** The topic's types pick the formats at compile time.
-- **Regular expressions in `subscribe(Pattern)` and custom assignor classes.** A `TopicPattern` is a closed set of
-  matchers, and the assignors are the four built-in ones (without rack awareness).
+- **Client-side regular expressions in `subscribe(Pattern)`, and custom assignor classes.** A `TopicPattern` is a closed set of
+  matchers, and the classic assignors are the four built-in ones (without rack awareness). The consumer group protocol
+  takes a regular expression, but the broker evaluates it (`TopicRegex`).
 - **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` (Kerberos), and the
   built-in OIDC login handler (`sasl.oauthbearer.token.endpoint.url`).** Not supported yet; for OAUTHBEARER, a
   `TokenSource` layer of your own fetches tokens.

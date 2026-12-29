@@ -92,6 +92,9 @@ A rebalance is a value too: the `poll` that rejoined the group carries `lease.re
 and assigned and whether they were `lost` (taken away rather than handed back). There are no callbacks to register.
 With cooperative rebalancing the member keeps the partitions it is assigned again, with their progress, and only the
 revoked ones go; see [Consuming](consuming.md#assignors-and-rebalancing).
+With the consumer group protocol (KIP-848) partitions move one at a time through heartbeats, but the lease rule holds
+the same way: a heartbeat during a lease only notes what must go, and the next `poll` commits the accepted progress
+on those partitions before it lets them go (see [Consuming](consuming.md#the-consumer-group-protocol-kip-848)).
 
 ## Transactions: a token that proves one is open
 

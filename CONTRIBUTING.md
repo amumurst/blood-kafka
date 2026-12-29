@@ -55,7 +55,7 @@ A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
 
 ### Model tests
 
-Six tests in `kafka/client/` run random action sequences against the real client on the memory broker
+Seven tests in `kafka/client/` run random action sequences against the real client on the memory broker
 (`verify.check` over a `std.Tape`), check invariants after every step, and end with a drain that must
 deliver everything:
 
@@ -65,6 +65,7 @@ deliver everything:
 | `model: exactly` (`txn_model_tests.blood`) | consume-transform-produce through `transaction_with`: bodies that abort, fences by `expire_transaction` or a second producer with the same transactional id, lost AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit, EndTxn and Produce requests or replies (EndTxn faults queue up, so a commit's retries fail too), error codes, superseded progress; a restart after a fence or an outcome in doubt | the group's offsets move exactly when the transaction commits (in doubt: either way, as the restarted instance finds them); a read_committed read of the output holds each input once |
 | `model: idempotent` (`idempotent_model_tests.blood`, twice: default batches, and a batch per record so several of a partition are in flight) | sends to two partitions after lost replies, dropped requests, replies after the request timeout or the delivery deadline, retriable and fatal codes, on the first request of a send or the second; resending what came back `unsent` | each record at most once; every record reported written is there at its offset; nothing `unsent` is there; send order kept; `in_doubt` may be either |
 | `model: two members` (`two_members_tests.blood`) | two real `GroupConsumer`s interleaved: polls, commits, heartbeats, 50 s clock moves (a session expires), a member leaving and a new one joining; with the range assignor, and again with cooperative rebalancing, the sticky and the round robin assignor | no partition has two owners in the current generation; offsets as above; the drain splits the partitions and commits everything |
+| `model: consumer protocol` (`consumer_protocol_model_tests.blood`) | two `GroupConsumer`s on the consumer group protocol (KIP-848) interleaved: polls, commits, ticks, 5 s and 50 s clock moves, a member leaving and a new one joining, lost heartbeat replies, `FENCED_MEMBER_EPOCH` and `UNKNOWN_MEMBER_ID` | no partition owned by both while the broker counts both at their epochs; offsets as above; accepted progress on a revoked partition is committed before it goes; the broker never takes a commit for a partition the member doesn't own (`foreign_commits`); the drain splits the partitions and commits everything |
 
 A failure prints the violated invariant and the shrunk sequence of steps that led to it (verify shrinks the
 tape), with a replay token. Each test runs a fixed number of trials per seed (the `*_TRIALS` constant at the
@@ -115,7 +116,7 @@ By hand, against a broker you started yourself:
 podman run -d --name kafka -p 9092:9092 -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" docker.io/apache/kafka:3.9.0
 podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic it-txn-1 --partitions 1
 scala tools/java-reference/txn-producer.scala -- localhost:9092 it-txn-1   # transactions for the read_committed test
-KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_TXN_TOPIC=it-txn-1 blood test --tag broker
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_VERSION=3.9.0 KAFKA_IT_TXN_TOPIC=it-txn-1 blood test --tag broker
 ```
 
 | Variable | Used by | Meaning |
@@ -124,6 +125,8 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_TXN_TOPIC=it-txn-1 blo
 | `KAFKA_IT_RUN` | broker, java, acl | suffix for `it-produce` and `it-offsets` and the admin tests' topics, groups and ACLs (unset: the plain names) |
 | `KAFKA_IT_TXN_TOPIC` | broker | the topic txn-producer.scala wrote (default `it-txn`) |
 | `KAFKA_IT_MIXED_GROUP`, `KAFKA_IT_MIXED_COOP_GROUP`, `KAFKA_IT_MIXED_SECONDS` | java | the groups the range and the cooperative-sticky Java member are in; how long to poll (default 20) |
+| `KAFKA_IT_MIXED_848_GROUP`, `KAFKA_IT_MIXED_848_TOPIC` | java | the consumer-protocol group and four-partition topic of the Java member with `group.protocol=consumer` (Kafka 4.0 and newer) |
+| `KAFKA_IT_VERSION` | broker, java | the broker's Kafka version: before 4.0 the consumer-protocol tests expect `ClientError.Unsupported` or skip |
 | `KAFKA_IT_SASL_BOOTSTRAP` | sasl | `localhost:9093` from `tools/sasl-broker.sh` |
 | `KAFKA_IT_TLS_BOOTSTRAP`, `KAFKA_IT_TLS_CA` | tls | `localhost:9094` and `DIR/ca.pem` from `tools/tls-broker.sh DIR` |
 | `KAFKA_IT_REGISTRY` | registry, java-avro | `http://localhost:8081` from `tools/registry-broker.sh` |
@@ -143,7 +146,10 @@ The other targets by hand:
 # java: the Java members first, on the run's topic (create it with 3 partitions), then the tests.
 scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce-1 160 range &
 scala tools/java-reference/group-member.scala -- localhost:9092 mixed-coop it-produce-1 160 cooperative-sticky &
-KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_MIXED_GROUP=mixed-group KAFKA_IT_MIXED_COOP_GROUP=mixed-coop blood test --tag java
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_VERSION=3.9.0 KAFKA_IT_MIXED_GROUP=mixed-group KAFKA_IT_MIXED_COOP_GROUP=mixed-coop blood test --tag java
+# On Kafka 4.0 and newer, also a consumer-protocol Java member (topic with 4 partitions) and its variables:
+#   scala tools/java-reference/group-member-848.scala -- localhost:9092 mixed848 it-kip848-mixed 200 &
+#   KAFKA_IT_VERSION=4.0.0 KAFKA_IT_MIXED_848_GROUP=mixed848 KAFKA_IT_MIXED_848_TOPIC=it-kip848-mixed ...
 
 # sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret, and OAUTHBEARER with unsigned JWTs
 # (Kafka's unsecured validator) and 10 s sessions, so re-authentication is tested too.

@@ -102,8 +102,8 @@ the newest version worth its cost: the first flexible version, plus anything che
 | Produce | 7 to 9 | 9 | v8: per-record errors and an error message |
 | Fetch | 10 to 12 | 12 | v11: rack id, preferred read replica; v12: last fetched epoch |
 | ListOffsets | 4 to 6 | 6 | |
-| Metadata | 7 to 9 | 9 | v8: authorized operations |
-| OffsetCommit | 6 to 8 | 8 | v7: group instance id |
+| Metadata | 7 to 10 | 9 | v8: authorized operations; v10: topic ids, which the consumer group protocol needs |
+| OffsetCommit | 6 to 9 | 8 | v7: group instance id; v9: member epochs, which a consumer-protocol member must use |
 | OffsetFetch | 5 to 6 | 6 | |
 | FindCoordinator | 2 to 3 | 3 | |
 | JoinGroup | 3 to 6 | 6 | v5: group instance id |
@@ -128,9 +128,12 @@ the newest version worth its cost: the first flexible version, plus anything che
 | DeleteGroups | 1 to 2 | 2 | |
 | IncrementalAlterConfigs | 0 to 1 | 1 | Kafka 2.3 or newer |
 | OffsetDelete | 0 | never | Kafka 2.4 or newer |
+| ConsumerGroupHeartbeat | 1 | 0 | KIP-848, Kafka 4.0; v1: the member makes up its id (KIP-1082) |
+| ConsumerGroupDescribe | 0 to 1 | 0 | KIP-848, Kafka 4.0; v1: member type |
 
 Left out on purpose:
-- Fetch 13+ and Metadata 10+ identify topics by id. That's a different shape everywhere, for nothing this client uses.
+- Fetch 13+ identifies topics by id. That's a different shape everywhere, for nothing this client uses. Metadata 10
+  only adds the topic id next to the name; 11+ adds nothing this client uses.
 - Produce 10+, AddPartitionsToTxn 4+, EndTxn 4+ and the other KIP-890 versions (transaction verification on the broker)
   only pay off on the newest brokers, and change how a transaction is driven.
 - OffsetFetch 7 (`require_stable`) and 8+ (many groups per request), JoinGroup 7+ and ApiVersions 4 add nothing for
@@ -139,6 +142,8 @@ Left out on purpose:
   client joins don't need them.
 
 On older brokers, some features are missing:
+- The consumer group protocol (`GroupConfig.protocol: .Consumer(..)`, KIP-848) needs Kafka 4.0. Older brokers fail
+  the first `poll` with `ClientError.Unsupported`; there is no fallback to the classic protocol.
 - Static membership (`GroupConfig.membership: .Static { instance_id }`) needs Kafka 2.3. Older brokers get a clear
   error, not a silent dynamic member.
 - CreateTopics with -1 partitions or replication factor needs Kafka 2.4.

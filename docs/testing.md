@@ -193,9 +193,14 @@ groups and transactions (fencing, commit and abort markers, offsets committed wi
 fetches, and a retried EndTxn answered as Kafka's coordinator answers it: success for the result the transaction
 already ended with, `INVALID_TXN_STATE` for the other one or with nothing to end), idempotent sequence
 numbers (a retried batch with the same producer id, epoch and sequence is answered with its first offset and not
-written again; a gap, or a new epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), CreateTopics and DeleteTopics, and the admin
-APIs: topic and broker configs, CreatePartitions, consumer group administration, and ACLs (an authorizer that stores
-and matches them, enforcing none; `MemoryControl.set_authorizer(false)` makes every ACL call `SECURITY_DISABLED`).
+written again; a gap, or a new epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), CreateTopics and DeleteTopics, the admin
+APIs (topic and broker configs, CreatePartitions, consumer group administration, and ACLs: an authorizer that stores
+and matches them, enforcing none; `MemoryControl.set_authorizer(false)` makes every ACL call `SECURITY_DISABLED`),
+and the consumer group protocol (KIP-848: member epochs, partitions handed over only after their owner reports them
+released, `FENCED_MEMBER_EPOCH`, `UNKNOWN_MEMBER_ID`, `STALE_MEMBER_EPOCH` on commits, `UNRELEASED_INSTANCE_ID`, a
+member removed when it outlasts its rebalance timeout, the uniform and range server assignors, regular expressions
+made of literals, `.`, `*` and `\` escapes (anything else is `INVALID_REGULAR_EXPRESSION`), and ConsumerGroupDescribe;
+`add_consumer_ghost`, `member_epoch` and `foreign_commits` on `MemoryControl`; see `kafka/memory/consumer_groups_tests.blood`).
 See `kafka/memory/broker_tests.blood` and `kafka/memory/faults_tests.blood`.
 
 Admin requests get real answers, so `create_topics` (also with `.Validate`) and `delete_topics` work in tests:

@@ -97,7 +97,26 @@ priv fn consume_orders(polls: u64) -> Vec<str> needs { kafka.Kafka } fails { kaf
 }
 // end: cooperative
 
-test "consuming: report, replay, batching, topics and a cooperative pattern run on the memory broker" {
+// snippet: consumer_protocol
+/// Consumes every `orders-*` topic in a consumer-protocol group (KIP-848, Kafka 4.0 or newer): the
+/// broker assigns the partitions, and moves them one at a time instead of stopping the whole group.
+priv fn consume_orders_topics() -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let protocol = kafka.GroupProtocol.Consumer(kafka.ConsumerProtocol {
+        assignor: .Uniform,                                         // group.remote.assignor
+        regex: .Some(kafka.TopicRegex.new("orders-.*")?),           // matched by the broker (RE2)
+    })
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders-all", topics: [], protocol })?
+    defer g.close()
+    let lease = g.poll()?                                           // a broker before 4.0: ClientError.Unsupported
+    if lease.rebalance is .Some(r) {
+        let _ = r.revoked                                           // only the partitions that moved away
+    }
+    let _ = g.commit(lease.done())?
+    [p.topic.clone() for p in g.assignment()]
+}
+// end: consumer_protocol
+
+test "consuming: report, replay, batching, topics, a cooperative pattern and the consumer protocol run on the memory broker" {
     provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
         kafka.MemoryControl.add_node()
         kafka.MemoryControl.add_node()
@@ -117,5 +136,8 @@ test "consuming: report, replay, batching, topics and a cooperative pattern run 
         let seen = consume_orders(2)?
         let took: Vec<str> = ["took orders.eu-0", "took orders.eu-1"]
         assert seen == took
+        kafka.MemoryControl.create_topic("orders-eu", 1)
+        let topics = consume_orders_topics()?
+        assert topics == ["orders-eu"]
     }
 }

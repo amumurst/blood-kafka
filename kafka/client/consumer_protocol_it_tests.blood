@@ -1,0 +1,184 @@
+namespace kafka
+
+// Two Blood members on the consumer group protocol (KIP-848), against a real broker (tools/it.sh
+// broker --kafka 4.0) and the memory broker. On a broker older than 4.0 the broker test checks that
+// the first poll fails with ClientError.Unsupported instead. KAFKA_IT_VERSION, set by tools/it.sh,
+// says which broker it is.
+
+fn kip848_it_config(group: str, topic: str) -> GroupConfig {
+    GroupConfig {
+        group_id: group.clone(), topics: [topic.clone()],
+        consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Earliest },
+        protocol: .Consumer(ConsumerProtocol {}),
+    }
+}
+
+/// What the two members have seen.
+struct PairSeen {
+    values: Vec<str> = []
+    overlap: bool = false
+}
+
+/// One poll by `g`; everything it got is processed and committed.
+fn kip848_poll_commit(mut g: GroupConsumer, mut seen: PairSeen) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let l = g.poll()?
+    let n = l.len()
+    for i in 0..n {
+        let v = text(l.records[i].value)
+        if !seen.values.contains(v) {
+            seen.values.push(v)
+        }
+    }
+    let _ = g.commit(l.done())?
+    pause_if_idle(n == 0)
+}
+
+fn kip848_partitions(g: GroupConsumer) -> Vec<i32> {
+    let ps = [p.partition for p in g.assignment()]
+    ps.sort()
+    ps
+}
+
+/// Polls `a` and `b` in turn until they split the topic's four partitions at one epoch and have seen
+/// `want` distinct values; records any moment they both own a partition.
+fn kip848_settle(mut a: GroupConsumer, mut b: GroupConsumer, mut seen: PairSeen, want: u64, what: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(120)
+    loop {
+        kip848_poll_commit(mut a, mut seen)?
+        kip848_poll_commit(mut b, mut seen)?
+        let pa = kip848_partitions(a)
+        let pb = kip848_partitions(b)
+        if (pa.any { p => pb.contains(p) }) {
+            seen.overlap = true
+        }
+        if pa.len() == 2 && pb.len() == 2 && a.generation_id() == b.generation_id() && seen.values.len() >= want {
+            test_log("$what: A owns $pa, B owns $pb at epoch ${a.generation_id()}")
+            return
+        }
+        check(std.sys.Clock.now() < deadline, "$what in 120 s (A owns $pa at ${a.generation_id()}, B owns $pb at ${b.generation_id()}, ${seen.values.len()} of $want seen)")?
+    }
+}
+
+/// The shared scenario: A takes all four partitions, B joins and gets two once A gave them back, more
+/// records are split between them, everything is committed, and the group describes both.
+fn scenario_consumer_protocol_pair(topic: str, group: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    create_topics([NewTopic { name: topic.clone(), partitions: .Count(4) }], std.time.seconds(10), .CreateIfMissing)?
+    let first: Vec<ProducerRecord> = []
+    for p in 0..4i32 {
+        first.push(ProducerRecord { topic: topic.clone(), partition: .Some(p), value: bytes("first-$p") })
+    }
+    let _ = send_plain(first)?
+    let a = GroupConsumer.new(kip848_it_config(group, topic))?
+    defer a.close()
+    let seen = PairSeen {}
+    let deadline = deadline_in(60)
+    while kip848_partitions(a).len() < 4 || seen.values.len() < 4 {
+        kip848_poll_commit(mut a, mut seen)?
+        check(std.sys.Clock.now() < deadline, "A takes all four partitions in 60 s (owns ${kip848_partitions(a)})")?
+    }
+    let b = GroupConsumer.new(kip848_it_config(group, topic))?
+    defer b.close()
+    kip848_settle(mut a, mut b, mut seen, 4, "B joins")?
+    let more: Vec<ProducerRecord> = []
+    for p in 0..4i32 {
+        more.push(ProducerRecord { topic: topic.clone(), partition: .Some(p), value: bytes("more-$p") })
+    }
+    let _ = send_plain(more)?
+    kip848_settle(mut a, mut b, mut seen, 8, "more records")?
+    check(!seen.overlap, "A and B never owned a partition at the same time")?
+    for p in 0..4i32 {
+        let c = committed_offset(group, topic, p)?
+        check(c == 2, "partition $p committed at 2, not $c")?
+    }
+    let d = describe_consumer_group(group)?
+    check(d.members.len() == 2, "the group describes two members, not ${d.members.len()}")?
+    check(d.members.all { m => m.epoch == d.epoch }, "both members at the group epoch ${d.epoch}")?
+    check(a.member_id().len() == 32 && b.member_id().len() == 32, "members made up their ids")?
+}
+
+test "memory: two members on the consumer group protocol split a topic and hand partitions over" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            scenario_consumer_protocol_pair("pair-t", "pair-g")?
+        }
+    }
+}
+
+/// The broker's major version from KAFKA_IT_VERSION (tools/it.sh sets it); 0 if unset.
+fn it_kafka_major() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("KAFKA_IT_VERSION") ?? ""
+    let major = std.text.split(v, ".")
+    if major.is_empty() { 0 } else { std.num.parse_u64(major[0]) ?? 0 }
+}
+
+@tag("it", "broker")
+test "broker: two members on the consumer group protocol, or Unsupported before Kafka 4.0" {
+    provide { std.sys.Host, Network.Live } {
+        let run = std.sys.Env.var("KAFKA_IT_RUN") ?? "0"
+        let major = it_kafka_major()
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let topic = "it-kip848-$run"
+            let group = "kip848-$run"
+            if major >= 4 {
+                scenario_consumer_protocol_pair(topic, group)?
+            } else {
+                create_topics([NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
+                let g = GroupConsumer.new(kip848_it_config(group, topic))?
+                let polled = try g.poll()
+                let unsupported = match move polled {
+                    .Ok(l) => {
+                        let _ = g.accept(l.release())
+                        false
+                    }
+                    .Err(e) => e is .Unsupported { .. }
+                }
+                let _ = g.close()
+                test_log("Kafka major version $major: the consumer group protocol is refused with Unsupported: $unsupported")
+                assert unsupported
+            }
+        }
+    }
+}
+
+// Mixed consumer-protocol group with a Java member (tools/java-reference/group-member-848.scala,
+// group.protocol=consumer) in KAFKA_IT_MIXED_848_GROUP on KAFKA_IT_MIXED_848_TOPIC (four partitions).
+// tools/it.sh java starts it on Kafka 4.0 and newer; before 4.0 there is nothing to share.
+@tag("it", "java")
+test "broker: shares a consumer-protocol group with a Java consumer" {
+    provide { std.sys.Host, Network.Live } {
+        let major = std.num.parse_u64(std.text.split(it_env("KAFKA_IT_VERSION")?, ".")[0]) ?? 0
+        if major < 4 {
+            test_log("Kafka major version $major: no consumer group protocol to share")
+            return
+        }
+        let group = it_env("KAFKA_IT_MIXED_848_GROUP")?
+        let topic = it_env("KAFKA_IT_MIXED_848_TOPIC")?
+        let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let g = GroupConsumer.new(kip848_it_config(group, topic))?
+            defer g.close()
+            let seen = PairSeen {}
+            let start = std.sys.Clock.now()
+            let last: str = ""
+            let shared = false
+            while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+                kip848_poll_commit(mut g, mut seen)?
+                let now = kip848_partitions(g)
+                let shown = "$now"
+                if shown != last {
+                    test_log("blood epoch ${g.generation_id()} assigned $shown")
+                    last = shown
+                }
+                if now.len() > 0 && now.len() < 4 {
+                    shared = true
+                }
+            }
+            let d = describe_consumer_group(group)?
+            test_log("the group has ${d.members.len()} members at epoch ${d.epoch}, assignor ${d.assignor}")
+            assert shared
+            assert d.members.len() == 2
+        }
+    }
+}
