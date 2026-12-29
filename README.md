@@ -681,6 +681,10 @@ scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.j
 `read-ours.scala` goes the other way: it decodes batches this library wrote (`ours.txt`, one `BATCH <codec> <hex>` per
 line) with the Java client.
 
+## Licence
+
+Apache License 2.0, see [LICENSE](LICENSE).
+
 ---
 
 Apache Kafka is a registered trademark of the Apache Software Foundation. This project is not affiliated with it.
