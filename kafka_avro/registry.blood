@@ -176,11 +176,39 @@ priv fn registry_error(status: u16, body: [u8], subject: str, what: str) -> Regi
     .Rejected { status, code, message }
 }
 
+/// The `Authorization` header value for HTTP basic auth, Confluent's `basic.auth.user.info`:
+/// `Basic` and base64 of `user:password`. Pass it straight to
+/// `http.Client.DefaultHeader("Authorization", ..)`, which takes it over and wipes it when dropped.
+/// The `user:password` text made on the way is wiped too.
+pub fn basic_auth(user: str, password: str) -> str {
+    let pair = "$user:$password"
+    let bytes: [u8] = pair
+    let header = "Basic ${std.enc.base64_str(bytes, .Standard)}"
+    std.text.zeroize(mut pair)
+    header
+}
+
+/// Whether `url` carries credentials before its host (`http://user:secret@host`). The HTTP client
+/// refuses those, and its error would repeat the URL, secret and all.
+priv fn has_userinfo(url: str) -> bool {
+    let scheme_end = try { url.find("://")? } catch { std.NotFound { .. } => return false }
+    let bytes: [u8] = url
+    for i in scheme_end + 3..bytes.len() {
+        let b = bytes[i]
+        if b == 0x2f || b == 0x3f || b == 0x23 { return false }
+        if b == 0x40 { return true }
+    }
+    false
+}
+
 priv fn trim_slash(url: str) -> str {
     if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
 }
 
 priv fn call(req: http.ClientRequest, subject: str, what: str) -> Vec<u8> needs { http.Client } fails { RegistryError } {
+    if has_userinfo(req.url) {
+        fail .Unusable { reason: "the registry URL carries credentials (user:password@host); set them with http.Client.DefaultHeader(\"Authorization\", kafka.avro.basic_auth(user, password)) instead" }
+    }
     let resp = try { http.Client.execute(req)? } catch {
         e => fail .Unreachable { reason: e.describe() }
     }
@@ -323,6 +351,10 @@ priv fn referenced_schema(base: str, cache: std.sync.Shared<std.sync.Mutex<LiveC
 /// schema text and options, so each is asked for once. (Not by canonical form:
 /// that drops logical types, and a registry tells `"string"` and a `uuid` string apart.) The latest
 /// version of a subject isn't cached: asking again sees a newer one.
+///
+/// Credentials come from HTTP layers, not the URL: `http.Client.Bearer(token)` or
+/// `http.Client.DefaultHeader("Authorization", basic_auth(user, password))`. Errors never include
+/// request headers, and a URL with `user:password@` in it is refused without being repeated.
 pub layer Registry.Live(move url: str): Registry needs { http.Client } {
     let base: str = trim_slash(url)
     let cache: std.sync.Shared<std.sync.Mutex<LiveCache>> = std.sync.Shared.new_mutex(LiveCache {})

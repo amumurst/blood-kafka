@@ -187,7 +187,7 @@ What the types and services enforce:
   as `Undecodable`, for a dead-letter topic. A registry that can't be reached fails the call instead, because that's
   not the record's fault: retry, don't park it.
 - **Wiring:** `Registry.Live(url)` needs `http.Client`, so TLS, auth headers (`http.Client.Bearer`,
-  `http.Client.DefaultHeader` for basic auth) and retries come from HTTP layers. `Registry.Memory` is an in-memory
+  `http.Client.DefaultHeader` for basic auth, see "Registry auth" below) and retries come from HTTP layers. `Registry.Memory` is an in-memory
   registry for tests. Like a real one, it shares ids across subjects and refuses a version that isn't backward
   compatible with the subject's latest.
 
@@ -215,6 +215,36 @@ The same operations are on the `Registry` service: `Registry.register(subject, s
 `Registry.lookup(subject, schema, options)` and `Registry.latest(subject)` (a `SubjectVersion` with `subject`,
 `version`, `id` and the parsed `schema`). `Registry.Memory` answers like Confluent: versions count from 1 per
 subject, ids are shared across subjects, and a lookup or `latest` tells a missing subject from a missing schema.
+
+### Registry auth
+
+Credentials go on the HTTP client, as layers under `Registry.Live`. Basic auth, Confluent's
+`basic.auth.credentials.source=USER_INFO` with `basic.auth.user.info=user:password`:
+
+```blood
+provide { std.sys.Host } {
+    let user = std.sys.Env.var("REGISTRY_USER") ?? ""
+    let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
+        http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),
+        kafka.avro.Registry.Live("https://registry.example.com"),
+    } {
+        let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp })?
+        // ...
+    }
+}
+```
+
+A bearer token (`bearer.auth.credentials.source=STATIC_TOKEN`) is `http.Client.Bearer(token)` in place of the
+`DefaultHeader` line. `http.Client.Live` works in place of `http.ClientFetch(..)` too, with `std.tasks.Tasks` provided.
+
+`kafka.avro.basic_auth(user, password)` builds the header value, `Basic ` and base64 of `user:password`, and wipes
+the `user:password` text it makes on the way. The layers take the value over and wipe it when they're dropped.
+Nothing in `kafka.avro` logs requests, and `RegistryError` messages hold the registry's answer, never request headers.
+Don't put credentials in the URL: the HTTP client refuses `https://user:password@host` and its error would repeat
+the URL, so `Registry.Live` refuses such a URL itself, without repeating it.
 
 ### Subject names
 

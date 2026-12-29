@@ -83,3 +83,43 @@ test "live: a subject is percent-encoded in the path" {
         assert Registry.lookup("shop/orders v", Order.avro_schema(), SchemaOptions {})? == 1
     }
 }
+
+fn stub_header(at: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    reqs[at].headers.get(name) ?? "<none>"
+}
+
+test "auth: basic auth is base64 of user:password" {
+    assert basic_auth("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+}
+
+test "auth: basic auth and bearer layers put Authorization on every registry request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Client.DefaultHeader("Authorization", basic_auth("sr-user", "sr-secret")), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_post("/subjects/orders-value/versions", 200, "{\"id\":7}")
+        http.ClientStubCtrl.on_get("/schemas/ids/8", 200, "{\"schema\":\"\\\"string\\\"\"}")
+        let _ = Registry.register("orders-value", Order.avro_schema(), SchemaOptions {})?
+        let _ = Registry.schema(8)?
+        assert stub_header(0, "Authorization") == basic_auth("sr-user", "sr-secret")
+        assert stub_header(1, "Authorization") == basic_auth("sr-user", "sr-secret")
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Client.Bearer("a-token"), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_get("/subjects/orders-value/versions/latest", 200, stub_answer(1, 1, "orders-value", "\"string\""))
+        let _ = Registry.latest("orders-value")?
+        assert stub_header(0, "Authorization") == "Bearer a-token"
+    }
+}
+
+test "auth: credentials in the registry URL are refused, and not repeated in the error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("https://sr-user:sr-secret@registry:8081") } {
+        let refused = try { let _ = Registry.schema(1)?; "" } catch { e => registry_failure(e) }
+        assert refused == "unusable: the registry URL carries credentials (user:password@host); set them with http.Client.DefaultHeader(\"Authorization\", kafka.avro.basic_auth(user, password)) instead"
+        assert !refused.contains("sr-secret")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry/team@sr") } {
+        http.ClientStubCtrl.on_get("/team@sr/schemas/ids/1", 200, "{\"schema\":\"\\\"string\\\"\"}")
+        // An @ after the host is no credential.
+        let r = try { let _ = Registry.schema(1)?; "ok" } catch { e => registry_failure(e) }
+        assert r == "ok"
+    }
+}
