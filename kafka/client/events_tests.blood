@@ -137,7 +137,7 @@ test "memory: Observed reports a retry, and a connection that broke and was open
             let _ = send_plain([memory_record(0, "a")])?
             let produced = requests_for(kafka.protocol.PRODUCE.key)
             assert produced.len() == 3
-            assert produced[1] is .Request { error, .. } && error.is_some()
+            assert produced[1] is .Request { error: .Some(ConnectionError.Closed), .. }
             let closed = false
             let reopened = false
             let retried = false
@@ -248,6 +248,22 @@ test "memory: Events.Silent drops what Observed emits" {
         provide { Kafka.Live(memory_config()), Events.Silent, Kafka.Observed } {
             let _ = send_plain([memory_record(0, "a")])?
             assert Kafka.take_events().is_empty()
+        }
+    }
+}
+
+test "memory: a request that timed out is reported with the connection error, typed" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Recording, Kafka.Observed } {
+            let _ = send_plain([memory_record(0, "warm-up")])?
+            MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(31))
+            let _ = send_plain([memory_record(0, "slow")])?
+            let produced = requests_for(kafka.protocol.PRODUCE.key)
+            assert produced.len() == 3
+            assert produced[0] is .Request { error: .None, .. }
+            assert produced[1] is .Request { error: .Some(ConnectionError.TimedOut { .. }), .. }
+            assert produced[2] is .Request { error: .None, .. }
         }
     }
 }

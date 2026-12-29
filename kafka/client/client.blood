@@ -687,9 +687,9 @@ priv fn Cluster.dispatch(mut c: Cluster, target: Target, sent: Sent, frame: [u8]
             c.conns.push_linear(move conn)
         }
         .Err(e) => {
-            let failure = conn_error(move e)
+            let failure = conn_error(e.clone())
             if c.observed {
-                c.note_request(target, sent.key, started, .Some(failure.show()))
+                c.note_request(target, sent.key, started, .Some(e))
             }
             c.break_link(move conn, failure)
             fail failure
@@ -738,9 +738,9 @@ priv fn Cluster.receive_one(mut c: Cluster, entry: Inflight) needs { Network, st
             c.release(entry.target, move conn)
         }
         .Err(e) => {
-            let failure = conn_error(move e)
+            let failure = conn_error(e.clone())
             if c.observed {
-                c.note_request(entry.target, entry.sent.key, entry.started, .Some(failure.show()))
+                c.note_request(entry.target, entry.sent.key, entry.started, .Some(e))
             }
             c.landed.insert(id, .Failed { error: failure.clone() })
             c.break_link(move conn, failure)
@@ -806,9 +806,9 @@ priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8
             c.release(target, move conn)
         }
         .Err(e) => {
-            let failure = conn_error(move e)
+            let failure = conn_error(e.clone())
             if c.observed {
-                c.note_request(target, sent.key, started, .Some(failure.show()))
+                c.note_request(target, sent.key, started, .Some(e))
             }
             c.break_link(move conn, failure)
             fail failure
@@ -1335,7 +1335,7 @@ priv fn Cluster.started(c: Cluster) -> u64 needs { std.sys.Clock } {
 }
 
 /// Keeps the `Event.Request` of a request to `target` that `started` (see `Cluster.started`).
-priv fn Cluster.note_request(mut c: Cluster, target: Target, api: i16, started: u64, move error: Option<str>) needs { std.sys.Clock } {
+priv fn Cluster.note_request(mut c: Cluster, target: Target, api: i16, started: u64, move error: Option<ConnectionError>) needs { std.sys.Clock } {
     if c.observed {
         c.events.push(request_event(target, api, std.sys.Clock.now() - started, error))
     }

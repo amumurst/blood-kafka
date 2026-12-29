@@ -14,12 +14,13 @@ namespace kafka
 
 /// Something the client did.
 pub enum Event {
-    /// A request got its response after `latency`, or failed on the connection with `error`. `api` is
-    /// the request's API key (`kafka.protocol.PRODUCE.key` and so on); `broker` is `.None` for a
-    /// bootstrap server. A Produce with acks=0 completes when it is sent. An error code in the response
-    /// is not a failed request: the caller handles it, and a retry shows as `Retry`. The handshake of a
-    /// new connection (ApiVersions, SASL) is part of `ConnectionOpened`, not a request of its own.
-    Request { api: i16, broker: Option<kafka.protocol.NodeId>, latency: std.time.Duration, error: Option<str> }
+    /// A request got its response after `latency`, or failed on the connection with `error` (match its
+    /// kind: `.TimedOut`, `.Closed`, ...). `api` is the request's API key (`kafka.protocol.PRODUCE.key`
+    /// and so on); `broker` is `.None` for a bootstrap server. A Produce with acks=0 completes when it is
+    /// sent. An error code in the response is not a failed request: the caller handles it, and a retry
+    /// shows as `Retry`. The handshake of a new connection (ApiVersions, SASL) is part of
+    /// `ConnectionOpened`, not a request of its own.
+    Request { api: i16, broker: Option<kafka.protocol.NodeId>, latency: std.time.Duration, error: Option<ConnectionError> }
     /// The client waited `waited` before retry number `attempt` (from 1) of a request.
     Retry { attempt: u32, waited: std.time.Duration }
     /// `broker` asked the client to hold its next request for `wait` (a quota, KIP-219).
@@ -165,7 +166,7 @@ priv fn log_event(e: Event) needs { std.Log } {
         .Request { api, broker, latency, error } => {
             let node = node_field(broker)
             match error {
-                .Some(reason) => std.Log.log(.Warn, "kafka", "request failed", [.Int("api", api.to_i64()), .Int("broker", node), .Uint("latency_ns", duration_ns(latency)), .Str("error", reason)])
+                .Some(reason) => std.Log.log(.Warn, "kafka", "request failed", [.Int("api", api.to_i64()), .Int("broker", node), .Uint("latency_ns", duration_ns(latency)), .Str("error", reason.show())])
                 .None => std.Log.log(.Debug, "kafka", "request", [.Int("api", api.to_i64()), .Int("broker", node), .Uint("latency_ns", duration_ns(latency))])
             }
         }
@@ -326,7 +327,7 @@ priv fn flush_events() needs { Kafka, Events } {
     }
 }
 
-priv fn request_event(target: Target, api: i16, ns: u64, move error: Option<str>) -> Event {
+priv fn request_event(target: Target, api: i16, ns: u64, move error: Option<ConnectionError>) -> Event {
     let broker: Option<kafka.protocol.NodeId> = match target {
         .Node(n) => .Some(n)
         .Bootstrap(_) => .None

@@ -37,7 +37,7 @@ when it starts, so the bootstrap connection `Kafka.Live` opened before isn't amo
 
 | `Event` | When |
 |---|---|
-| `Request { api, broker, latency, error }` | A request got its response, or failed on the connection with `error`. An error code in the response is not a failed request: the caller handles it, and a retry shows as `Retry`. A Produce with acks=0 completes when it is sent. The handshake of a new connection is part of `ConnectionOpened` |
+| `Request { api, broker, latency, error }` | A request got its response, or failed on the connection with `error`, a `ConnectionError` (`.TimedOut { op }`, `.Closed`, ...; `show()` for a sentence). An error code in the response is not a failed request: the caller handles it, and a retry shows as `Retry`. A Produce with acks=0 completes when it is sent. The handshake of a new connection is part of `ConnectionOpened` |
 | `Retry { attempt, waited }` | The client waited before retry number `attempt` (from 1) of a request |
 | `Throttled { broker, wait }` | A broker asked the client to hold its next request (a quota, KIP-219) |
 | `ConnectionOpened { broker, address }` | A connection was opened and its handshake (ApiVersions, SASL) went through |
