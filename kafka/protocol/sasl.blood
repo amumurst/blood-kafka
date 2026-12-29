@@ -1,4 +1,4 @@
-/// SASL: SaslHandshake v1 (not flexible) and SaslAuthenticate v2.
+/// SASL: SaslHandshake v1 (not flexible) and SaslAuthenticate v0 to v2.
 namespace kafka.protocol
 
 pub struct SaslHandshakeResponse {
@@ -6,17 +6,18 @@ pub struct SaslHandshakeResponse {
     pub mechanisms: Vec<str>
 }
 
-pub fn encode_sasl_handshake_request(correlation_id: i32, client_id: str, mechanism: str) -> Vec<u8> {
-    let e = begin_request(SASL_HANDSHAKE, correlation_id, client_id)
-    e.string(mechanism)
+pub fn encode_sasl_handshake_request(h: Header<SaslHandshakeApi>, mechanism: str) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(mechanism)
     finish_request(move e)
 }
 
-pub fn decode_sasl_handshake_response(mut d: kafka.wire.Decoder) -> SaslHandshakeResponse fails { kafka.wire.WireError } {
+pub fn decode_sasl_handshake_response(mut d: kafka.wire.Decoder, v: Version<SaslHandshakeApi>) -> SaslHandshakeResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let error_code = d.i16()?
     let mechanisms: Vec<str> = []
-    for _ in 0..(d.array_len()? ?? 0) {
-        mechanisms.push(d.string()?)
+    for _ in 0..(d.count()? ?? 0) {
+        mechanisms.push(d.str()?)
     }
     SaslHandshakeResponse { error_code, mechanisms }
 }
@@ -25,22 +26,24 @@ pub struct SaslAuthenticateResponse {
     pub error_code: i16
     pub error_message: Option<str>
     pub auth_bytes: Vec<u8>
-    /// How long the broker keeps the session before re-authentication is required; 0 for never.
+    /// How long the broker keeps the session before re-authentication is required; 0 for never, and
+    /// always 0 before v1.
     pub session_lifetime_ms: i64
 }
 
-pub fn encode_sasl_authenticate_request(correlation_id: i32, client_id: str, auth_bytes: [u8]) -> Vec<u8> {
-    let e = begin_request(SASL_AUTHENTICATE, correlation_id, client_id)
-    e.compact_bytes(auth_bytes)
-    e.no_tagged_fields()
+pub fn encode_sasl_authenticate_request(h: Header<SaslAuthenticateApi>, auth_bytes: [u8]) -> Vec<u8> {
+    let e = begin_request(h)
+    e.blob(auth_bytes)
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_sasl_authenticate_response(mut d: kafka.wire.Decoder) -> SaslAuthenticateResponse fails { kafka.wire.WireError } {
+pub fn decode_sasl_authenticate_response(mut d: kafka.wire.Decoder, v: Version<SaslAuthenticateApi>) -> SaslAuthenticateResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let error_code = d.i16()?
-    let error_message = d.compact_nullable_string()?
-    let auth_bytes = d.compact_bytes()?
-    let session_lifetime_ms = d.i64()?
-    d.skip_tagged_fields()?
+    let error_message = d.opt_str()?
+    let auth_bytes = d.blob()?
+    let session_lifetime_ms = if v.number >= 1 { d.i64()? } else { 0 }
+    d.tags()?
     SaslAuthenticateResponse { error_code, error_message, auth_bytes, session_lifetime_ms }
 }

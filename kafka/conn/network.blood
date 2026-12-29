@@ -13,6 +13,9 @@ pub linear struct Link {
     priv live: Option<Connection> = .None
     /// For memory links: the id the memory broker knows this link by.
     priv memory_id: u64 = 0
+    /// What the client and this broker agreed on in the handshake. Empty until then, so nothing but
+    /// ApiVersions can be encoded for a link that hasn't been through it.
+    priv versions: kafka.protocol.Versions = kafka.protocol.Versions.none()
 }
 
 pub service Network {
@@ -20,7 +23,7 @@ pub service Network {
     /// Sends one size-prefixed request frame.
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError };
     /// The body of the next response, after its header, which must carry `correlation_id`.
-    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError };
+    fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError };
     fn close(move link: Link);
 }
 
@@ -43,11 +46,11 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
         }
     }
 
-    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
+    fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
         let taken = std.mem.take(mut link.live)
         match move taken {
             .Some(conn) => {
-                let r = try conn.receive_within(api, correlation_id, timeout_ms)
+                let r = try conn.receive_within(header, correlation_id, timeout_ms)
                 link.put_back(conn)
                 r?
             }
@@ -56,8 +59,8 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
     }
 
     fn close(move link: Link) {
-        let Link { host, port, node_id, live, memory_id } = link
-        let _ = (host, port, node_id, memory_id)
+        let Link { host, port, node_id, live, memory_id, versions } = link
+        let _ = (host, port, node_id, memory_id, versions)
         match move live {
             .Some(conn) => conn.close()
             .None => {}
@@ -66,9 +69,9 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
 }
 
 /// Sends `frame` and returns the response body, waiting up to `timeout_ms`.
-pub fn Link.round_trip(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network } fails { ConnectionError } {
+pub fn Link.round_trip(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { Network } fails { ConnectionError } {
     Network.send(mut link, frame)?
-    Network.receive(mut link, api, correlation_id, timeout_ms)?
+    Network.receive(mut link, header, correlation_id, timeout_ms)?
 }
 
 /// Returns a live connection to its link after an operation took it out.

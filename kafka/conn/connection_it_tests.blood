@@ -24,29 +24,64 @@ fn it_bootstrap() -> (str, u16) needs { std.sys.Env } fails { ClientError } {
     (parts[0].clone(), port.to_u16())
 }
 
+/// Whether the connection agreed on the newest version of `A` this client speaks.
+fn agreed_newest<A: kafka.protocol.ApiKind>(t: kafka.protocol.Versions) -> bool {
+    let got = try t.get<A>()
+    match got {
+        .Ok(v) => v.number() == A.api().max
+        .Err(e) => {
+            let _ = dbg(e.show())
+            false
+        }
+    }
+}
+
+/// Runs ApiVersions on a fresh connection and returns what it agreed on.
+fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ClientError } {
+    let v = kafka.protocol.first_api_versions()
+    let id = c.correlation_id()
+    let frame = kafka.protocol.encode_api_versions_request(kafka.protocol.Header { version: v, correlation_id: id, client_id: c.client_id.clone() }, "blood-kafka", "0.1.0")
+    let body = try { c.round_trip(v.response_header(), id, frame)? } catch { e => fail conn_error(move e) }
+    let r = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body), v)? } catch { e => fail decode_error("api versions", move e) }
+    assert r.error_code == 0
+    r.negotiate()
+}
+
 @tag("it", "broker")
-test "broker: ApiVersions supports every pinned API version" {
+test "broker: a Kafka 3.9 broker agrees on the newest version of every API" {
     provide { std.sys.Host } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
+        let t = handshake(mut c)?
+        assert agreed_newest<kafka.protocol.ProduceApi>(t) && agreed_newest<kafka.protocol.FetchApi>(t)
+        assert agreed_newest<kafka.protocol.ListOffsetsApi>(t) && agreed_newest<kafka.protocol.MetadataApi>(t)
+        assert agreed_newest<kafka.protocol.OffsetCommitApi>(t) && agreed_newest<kafka.protocol.OffsetFetchApi>(t)
+        assert agreed_newest<kafka.protocol.FindCoordinatorApi>(t) && agreed_newest<kafka.protocol.JoinGroupApi>(t)
+        assert agreed_newest<kafka.protocol.HeartbeatApi>(t) && agreed_newest<kafka.protocol.LeaveGroupApi>(t)
+        assert agreed_newest<kafka.protocol.SyncGroupApi>(t) && agreed_newest<kafka.protocol.SaslHandshakeApi>(t)
+        assert agreed_newest<kafka.protocol.ApiVersionsApi>(t) && agreed_newest<kafka.protocol.CreateTopicsApi>(t)
+        assert agreed_newest<kafka.protocol.DeleteTopicsApi>(t) && agreed_newest<kafka.protocol.InitProducerIdApi>(t)
+        assert agreed_newest<kafka.protocol.AddPartitionsToTxnApi>(t) && agreed_newest<kafka.protocol.AddOffsetsToTxnApi>(t)
+        assert agreed_newest<kafka.protocol.EndTxnApi>(t) && agreed_newest<kafka.protocol.TxnOffsetCommitApi>(t)
+        assert agreed_newest<kafka.protocol.SaslAuthenticateApi>(t)
+    }
+}
+
+@tag("it", "broker")
+test "broker: an ApiVersions v0 request gets the broker's ranges" {
+    provide { std.sys.Host } {
+        let bootstrap = it_bootstrap()?
+        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
+        defer c.close()
+        // What a client gets when it retries after UNSUPPORTED_VERSION, at the oldest version.
+        let v0 = kafka.protocol.Versions.from_broker([kafka.protocol.ApiVersionRange { key: 18, min: 0, max: 0 }]).get<kafka.protocol.ApiVersionsApi>()?
         let id = c.correlation_id()
-        let frame = kafka.protocol.encode_api_versions_request(id, c.client_id, "blood-kafka", "0.1.0")
-        let body = c.round_trip(kafka.protocol.API_VERSIONS, id, frame)?
-        let r = kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body))?
+        let frame = kafka.protocol.encode_api_versions_request(kafka.protocol.Header { version: v0, correlation_id: id, client_id: c.client_id.clone() }, "blood-kafka", "0.1.0")
+        let body = c.round_trip(v0.response_header(), id, frame)?
+        let r = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body), v0)? } catch { e => fail decode_error("api versions", move e) }
         assert r.error_code == 0
-        let pinned: Vec<kafka.protocol.Api> = [
-            kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS, kafka.protocol.METADATA,
-            kafka.protocol.OFFSET_COMMIT, kafka.protocol.OFFSET_FETCH, kafka.protocol.FIND_COORDINATOR,
-            kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
-            kafka.protocol.SASL_HANDSHAKE, kafka.protocol.API_VERSIONS, kafka.protocol.SASL_AUTHENTICATE,
-        ]
-        for api in pinned {
-            if !r.supports(api) {
-                let _ = dbg("unsupported: ${std.text.show(api)}")
-            }
-            assert r.supports(api)
-        }
+        assert agreed_newest<kafka.protocol.FetchApi>(r.negotiate())
     }
 }
 
@@ -56,10 +91,12 @@ test "broker: Metadata lists the broker" {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
+        let t = handshake(mut c)?
+        let v = try { t.get<kafka.protocol.MetadataApi>()? } catch { e => fail ClientError.Unsupported { error: e } }
         let id = c.correlation_id()
-        let frame = kafka.protocol.encode_metadata_request(id, c.client_id, .None, false)
-        let body = c.round_trip(kafka.protocol.METADATA, id, frame)?
-        let r = kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(body))?
+        let frame = kafka.protocol.encode_metadata_request(kafka.protocol.Header { version: v, correlation_id: id, client_id: c.client_id.clone() }, .None, false)
+        let body = c.round_trip(v.response_header(), id, frame)?
+        let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(body), v)? } catch { e => fail decode_error("metadata", move e) }
         assert r.brokers.len() >= 1
         let _ = dbg("cluster ${r.cluster_id ?? "?"}: ${r.brokers.len()} broker(s), first ${r.brokers[0].host}:${r.brokers[0].port}, ${r.topics.len()} topic(s)")
     }

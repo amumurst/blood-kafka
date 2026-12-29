@@ -1,0 +1,169 @@
+namespace kafka
+
+// Version negotiation against the memory broker, made to act like an older broker with
+// `MemoryControl.offer_versions`.
+
+/// `ranges` without the API `key`.
+fn without(ranges: [kafka.protocol.ApiVersionRange], key: i16) -> Vec<kafka.protocol.ApiVersionRange> {
+    [r for r in ranges if r.key != key]
+}
+
+/// `ranges` with the API `key` offered in versions `min` to `max` only.
+fn narrowed(ranges: [kafka.protocol.ApiVersionRange], key: i16, min: i16, max: i16) -> Vec<kafka.protocol.ApiVersionRange> {
+    let out = without(ranges, key)
+    out.push(kafka.protocol.ApiVersionRange { key, min, max })
+    out
+}
+
+/// The `ClientError.Unsupported` message, or "" for any other outcome.
+fn unsupported_message(e: ClientError) -> str {
+    match e {
+        .Unsupported { error } => error.show()
+        _ => ""
+    }
+}
+
+test "memory: a Kafka 2.1 broker gets ApiVersions again in v2, then the oldest version of everything" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(oldest_versions())
+        MemoryControl.create_topic("t", 3)
+        let c = memory_client()?
+        defer c.close()
+        // The first ApiVersions (v3) is refused; the client asks again in the broker's newest, v2.
+        assert MemoryControl.requests(kafka.protocol.API_VERSIONS.key) == 2
+        assert MemoryControl.version_used(kafka.protocol.API_VERSIONS.key) == 2
+        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
+        assert meta.len() == 3 && meta[1].offset == 1
+
+        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        defer g.close(mut c)
+        let l = g.poll(mut c)?
+        let n = l.len()
+        assert g.commit(mut c, l.done())? == .Committed
+        assert n == 3
+        assert MemoryControl.committed("g", "t", 0) == 2 && MemoryControl.committed("g", "t", 1) == 1
+
+        let oldest: Vec<kafka.protocol.Api> = [
+            kafka.protocol.METADATA, kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS,
+            kafka.protocol.FIND_COORDINATOR, kafka.protocol.JOIN_GROUP, kafka.protocol.SYNC_GROUP,
+            kafka.protocol.OFFSET_FETCH, kafka.protocol.OFFSET_COMMIT,
+        ]
+        for a in oldest {
+            assert MemoryControl.version_used(a.key) == a.min
+        }
+    }
+}
+
+test "memory: against the default memory broker, the newest version of everything" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 3)
+        let c = memory_client()?
+        defer c.close()
+        assert MemoryControl.requests(kafka.protocol.API_VERSIONS.key) == 1
+        let g = joined_consumer(mut c, "g")?
+        g.close(mut c)
+        let newest: Vec<kafka.protocol.Api> = [
+            kafka.protocol.API_VERSIONS, kafka.protocol.METADATA, kafka.protocol.FIND_COORDINATOR, kafka.protocol.JOIN_GROUP,
+            kafka.protocol.SYNC_GROUP, kafka.protocol.OFFSET_FETCH, kafka.protocol.LEAVE_GROUP,
+        ]
+        for a in newest {
+            assert MemoryControl.version_used(a.key) == a.max
+        }
+    }
+}
+
+test "memory: transactions work against a Kafka 2.1 broker" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(oldest_versions())
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_committed_records_become_visible_together_aborted(mut c)?
+        scenario_a_second_producer_with_the_same(mut c)?
+        // TxnOffsetCommit v2 has no generation, so this relies on the transaction alone.
+        scenario_consume_transform_produce_an_aborted_transaction(mut c)?
+        assert MemoryControl.version_used(kafka.protocol.TXN_OFFSET_COMMIT.key) == 2
+        assert MemoryControl.version_used(kafka.protocol.END_TXN.key) == 1
+    }
+}
+
+test "memory: a broker with no common version of a required API fails the connect, naming it and both ranges" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(narrowed(memory_versions(), kafka.protocol.FETCH.key, 4, 9))
+        let c = try memory_client()
+        match move c {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => assert unsupported_message(e) == "no common version of Fetch: this client speaks Fetch versions 10 to 12, the broker offers 4 to 9 (Kafka 2.1 or newer is required)"
+        }
+    }
+}
+
+test "memory: an API the broker doesn't offer fails where it is first needed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(without(memory_versions(), kafka.protocol.JOIN_GROUP.key))
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        defer g.close(mut c)
+        let polled = try g.poll(mut c)
+        let message = match move polled {
+            .Ok(l) => {
+                let _ = g.accept(l.release())
+                ""
+            }
+            .Err(e) => unsupported_message(e)
+        }
+        assert message == "no common version of JoinGroup: this client speaks JoinGroup versions 3 to 6, the broker doesn't offer JoinGroup at all (Kafka 2.1 or newer is required)"
+        // Nothing went out in a version the broker didn't offer.
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 0
+    }
+}
+
+test "memory: a static member needs a broker that knows group instance ids" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        // Kafka 2.2: JoinGroup up to v4, which can't carry a group instance id.
+        MemoryControl.offer_versions(narrowed(memory_versions(), kafka.protocol.JOIN_GROUP.key, 0, 4))
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", group_instance_id: .Some("i-1") }, ConsumerConfig {}, ["t"])
+        defer g.close(mut c)
+        let polled = try g.poll(mut c)
+        let message = match move polled {
+            .Ok(l) => {
+                let _ = g.accept(l.release())
+                ""
+            }
+            .Err(e) => unsupported_message(e)
+        }
+        assert message == "static membership (a group instance id) needs JoinGroup versions 5 to 6, but the broker offers 0 to 4"
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 0
+    }
+}
+
+test "memory: admin against a Kafka 2.1 broker, where only broker defaults need a newer CreateTopics" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(oldest_versions())
+        let c = memory_client()?
+        defer c.close()
+        // validate_only is in CreateTopics v3 already: nothing is created, so creating it next still works.
+        c.validate_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
+        c.create_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
+        assert MemoryControl.version_used(kafka.protocol.CREATE_TOPICS.key) == 3
+        let defaults = try c.create_topics([NewTopic { name: "d" }], 10_000)
+        let message = match move defaults {
+            .Ok(_) => ""
+            .Err(e) => unsupported_message(e)
+        }
+        assert message == "creating a topic with the broker's default partitions or replication factor needs CreateTopics versions 4 to 7, but the broker offers 0 to 3"
+        assert MemoryControl.requests(kafka.protocol.CREATE_TOPICS.key) == 2
+        let names: Vec<str> = ["v"]
+        c.delete_topics(names, 10_000)?
+        assert MemoryControl.version_used(kafka.protocol.DELETE_TOPICS.key) == 3
+    }
+}

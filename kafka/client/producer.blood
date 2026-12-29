@@ -276,12 +276,10 @@ fn Client.produce_to(
             topics.push(kafka.protocol.TopicProduceData { topic: b.topic.clone(), partitions: [part] })
         }
     }
-    let id = c.correlation_id()
     let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: config.request_timeout_ms, topics }
-    let frame = kafka.protocol.encode_produce_request(id, c.config.client_id, req)
     let retry: Vec<PartitionBatch> = []
     if config.acks == .FireAndForget {
-        c.send_only(node, frame)?
+        c.send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }?
         for bi in mine {
             let b = batches[bi]
             for i in b.indices {
@@ -290,8 +288,8 @@ fn Client.produce_to(
         }
         return retry
     }
-    let body = c.call(node, kafka.protocol.PRODUCE, id, frame)?
-    let resp = try { kafka.protocol.decode_produce_response(mut kafka.wire.Decoder.new(body))? } catch {
+    let reply = c.call(node) { h => kafka.protocol.encode_produce_request(h, req) }?
+    let resp = try { kafka.protocol.decode_produce_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("produce response", move e)
     }
     for bi in mine {
@@ -394,10 +392,8 @@ pub fn Producer.send(mut p: Producer, mut c: Client, records: [ProducerRecord]) 
 fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let attempt: u32 = 0
     loop {
-        let id = c.correlation_id()
-        let frame = kafka.protocol.encode_init_producer_id_request(id, c.config.client_id, .None, std.i32.MAX, -1, -1)
-        let body = c.call_any(kafka.protocol.INIT_PRODUCER_ID, id, frame)?
-        let r = try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(body))? } catch {
+        let reply = c.call_any { h => kafka.protocol.encode_init_producer_id_request(h, .None, std.i32.MAX, -1, -1) }?
+        let r = try { kafka.protocol.decode_init_producer_id_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("init producer id response", move e)
         }
         if r.error_code == kafka.protocol.NONE {

@@ -8,7 +8,8 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 
 ## Scope
 
-- Kafka **2.8 or newer**. Each API is pinned to one flexible protocol version (see `kafka/protocol/header.blood`).
+- Kafka **2.1 or newer**, up to 4.x. Each connection negotiates, per API, the newest protocol version both sides
+  speak (see "Protocol versions" below).
 - Producer: Java-compatible partitioning (`murmur2`), one Produce request per leader, retries with metadata refresh,
   a `Delivery` choice (fire and forget, leader, all replicas, idempotent), all five codecs (none, gzip, snappy with xerial framing, lz4, zstd).
   `Producer` is idempotent by default (producer id and per-partition sequences), so retries never duplicate records.
@@ -445,6 +446,86 @@ Retries stop after `ClientConfig.retries`. A few requests handle a code their ow
 same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a join retries
 `MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(exists_ok: true)` accepts `TOPIC_ALREADY_EXISTS`.
 
+## Protocol versions
+
+Each connection starts with ApiVersions. Then, for every API, the client uses the newest version that both it and
+the broker speak. The client's ranges live in `kafka/protocol/header.blood`, and every encoder and decoder handles
+every version in its range. Old brokers get the classic encodings (plain strings and arrays, request header v1,
+response header v0). Newer ones get the flexible encodings (compact types, tagged fields).
+
+The types make it impossible to send a version the broker didn't agree to:
+- `Version<A>` is a version of one API (`A` is a marker type such as `FetchApi`). Only `kafka.protocol` can create
+  one: from the ranges agreed on a connection (`Versions.get<A>()`) or, on the serving side, from a request header
+  checked against the offered range. A `Version<FetchApi>` can't be handed to the Produce encoder.
+- Encoders take a `Header<A>`, and decoders take the `Version<A>` the request went out in. The client hands the
+  header to the encoder through a closure, so library code never picks a version itself:
+
+  ```blood
+  let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
+  let resp = kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)?
+  ```
+- A connection's `Versions` is empty until the handshake has filled it, so before that nothing but ApiVersions
+  can be encoded.
+
+If the broker answers the first ApiVersions (v3) with UNSUPPORTED_VERSION, which brokers older than 2.4 do, the
+client asks again in the broker's newest version. If there's no common version of Metadata, Produce, Fetch or
+ListOffsets, the connect fails. For any other API, the call that first needs it fails, before anything is sent.
+The error names the API and both ranges, e.g. `no common version of Fetch: this client speaks Fetch versions 10 to
+12, the broker offers 4 to 9 (Kafka 2.1 or newer is required)`.
+
+Some features need a newer version than the minimum. These calls raise the floor for that one request
+(`Client.call_from`) and say what needs it, e.g. `static membership (a group instance id) needs JoinGroup versions 5
+to 6, but the broker offers 0 to 4`.
+
+### The ranges
+
+Each minimum is the newest version Kafka 2.1 speaks. That makes Kafka 2.1 the oldest supported broker, the first
+one with zstd and the fetch and produce versions this client relies on. Every minimum is also at or above the
+versions Kafka 4.0 still accepts (KIP-896 removed the older ones), so the same ranges work against 2.1 through 4.x.
+A maximum is the newest version worth its cost: the first flexible version, plus anything cheap that adds
+something.
+
+| API | Versions | Flexible from | Above the minimum |
+|-----|----------|---------------|-------------------|
+| Produce | 7 to 9 | 9 | v8: per-record errors and an error message |
+| Fetch | 10 to 12 | 12 | v11: rack id, preferred read replica; v12: last fetched epoch |
+| ListOffsets | 4 to 6 | 6 | |
+| Metadata | 7 to 9 | 9 | v8: authorized operations |
+| OffsetCommit | 6 to 8 | 8 | v7: group instance id |
+| OffsetFetch | 5 to 6 | 6 | |
+| FindCoordinator | 2 to 3 | 3 | |
+| JoinGroup | 3 to 6 | 6 | v5: group instance id |
+| Heartbeat | 2 to 4 | 4 | v3: group instance id |
+| LeaveGroup | 2 to 5 | 4 | v3: a members list; v5: a reason the broker logs |
+| SyncGroup | 2 to 5 | 4 | v3: group instance id; v5: protocol type and name, which the broker checks |
+| SaslHandshake | 1 | never | |
+| ApiVersions | 0 to 3 | 3 | v1: throttle time; v3: client software name and version |
+| CreateTopics | 3 to 7 | 5 | v4: broker default partitions and replication factor; v5: the result config; v7: topic id |
+| DeleteTopics | 3 to 6 | 4 | v5: error message; v6: topics by name or id |
+| InitProducerId | 1 to 4 | 2 | v3: bump the epoch of a known producer id |
+| AddPartitionsToTxn | 1 to 3 | 3 | |
+| AddOffsetsToTxn | 1 to 3 | 3 | |
+| EndTxn | 1 to 3 | 3 | |
+| TxnOffsetCommit | 2 to 3 | 3 | v3: generation, member id and group instance id (fencing of zombie group members) |
+| SaslAuthenticate | 0 to 2 | 2 | v1: session lifetime |
+
+Left out on purpose:
+- Fetch 13+ and Metadata 10+ identify topics by id. That's a different shape everywhere, for nothing this client
+  uses.
+- Produce 10+, AddPartitionsToTxn 4+, EndTxn 4+ and the other KIP-890 versions (transaction verification on the
+  broker) only pay off on the newest brokers, and change how a transaction is driven.
+- OffsetFetch 7 (`require_stable`) and 8+ (many groups per request), JoinGroup 7+ and ApiVersions 4 add nothing
+  for this client yet.
+
+On older brokers, some features are missing:
+- Static membership (`GroupConfig.group_instance_id`) needs Kafka 2.3. Older brokers get a clear error, not a
+  silent dynamic member.
+- CreateTopics with -1 partitions or replication factor needs Kafka 2.4.
+- Before Kafka 2.5, TxnOffsetCommit carries no generation, so a zombie group member's transactional commit is
+  fenced by the transaction alone.
+- Before Kafka 2.5, InitProducerId can't bump the epoch of a known producer id. A producer that has to recover
+  starts again with a new id.
+
 ## Testing without a broker
 
 The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
@@ -473,10 +554,13 @@ test "a rebalance during a lease is seen, and the commit still lands" {
 - `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it
   and fences the producer.
 
-It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`. The memory broker
-speaks exactly the API versions this client pins. It covers producing, fetching, offsets, consumer groups and
-transactions (fencing, commit and abort markers, offsets committed with the transaction, read_committed fetches),
-and CreateTopics and DeleteTopics, but not sequence-number checks. See `kafka/memory/broker_tests.blood`.
+It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`, and
+`version_used` (the version of an API's last request). The memory broker negotiates like a real one. By default
+it offers every version this client speaks (`memory_versions()`). `offer_versions(ranges)` narrows that, e.g.
+`offer_versions(oldest_versions())` acts like Kafka 2.1 (see `kafka/memory/versions_tests.blood`). It covers
+producing, fetching, offsets, consumer groups and transactions (fencing, commit and abort markers, offsets
+committed with the transaction, read_committed fetches), and CreateTopics and DeleteTopics, but not
+sequence-number checks. See `kafka/memory/broker_tests.blood`.
 
 Admin requests get real answers, so `create_topics`, `validate_topics` and `delete_topics` work in tests:
 `TOPIC_ALREADY_EXISTS`, `INVALID_PARTITIONS`, `INVALID_REPLICATION_FACTOR` (it has one broker, so one replica
@@ -497,7 +581,7 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 |------|------|
 | `kafka/wire/` | Protocol primitive types (classic and compact encodings, varints, tagged fields) |
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
-| `kafka/protocol/` | Request/response messages, API versions, error codes |
+| `kafka/protocol/` | Request/response messages in every supported version, version negotiation (`Version<A>`, `Versions`), error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
 | `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>` |
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
@@ -579,6 +663,7 @@ checked against what Java actually writes. The scripts in `tools/java-reference/
 ```sh
 scala tools/java-reference/records.scala    # murmur2 and record batches for every codec
 scala tools/java-reference/messages.scala   # protocol requests and responses
+scala tools/java-reference/versions.scala -- kafka/protocol/java_vectors_tests.blood   # every message in every supported version
 scala tools/java-reference/avro.scala       # Avro binary and canonical form (Apache Avro 1.12)
 scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
 scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.json   # Schema.toString(true)

@@ -8,33 +8,43 @@ fn hex(s: str) -> Vec<u8> {
     b.into_vec()
 }
 
+/// A version of `A`, for testing encoders and decoders at any version.
+fn ver<A: ApiKind>(n: i16) -> Version<A> {
+    Version { number: n }
+}
+
+/// A request header for version `n` of `A`, with client id "app".
+fn hdr<A: ApiKind>(n: i16, correlation_id: i32) -> Header<A> {
+    Header { version: Version { number: n }, correlation_id, client_id: "app" }
+}
+
 test "ApiVersions v3 request matches the Java client" {
-    let got = encode_api_versions_request(7, "app", "blood-kafka", "0.1.0")
+    let got = encode_api_versions_request(hdr(3, 7), "blood-kafka", "0.1.0")
     assert got == hex("0000002100120003000000070003617070000c626c6f6f642d6b61666b6106302e312e3000")
 }
 
 test "ApiVersions v3 response decodes" {
     let bytes = hex("0000030000000000090000030000000c000000000000")
-    let r = decode_api_versions_response(mut kafka.wire.Decoder.new(bytes))?
+    let r = decode_api_versions_response(mut kafka.wire.Decoder.new(bytes), ver(3))?
     assert r.error_code == 0
     assert r.apis.len() == 2
     assert r.range(3) == .Some(ApiVersionRange { key: 3, min: 0, max: 12 })
-    assert r.supports(METADATA)
-    assert r.supports(Api { key: 0, version: 9 })
-    assert !r.supports(Api { key: 0, version: 10 })
-    assert !r.supports(FETCH)
+    let agreed = r.negotiate()
+    assert agreed.get<MetadataApi>()?.number() == 9
+    assert agreed.get<ProduceApi>()?.number() == 9
+    assert (try agreed.get<FetchApi>()) is .Err(_)
 }
 
 test "Metadata v9 request matches the Java client" {
     let topics: Vec<str> = ["orders"]
-    let got = encode_metadata_request(8, "app", .Some(topics), false)
+    let got = encode_metadata_request(hdr(9, 8), .Some(topics), false)
     assert got == hex("0000001b000300090000000800036170700002076f72646572730000000000")
 }
 
 test "Metadata v9 response decodes" {
     let bytes = hex("0000000003000000010362310000238400000000000203623200002385077261636b2d610003633100000001020000076f72646572730003000000000000000000010000000503000000010000000203000000010000000201000000000000010000000200000007030000000200000001020000000202000000010080000000008000000000")
     let d = kafka.wire.Decoder.new(bytes)
-    let r = decode_metadata_response(mut d)?
+    let r = decode_metadata_response(mut d, ver(9))?
     assert d.is_empty()
     assert r.brokers.len() == 2
     assert r.brokers[0].host == "b1"
@@ -61,14 +71,14 @@ test "Produce v9 request matches the Java client" {
     let batch: Vec<u8> = [1, 2, 3]
     let parts: Vec<PartitionProduceData> = [PartitionProduceData { partition: 2, records: batch }]
     let topics: Vec<TopicProduceData> = [TopicProduceData { topic: "orders", partitions: parts }]
-    let got = encode_produce_request(9, "app", ProduceRequest { topics })
+    let got = encode_produce_request(hdr(9, 9), ProduceRequest { topics })
     assert got == hex("00000029000000090000000900036170700000ffff0000753002076f7264657273020000000204010203000000")
 }
 
 test "Produce v9 response decodes, with per-partition errors" {
     let bytes = hex("02076f726465727303000000020000000000000000002affffffffffffffff0000000000000000010000000000030006ffffffffffffffffffffffffffffffffffffffffffffffff020000000104626164000b6e6f74206c656164657200000000000000")
     let d = kafka.wire.Decoder.new(bytes)
-    let r = decode_produce_response(mut d)?
+    let r = decode_produce_response(mut d, ver(9))?
     assert d.is_empty()
     let ps = r.topics[0].partitions
     assert r.topics[0].topic == "orders"
@@ -87,13 +97,13 @@ test "ListOffsets v6 request matches the Java client" {
         ListOffsetsPartition { partition: 1, timestamp: LATEST_TIMESTAMP },
     ]
     let topics: Vec<ListOffsetsTopic> = [ListOffsetsTopic { topic: "orders", partitions: parts }]
-    let got = encode_list_offsets_request(10, "app", READ_UNCOMMITTED, topics)
+    let got = encode_list_offsets_request(hdr(6, 10), READ_UNCOMMITTED, topics)
     assert got == hex("00000040000200060000000a000361707000ffffffff0002076f72646572730300000000fffffffffffffffffffffffe0000000001ffffffffffffffffffffffff000000")
 }
 
 test "ListOffsets v6 response decodes" {
     let d = kafka.wire.Decoder.new(hex("0000000002076f726465727302000000000000ffffffffffffffff000000000000000500000003000000"))
-    let r = decode_list_offsets_response(mut d)?
+    let r = decode_list_offsets_response(mut d, ver(6))?
     assert d.is_empty()
     let p = r.topics[0].partitions[0]
     assert p.offset == 5
@@ -103,13 +113,13 @@ test "ListOffsets v6 response decodes" {
 test "Fetch v12 request matches the Java client" {
     let parts: Vec<FetchPartition> = [FetchPartition { partition: 0, fetch_offset: 7 }]
     let topics: Vec<FetchTopic> = [FetchTopic { topic: "orders", partitions: parts }]
-    let got = encode_fetch_request(11, "app", FetchRequest { topics })
+    let got = encode_fetch_request(hdr(12, 11), FetchRequest { topics })
     assert got == hex("000000550001000c0000000b000361707000ffffffff000001f400000001032000000000000000ffffffff02076f72646572730200000000ffffffff0000000000000007ffffffffffffffffffffffff001000000000010100")
 }
 
 test "Fetch v12 response decodes" {
     let d = kafka.wire.Decoder.new(hex("0000000000000000000002076f726465727302000000000000000000000000000a000000000000000a000000000000000000ffffffff04010203000000"))
-    let r = decode_fetch_response(mut d)?
+    let r = decode_fetch_response(mut d, ver(12))?
     assert d.is_empty()
     let p = r.topics[0].partitions[0]
     assert p.high_watermark == 10

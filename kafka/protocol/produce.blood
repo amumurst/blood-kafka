@@ -1,4 +1,4 @@
-/// Produce (key 0), v9.
+/// Produce (key 0), v7 to v9.
 namespace kafka.protocol
 
 /// Record batches (from `kafka.records.encode_batch`) for one partition.
@@ -45,52 +45,57 @@ pub struct ProduceResponse {
     pub throttle_time_ms: i32
 }
 
-pub fn encode_produce_request(correlation_id: i32, client_id: str, r: ProduceRequest) -> Vec<u8> {
-    let e = begin_request(PRODUCE, correlation_id, client_id)
-    e.compact_nullable_string(r.transactional_id)
+pub fn encode_produce_request(h: Header<ProduceApi>, r: ProduceRequest) -> Vec<u8> {
+    let e = begin_request(h)
+    e.opt_str(r.transactional_id)
     e.i16(r.acks)
     e.i32(r.timeout_ms)
-    e.compact_array_len(r.topics.len())
+    e.count(r.topics.len())
     for t in r.topics {
-        e.compact_string(t.topic)
-        e.compact_array_len(t.partitions.len())
+        e.str(t.topic)
+        e.count(t.partitions.len())
         for p in t.partitions {
             e.i32(p.partition)
-            e.compact_bytes(p.records)
-            e.no_tagged_fields()
+            e.blob(p.records)
+            e.tags()
         }
-        e.no_tagged_fields()
+        e.tags()
     }
-    e.no_tagged_fields()
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_produce_response(mut d: kafka.wire.Decoder) -> ProduceResponse fails { kafka.wire.WireError } {
+/// Record errors and the error message arrive from v8 on; before that they are empty.
+pub fn decode_produce_response(mut d: kafka.wire.Decoder, v: Version<ProduceApi>) -> ProduceResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let topics: Vec<TopicProduceResponse> = []
-    for _ in 0..(d.compact_array_len()? ?? 0) {
-        let topic = d.compact_string()?
+    for _ in 0..(d.count()? ?? 0) {
+        let topic = d.str()?
         let partitions: Vec<PartitionProduceResponse> = []
-        for _ in 0..(d.compact_array_len()? ?? 0) {
+        for _ in 0..(d.count()? ?? 0) {
             let partition = d.i32()?
             let error_code = d.i16()?
             let base_offset = d.i64()?
             let log_append_time_ms = d.i64()?
             let log_start_offset = d.i64()?
             let record_errors: Vec<RecordError> = []
-            for _ in 0..(d.compact_array_len()? ?? 0) {
-                let batch_index = d.i32()?
-                let message = d.compact_nullable_string()?
-                d.skip_tagged_fields()?
-                record_errors.push(RecordError { batch_index, message })
+            let error_message: Option<str> = .None
+            if v.number >= 8 {
+                for _ in 0..(d.count()? ?? 0) {
+                    let batch_index = d.i32()?
+                    let message = d.opt_str()?
+                    d.tags()?
+                    record_errors.push(RecordError { batch_index, message })
+                }
+                error_message = d.opt_str()?
             }
-            let error_message = d.compact_nullable_string()?
-            d.skip_tagged_fields()?
+            d.tags()?
             partitions.push(PartitionProduceResponse { partition, error_code, base_offset, log_append_time_ms, log_start_offset, record_errors, error_message })
         }
-        d.skip_tagged_fields()?
+        d.tags()?
         topics.push(TopicProduceResponse { topic, partitions })
     }
     let throttle_time_ms = d.i32()?
-    d.skip_tagged_fields()?
+    d.tags()?
     ProduceResponse { topics, throttle_time_ms }
 }

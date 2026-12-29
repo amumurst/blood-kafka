@@ -1,51 +1,315 @@
 /// Request/response framing: https://kafka.apache.org/protocol#protocol_messages
+///
+/// Every API has a range of versions this client can encode and decode (`Api`). Each connection asks
+/// the broker for its ranges (ApiVersions) and agrees, per API, on the highest version both sides speak
+/// (`Versions`). Encoders and decoders take a `Version<A>`, and the only way to get one is from that
+/// agreement, so a request can't go out in a version the broker didn't offer.
 namespace kafka.protocol
 
-/// An API key and the one version of it this client speaks. Pinned versions are all flexible
-/// (compact encodings + tagged fields), except SaslHandshake, which has no flexible version.
-/// All are supported by every broker from Kafka 2.8 on.
-@derive(Copy, Eq, Show)
+/// An API key and the versions of it this client encodes and decodes, oldest to newest.
+@derive(Copy, Eq)
 pub struct Api {
     pub key: i16
-    pub version: i16
-    /// Flexible versions use request header v2 and response header v1; the rest use v1 and v0.
-    pub flexible: bool = true
+    pub min: i16
+    pub max: i16
+    /// The first flexible version (compact encodings, tagged fields, request header v2 and response
+    /// header v1); `NEVER_FLEXIBLE` for an API that has none.
+    pub first_flexible: i16
 }
 
-pub const PRODUCE: Api = Api { key: 0, version: 9 }
-pub const FETCH: Api = Api { key: 1, version: 12 }
-pub const LIST_OFFSETS: Api = Api { key: 2, version: 6 }
-pub const METADATA: Api = Api { key: 3, version: 9 }
-pub const OFFSET_COMMIT: Api = Api { key: 8, version: 8 }
-pub const OFFSET_FETCH: Api = Api { key: 9, version: 6 }
-pub const FIND_COORDINATOR: Api = Api { key: 10, version: 3 }
-pub const JOIN_GROUP: Api = Api { key: 11, version: 6 }
-pub const HEARTBEAT: Api = Api { key: 12, version: 4 }
-pub const LEAVE_GROUP: Api = Api { key: 13, version: 4 }
-pub const SYNC_GROUP: Api = Api { key: 14, version: 4 }
-pub const SASL_HANDSHAKE: Api = Api { key: 17, version: 1, flexible: false }
-pub const API_VERSIONS: Api = Api { key: 18, version: 3 }
-pub const CREATE_TOPICS: Api = Api { key: 19, version: 7 }
-pub const DELETE_TOPICS: Api = Api { key: 20, version: 6 }
-pub const INIT_PRODUCER_ID: Api = Api { key: 22, version: 4 }
-pub const ADD_PARTITIONS_TO_TXN: Api = Api { key: 24, version: 3 }
-pub const ADD_OFFSETS_TO_TXN: Api = Api { key: 25, version: 3 }
-pub const END_TXN: Api = Api { key: 26, version: 3 }
-pub const TXN_OFFSET_COMMIT: Api = Api { key: 28, version: 3 }
-pub const SASL_AUTHENTICATE: Api = Api { key: 36, version: 2 }
+pub const NEVER_FLEXIBLE: i16 = std.i16.MAX
 
-/// Starts a size-prefixed request with header v2 (v1 for a non-flexible API). Write the body, then call `finish_request`.
-pub fn begin_request(api: Api, correlation_id: i32, client_id: str) -> kafka.wire.Encoder {
-    let e = kafka.wire.Encoder.new()
-    e.i32(0)
-    e.i16(api.key)
-    e.i16(api.version)
-    e.i32(correlation_id)
-    // client_id stays a classic nullable string in header v2, unlike the rest of a flexible message.
-    e.nullable_string(.Some(client_id.clone()))
-    if api.flexible {
-        e.no_tagged_fields()
+// Each minimum is the newest version Kafka 2.1 speaks, so the client works with Kafka 2.1 or newer, and
+// every minimum is still served by Kafka 4.0, which dropped old versions (KIP-896). See the README for
+// why each maximum is where it is.
+pub const PRODUCE: Api = Api { key: 0, min: 7, max: 9, first_flexible: 9 }
+pub const FETCH: Api = Api { key: 1, min: 10, max: 12, first_flexible: 12 }
+pub const LIST_OFFSETS: Api = Api { key: 2, min: 4, max: 6, first_flexible: 6 }
+pub const METADATA: Api = Api { key: 3, min: 7, max: 9, first_flexible: 9 }
+pub const OFFSET_COMMIT: Api = Api { key: 8, min: 6, max: 8, first_flexible: 8 }
+pub const OFFSET_FETCH: Api = Api { key: 9, min: 5, max: 6, first_flexible: 6 }
+pub const FIND_COORDINATOR: Api = Api { key: 10, min: 2, max: 3, first_flexible: 3 }
+pub const JOIN_GROUP: Api = Api { key: 11, min: 3, max: 6, first_flexible: 6 }
+pub const HEARTBEAT: Api = Api { key: 12, min: 2, max: 4, first_flexible: 4 }
+pub const LEAVE_GROUP: Api = Api { key: 13, min: 2, max: 5, first_flexible: 4 }
+pub const SYNC_GROUP: Api = Api { key: 14, min: 2, max: 5, first_flexible: 4 }
+pub const SASL_HANDSHAKE: Api = Api { key: 17, min: 1, max: 1, first_flexible: NEVER_FLEXIBLE }
+pub const API_VERSIONS: Api = Api { key: 18, min: 0, max: 3, first_flexible: 3 }
+pub const CREATE_TOPICS: Api = Api { key: 19, min: 3, max: 7, first_flexible: 5 }
+pub const DELETE_TOPICS: Api = Api { key: 20, min: 3, max: 6, first_flexible: 4 }
+pub const INIT_PRODUCER_ID: Api = Api { key: 22, min: 1, max: 4, first_flexible: 2 }
+pub const ADD_PARTITIONS_TO_TXN: Api = Api { key: 24, min: 1, max: 3, first_flexible: 3 }
+pub const ADD_OFFSETS_TO_TXN: Api = Api { key: 25, min: 1, max: 3, first_flexible: 3 }
+pub const END_TXN: Api = Api { key: 26, min: 1, max: 3, first_flexible: 3 }
+pub const TXN_OFFSET_COMMIT: Api = Api { key: 28, min: 2, max: 3, first_flexible: 3 }
+pub const SASL_AUTHENTICATE: Api = Api { key: 36, min: 0, max: 2, first_flexible: 2 }
+
+/// Every API this client speaks.
+pub fn client_apis() -> Vec<Api> {
+    [
+        PRODUCE, FETCH, LIST_OFFSETS, METADATA, OFFSET_COMMIT, OFFSET_FETCH, FIND_COORDINATOR, JOIN_GROUP,
+        HEARTBEAT, LEAVE_GROUP, SYNC_GROUP, SASL_HANDSHAKE, API_VERSIONS, CREATE_TOPICS, DELETE_TOPICS,
+        INIT_PRODUCER_ID, ADD_PARTITIONS_TO_TXN, ADD_OFFSETS_TO_TXN, END_TXN, TXN_OFFSET_COMMIT, SASL_AUTHENTICATE,
+    ]
+}
+
+/// The API with this key, if the client speaks it.
+pub fn api_of(key: i16) -> Option<Api> {
+    for a in client_apis() {
+        if a.key == key {
+            return .Some(a)
+        }
     }
+    .None
+}
+
+/// The API's name in the Kafka protocol guide.
+pub fn Api.name(a: Api) -> str {
+    match a.key {
+        0 => "Produce"
+        1 => "Fetch"
+        2 => "ListOffsets"
+        3 => "Metadata"
+        8 => "OffsetCommit"
+        9 => "OffsetFetch"
+        10 => "FindCoordinator"
+        11 => "JoinGroup"
+        12 => "Heartbeat"
+        13 => "LeaveGroup"
+        14 => "SyncGroup"
+        17 => "SaslHandshake"
+        18 => "ApiVersions"
+        19 => "CreateTopics"
+        20 => "DeleteTopics"
+        22 => "InitProducerId"
+        24 => "AddPartitionsToTxn"
+        25 => "AddOffsetsToTxn"
+        26 => "EndTxn"
+        28 => "TxnOffsetCommit"
+        36 => "SaslAuthenticate"
+        k => "API $k"
+    }
+}
+
+/// Whether `version` of this API is flexible.
+pub fn Api.is_flexible(a: Api, version: i16) -> bool {
+    version >= a.first_flexible
+}
+
+// ---------------------------------------------------------------- typed versions
+
+/// A type standing for one API, so that a `Version` of one API can't be handed to another's encoder.
+pub trait ApiKind {
+    fn api() -> Api;
+}
+
+@derive(Copy)
+pub struct ProduceApi {}
+@derive(Copy)
+pub struct FetchApi {}
+@derive(Copy)
+pub struct ListOffsetsApi {}
+@derive(Copy)
+pub struct MetadataApi {}
+@derive(Copy)
+pub struct OffsetCommitApi {}
+@derive(Copy)
+pub struct OffsetFetchApi {}
+@derive(Copy)
+pub struct FindCoordinatorApi {}
+@derive(Copy)
+pub struct JoinGroupApi {}
+@derive(Copy)
+pub struct HeartbeatApi {}
+@derive(Copy)
+pub struct LeaveGroupApi {}
+@derive(Copy)
+pub struct SyncGroupApi {}
+@derive(Copy)
+pub struct SaslHandshakeApi {}
+@derive(Copy)
+pub struct ApiVersionsApi {}
+@derive(Copy)
+pub struct CreateTopicsApi {}
+@derive(Copy)
+pub struct DeleteTopicsApi {}
+@derive(Copy)
+pub struct InitProducerIdApi {}
+@derive(Copy)
+pub struct AddPartitionsToTxnApi {}
+@derive(Copy)
+pub struct AddOffsetsToTxnApi {}
+@derive(Copy)
+pub struct EndTxnApi {}
+@derive(Copy)
+pub struct TxnOffsetCommitApi {}
+@derive(Copy)
+pub struct SaslAuthenticateApi {}
+
+impl ApiKind for ProduceApi { fn api() -> Api { PRODUCE } }
+impl ApiKind for FetchApi { fn api() -> Api { FETCH } }
+impl ApiKind for ListOffsetsApi { fn api() -> Api { LIST_OFFSETS } }
+impl ApiKind for MetadataApi { fn api() -> Api { METADATA } }
+impl ApiKind for OffsetCommitApi { fn api() -> Api { OFFSET_COMMIT } }
+impl ApiKind for OffsetFetchApi { fn api() -> Api { OFFSET_FETCH } }
+impl ApiKind for FindCoordinatorApi { fn api() -> Api { FIND_COORDINATOR } }
+impl ApiKind for JoinGroupApi { fn api() -> Api { JOIN_GROUP } }
+impl ApiKind for HeartbeatApi { fn api() -> Api { HEARTBEAT } }
+impl ApiKind for LeaveGroupApi { fn api() -> Api { LEAVE_GROUP } }
+impl ApiKind for SyncGroupApi { fn api() -> Api { SYNC_GROUP } }
+impl ApiKind for SaslHandshakeApi { fn api() -> Api { SASL_HANDSHAKE } }
+impl ApiKind for ApiVersionsApi { fn api() -> Api { API_VERSIONS } }
+impl ApiKind for CreateTopicsApi { fn api() -> Api { CREATE_TOPICS } }
+impl ApiKind for DeleteTopicsApi { fn api() -> Api { DELETE_TOPICS } }
+impl ApiKind for InitProducerIdApi { fn api() -> Api { INIT_PRODUCER_ID } }
+impl ApiKind for AddPartitionsToTxnApi { fn api() -> Api { ADD_PARTITIONS_TO_TXN } }
+impl ApiKind for AddOffsetsToTxnApi { fn api() -> Api { ADD_OFFSETS_TO_TXN } }
+impl ApiKind for EndTxnApi { fn api() -> Api { END_TXN } }
+impl ApiKind for TxnOffsetCommitApi { fn api() -> Api { TXN_OFFSET_COMMIT } }
+impl ApiKind for SaslAuthenticateApi { fn api() -> Api { SASL_AUTHENTICATE } }
+
+/// A version of API `A` that both ends of a connection speak. Other packages can't build one: it
+/// comes from `Versions.get` (the client's side of a handshake), `RequestHeader.version` (the broker's
+/// side) or `first_api_versions`.
+@derive(Copy, Eq)
+pub struct Version<A: ApiKind> {
+    priv number: i16
+}
+
+pub fn Version.number<A: ApiKind>(v: Version<A>) -> i16 {
+    v.number
+}
+
+pub fn Version.flexible<A: ApiKind>(v: Version<A>) -> bool {
+    A.api().is_flexible(v.number)
+}
+
+/// The response header that comes with this version: v1 for flexible versions, v0 otherwise and for
+/// every ApiVersions response.
+pub fn Version.response_header<A: ApiKind>(v: Version<A>) -> ResponseHeader {
+    let api = A.api()
+    if api.is_flexible(v.number) && api.key != API_VERSIONS.key { .V1 } else { .V0 }
+}
+
+/// The version to send the first ApiVersions request in: the newest this client speaks. A broker that
+/// doesn't know it answers in v0 with its own range, which `ApiVersionsResponse.retry_version` reads.
+pub fn first_api_versions() -> Version<ApiVersionsApi> {
+    Version { number: API_VERSIONS.max }
+}
+
+// ---------------------------------------------------------------- negotiation
+
+/// A broker's supported range for one API, from its ApiVersions response.
+@derive(Copy, Eq, Show)
+pub struct ApiVersionRange {
+    pub key: i16
+    pub min: i16
+    pub max: i16
+}
+
+/// The client and the broker have no version of an API in common, or none new enough for a feature.
+pub struct Unsupported {
+    /// The client's side, with `min` raised to what the feature needs.
+    pub api: Api
+    /// The broker's range, or `.None` if it doesn't offer the API at all.
+    pub broker: Option<ApiVersionRange>
+    /// What needed the newer version, if the client's own minimum wasn't the problem.
+    pub feature: Option<str> = .None
+}
+
+pub fn Unsupported.show(e: Unsupported) -> str {
+    let ours = "${e.api.name()} versions ${e.api.min} to ${e.api.max}"
+    let theirs = match e.broker {
+        .Some(r) => "the broker offers ${r.min} to ${r.max}"
+        .None => "the broker doesn't offer ${e.api.name()} at all"
+    }
+    match e.feature {
+        .Some(f) => "$f needs $ours, but $theirs"
+        .None => "no common version of ${e.api.name()}: this client speaks $ours, $theirs (Kafka 2.1 or newer is required)"
+    }
+}
+
+/// What one connection agreed on: for each API, the broker's range, from which `get` picks the highest
+/// version both sides speak. A connection that hasn't run ApiVersions yet has agreed on nothing.
+pub struct Versions {
+    priv broker: Vec<ApiVersionRange> = []
+}
+
+/// Nothing agreed yet: every `get` fails.
+pub fn Versions.none() -> Versions {
+    Versions {}
+}
+
+/// The agreement with a broker that sent these ranges.
+pub fn Versions.from_broker(broker: [ApiVersionRange]) -> Versions {
+    Versions { broker: broker.to_vec() }
+}
+
+/// The broker's range for `key`, if it offers the API.
+pub fn Versions.broker_range(t: Versions, key: i16) -> Option<ApiVersionRange> {
+    for r in t.broker {
+        if r.key == key {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// The highest version of `A` both sides speak.
+pub fn Versions.get<A: ApiKind>(t: Versions) -> Version<A> fails { Unsupported } {
+    let api = A.api()
+    t.pick(api, .None)?
+}
+
+/// The highest version of `A` both sides speak, if it is `from` or newer: for a feature the older
+/// versions can't express. `feature` names it in the error.
+pub fn Versions.get_from<A: ApiKind>(t: Versions, from: i16, feature: str) -> Version<A> fails { Unsupported } {
+    let api = A.api()
+    let raised = Api { min: std.num.max(api.min, from), ..api }
+    t.pick(raised, .Some(feature.clone()))?
+}
+
+fn Versions.pick<A: ApiKind>(t: Versions, api: Api, move feature: Option<str>) -> Version<A> fails { Unsupported } {
+    let broker = t.broker_range(api.key)
+    if broker is .Some(r) {
+        let top = std.num.min(r.max, api.max)
+        if top >= std.num.max(r.min, api.min) {
+            return Version { number: top }
+        }
+    }
+    fail Unsupported { api, broker, feature }
+}
+
+// ---------------------------------------------------------------- headers
+
+/// What a request needs besides its body: the agreed version, the correlation id and the client id.
+pub struct Header<A: ApiKind> {
+    pub version: Version<A>
+    pub correlation_id: i32
+    pub client_id: str
+}
+
+/// The two response header versions.
+@derive(Copy, Eq)
+pub enum ResponseHeader {
+    /// The correlation id.
+    V0
+    /// The correlation id and tagged fields.
+    V1
+}
+
+/// Starts a size-prefixed request with header v2 (v1 for a non-flexible version). Write the body,
+/// then call `finish_request`.
+pub fn begin_request<A: ApiKind>(h: Header<A>) -> kafka.wire.Encoder {
+    let flexible = h.version.flexible()
+    let e = kafka.wire.Encoder { out: std.bytes.Bytes.new(), flexible }
+    e.i32(0)
+    e.i16(A.api().key)
+    e.i16(h.version.number)
+    e.i32(h.correlation_id)
+    // client_id stays a classic nullable string in header v2, unlike the rest of a flexible message.
+    e.nullable_string(.Some(h.client_id.clone()))
+    e.tags()
     e
 }
 
@@ -57,11 +321,15 @@ pub fn finish_request(move e: kafka.wire.Encoder) -> Vec<u8> {
 }
 
 /// Reads a response header from a frame (without its size prefix) and returns its correlation id.
-/// ApiVersions responses always use header v0, so a client can parse one it can't fully understand.
-pub fn read_response_header(mut d: kafka.wire.Decoder, api: Api) -> i32 fails { kafka.wire.WireError } {
+pub fn read_response_header(mut d: kafka.wire.Decoder, header: ResponseHeader) -> i32 fails { kafka.wire.WireError } {
     let correlation_id = d.i32()?
-    if api.flexible && api.key != API_VERSIONS.key {
+    if header == .V1 {
         d.skip_tagged_fields()?
     }
     correlation_id
+}
+
+/// Points `d` at a response body of version `v`.
+pub fn reading<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) {
+    d.flexible = v.flexible()
 }

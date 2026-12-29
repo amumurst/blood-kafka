@@ -1,12 +1,6 @@
-/// ApiVersions (key 18), v3: the first request on every connection.
+/// ApiVersions (key 18), v0 to v3: the first request on every connection, which `negotiate`s the
+/// versions of everything else.
 namespace kafka.protocol
-
-@derive(Copy, Eq, Show)
-pub struct ApiVersionRange {
-    pub key: i16
-    pub min: i16
-    pub max: i16
-}
 
 pub struct ApiVersionsResponse {
     pub error_code: i16
@@ -14,7 +8,7 @@ pub struct ApiVersionsResponse {
     pub throttle_time_ms: i32
 }
 
-/// The broker's supported range for `api`, if it has one.
+/// The broker's supported range for `key`, if it has one.
 pub fn ApiVersionsResponse.range(r: ApiVersionsResponse, key: i16) -> Option<ApiVersionRange> {
     for a in r.apis {
         if a.key == key {
@@ -24,23 +18,34 @@ pub fn ApiVersionsResponse.range(r: ApiVersionsResponse, key: i16) -> Option<Api
     .None
 }
 
-/// Whether the broker accepts the version of `api` this client is pinned to.
-pub fn ApiVersionsResponse.supports(r: ApiVersionsResponse, api: Api) -> bool {
-    match r.range(api.key) {
-        .Some(a) => a.min <= api.version && api.version <= a.max
-        .None => false
-    }
+/// What the connection agrees on, from a successful response.
+pub fn ApiVersionsResponse.negotiate(r: ApiVersionsResponse) -> Versions {
+    Versions.from_broker(r.apis)
 }
 
-pub fn encode_api_versions_request(correlation_id: i32, client_id: str, software_name: str, software_version: str) -> Vec<u8> {
-    let e = begin_request(API_VERSIONS, correlation_id, client_id)
-    e.compact_string(software_name)
-    e.compact_string(software_version)
-    e.no_tagged_fields()
+/// After an UNSUPPORTED_VERSION answer, the version to ask again in: the highest the broker offers
+/// that this client speaks. `.None` if there is none, or the answer wasn't UNSUPPORTED_VERSION.
+pub fn ApiVersionsResponse.retry_version(r: ApiVersionsResponse) -> Option<Version<ApiVersionsApi>> {
+    if r.error_code != UNSUPPORTED_VERSION {
+        return .None
+    }
+    let agreed = try { Versions.from_broker(r.apis).get<ApiVersionsApi>()? } catch { Unsupported { .. } => return .None }
+    .Some(agreed)
+}
+
+/// v3 identifies the client by software name and version; earlier versions have an empty body.
+pub fn encode_api_versions_request(h: Header<ApiVersionsApi>, software_name: str, software_version: str) -> Vec<u8> {
+    let e = begin_request(h)
+    if h.version.number >= 3 {
+        e.str(software_name)
+        e.str(software_version)
+        e.tags()
+    }
     finish_request(move e)
 }
 
-pub fn decode_api_versions_response(mut d: kafka.wire.Decoder) -> ApiVersionsResponse fails { kafka.wire.WireError } {
+pub fn decode_api_versions_response(mut d: kafka.wire.Decoder, v: Version<ApiVersionsApi>) -> ApiVersionsResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let error_code = d.i16()?
     let apis: Vec<ApiVersionRange> = []
     if error_code == UNSUPPORTED_VERSION {
@@ -51,12 +56,11 @@ pub fn decode_api_versions_response(mut d: kafka.wire.Decoder) -> ApiVersionsRes
         }
         return ApiVersionsResponse { error_code, apis, throttle_time_ms: 0 }
     }
-    let n = d.compact_array_len()? ?? 0
-    for _ in 0..n {
+    for _ in 0..(d.count()? ?? 0) {
         apis.push(ApiVersionRange { key: d.i16()?, min: d.i16()?, max: d.i16()? })
-        d.skip_tagged_fields()?
+        d.tags()?
     }
-    let throttle_time_ms = d.i32()?
-    d.skip_tagged_fields()?
+    let throttle_time_ms = if v.number >= 1 { d.i32()? } else { 0 }
+    d.tags()?
     ApiVersionsResponse { error_code, apis, throttle_time_ms }
 }

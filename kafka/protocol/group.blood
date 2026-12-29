@@ -1,8 +1,21 @@
-/// Classic group membership: FindCoordinator v3, JoinGroup v6, SyncGroup v4, Heartbeat v4, LeaveGroup v4.
+/// Classic group membership: FindCoordinator v2 to v3, JoinGroup v3 to v6, SyncGroup v2 to v5,
+/// Heartbeat v2 to v4 and LeaveGroup v2 to v5.
 namespace kafka.protocol
 
 pub const COORDINATOR_GROUP: i8 = 0
 pub const COORDINATOR_TRANSACTION: i8 = 1
+
+/// The first version of `api` that carries a group instance id, which a static member must send
+/// (Kafka 2.3 and newer); -1 for an API that doesn't carry one. Older versions would silently make the
+/// member dynamic.
+pub fn static_membership_from(api: Api) -> i16 {
+    match api.key {
+        8 => 7
+        11 => 5
+        12 | 13 | 14 | 28 => 3
+        _ => -1
+    }
+}
 
 pub struct FindCoordinatorResponse {
     pub throttle_time_ms: i32
@@ -13,22 +26,23 @@ pub struct FindCoordinatorResponse {
     pub port: i32
 }
 
-pub fn encode_find_coordinator_request(correlation_id: i32, client_id: str, key: str, key_type: i8) -> Vec<u8> {
-    let e = begin_request(FIND_COORDINATOR, correlation_id, client_id)
-    e.compact_string(key)
+pub fn encode_find_coordinator_request(h: Header<FindCoordinatorApi>, key: str, key_type: i8) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(key)
     e.i8(key_type)
-    e.no_tagged_fields()
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_find_coordinator_response(mut d: kafka.wire.Decoder) -> FindCoordinatorResponse fails { kafka.wire.WireError } {
+pub fn decode_find_coordinator_response(mut d: kafka.wire.Decoder, v: Version<FindCoordinatorApi>) -> FindCoordinatorResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error_code = d.i16()?
-    let error_message = d.compact_nullable_string()?
+    let error_message = d.opt_str()?
     let node_id = d.i32()?
-    let host = d.compact_string()?
+    let host = d.str()?
     let port = d.i32()?
-    d.skip_tagged_fields()?
+    d.tags()?
     FindCoordinatorResponse { throttle_time_ms, error_code, error_message, node_id, host, port }
 }
 
@@ -42,8 +56,9 @@ pub struct JoinGroupRequest {
     pub group_id: str
     pub session_timeout_ms: i32
     pub rebalance_timeout_ms: i32
-    /// Empty on the first join; the broker answers MEMBER_ID_REQUIRED with the id to rejoin with.
+    /// Empty on the first join; from v4 the broker answers MEMBER_ID_REQUIRED with the id to rejoin with.
     pub member_id: str
+    /// Sent from v5 on.
     pub group_instance_id: Option<str> = .None
     pub protocol_type: str = "consumer"
     pub protocols: Vec<GroupProtocol>
@@ -51,6 +66,7 @@ pub struct JoinGroupRequest {
 
 pub struct JoinGroupMember {
     pub member_id: str
+    /// `.None` before v5.
     pub group_instance_id: Option<str>
     pub metadata: Vec<u8>
 }
@@ -70,40 +86,44 @@ pub fn JoinGroupResponse.is_leader(r: JoinGroupResponse) -> bool {
     r.leader == r.member_id
 }
 
-pub fn encode_join_group_request(correlation_id: i32, client_id: str, r: JoinGroupRequest) -> Vec<u8> {
-    let e = begin_request(JOIN_GROUP, correlation_id, client_id)
-    e.compact_string(r.group_id)
+pub fn encode_join_group_request(h: Header<JoinGroupApi>, r: JoinGroupRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.str(r.group_id)
     e.i32(r.session_timeout_ms)
     e.i32(r.rebalance_timeout_ms)
-    e.compact_string(r.member_id)
-    e.compact_nullable_string(r.group_instance_id)
-    e.compact_string(r.protocol_type)
-    e.compact_array_len(r.protocols.len())
-    for p in r.protocols {
-        e.compact_string(p.name)
-        e.compact_bytes(p.metadata)
-        e.no_tagged_fields()
+    e.str(r.member_id)
+    if v >= 5 {
+        e.opt_str(r.group_instance_id)
     }
-    e.no_tagged_fields()
+    e.str(r.protocol_type)
+    e.count(r.protocols.len())
+    for p in r.protocols {
+        e.str(p.name)
+        e.blob(p.metadata)
+        e.tags()
+    }
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_join_group_response(mut d: kafka.wire.Decoder) -> JoinGroupResponse fails { kafka.wire.WireError } {
+pub fn decode_join_group_response(mut d: kafka.wire.Decoder, v: Version<JoinGroupApi>) -> JoinGroupResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error_code = d.i16()?
     let generation_id = d.i32()?
-    let protocol_name = d.compact_string()?
-    let leader = d.compact_string()?
-    let member_id = d.compact_string()?
+    let protocol_name = d.str()?
+    let leader = d.str()?
+    let member_id = d.str()?
     let members: Vec<JoinGroupMember> = []
-    for _ in 0..(d.compact_array_len()? ?? 0) {
-        let m_id = d.compact_string()?
-        let group_instance_id = d.compact_nullable_string()?
-        let metadata = d.compact_bytes()?
-        d.skip_tagged_fields()?
+    for _ in 0..(d.count()? ?? 0) {
+        let m_id = d.str()?
+        let group_instance_id: Option<str> = if v.number >= 5 { d.opt_str()? } else { .None }
+        let metadata = d.blob()?
+        d.tags()?
         members.push(JoinGroupMember { member_id: m_id, group_instance_id, metadata })
     }
-    d.skip_tagged_fields()?
+    d.tags()?
     JoinGroupResponse { throttle_time_ms, error_code, generation_id, protocol_name, leader, member_id, members }
 }
 
@@ -116,7 +136,11 @@ pub struct SyncGroupRequest {
     pub group_id: str
     pub generation_id: i32
     pub member_id: str
+    /// Sent from v3 on.
     pub group_instance_id: Option<str> = .None
+    /// Sent from v5 on: the broker refuses a SyncGroup whose protocol doesn't match the group's.
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
     /// The leader sends every member's assignment; followers send none.
     pub assignments: Vec<SyncGroupAssignment> = []
 }
@@ -124,76 +148,114 @@ pub struct SyncGroupRequest {
 pub struct SyncGroupResponse {
     pub throttle_time_ms: i32
     pub error_code: i16
+    /// From v5 on; `.None` before.
+    pub protocol_type: Option<str> = .None
+    pub protocol_name: Option<str> = .None
     pub assignment: Vec<u8>
 }
 
-pub fn encode_sync_group_request(correlation_id: i32, client_id: str, r: SyncGroupRequest) -> Vec<u8> {
-    let e = begin_request(SYNC_GROUP, correlation_id, client_id)
-    e.compact_string(r.group_id)
+pub fn encode_sync_group_request(h: Header<SyncGroupApi>, r: SyncGroupRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.str(r.group_id)
     e.i32(r.generation_id)
-    e.compact_string(r.member_id)
-    e.compact_nullable_string(r.group_instance_id)
-    e.compact_array_len(r.assignments.len())
-    for a in r.assignments {
-        e.compact_string(a.member_id)
-        e.compact_bytes(a.assignment)
-        e.no_tagged_fields()
+    e.str(r.member_id)
+    if v >= 3 {
+        e.opt_str(r.group_instance_id)
     }
-    e.no_tagged_fields()
+    if v >= 5 {
+        e.opt_str(r.protocol_type)
+        e.opt_str(r.protocol_name)
+    }
+    e.count(r.assignments.len())
+    for a in r.assignments {
+        e.str(a.member_id)
+        e.blob(a.assignment)
+        e.tags()
+    }
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_sync_group_response(mut d: kafka.wire.Decoder) -> SyncGroupResponse fails { kafka.wire.WireError } {
+pub fn decode_sync_group_response(mut d: kafka.wire.Decoder, v: Version<SyncGroupApi>) -> SyncGroupResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error_code = d.i16()?
-    let assignment = d.compact_bytes()?
-    d.skip_tagged_fields()?
-    SyncGroupResponse { throttle_time_ms, error_code, assignment }
+    let protocol_type: Option<str> = .None
+    let protocol_name: Option<str> = .None
+    if v.number >= 5 {
+        protocol_type = d.opt_str()?
+        protocol_name = d.opt_str()?
+    }
+    let assignment = d.blob()?
+    d.tags()?
+    SyncGroupResponse { throttle_time_ms, error_code, protocol_type, protocol_name, assignment }
 }
 
-pub fn encode_heartbeat_request(correlation_id: i32, client_id: str, group_id: str, generation_id: i32, member_id: str, group_instance_id: Option<str>) -> Vec<u8> {
-    let e = begin_request(HEARTBEAT, correlation_id, client_id)
-    e.compact_string(group_id)
+/// `group_instance_id` is sent from v3 on.
+pub fn encode_heartbeat_request(h: Header<HeartbeatApi>, group_id: str, generation_id: i32, member_id: str, group_instance_id: Option<str>) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.str(group_id)
     e.i32(generation_id)
-    e.compact_string(member_id)
-    e.compact_nullable_string(group_instance_id)
-    e.no_tagged_fields()
+    e.str(member_id)
+    if v >= 3 {
+        e.opt_str(group_instance_id)
+    }
+    e.tags()
     finish_request(move e)
 }
 
 /// The error code of a Heartbeat response.
-pub fn decode_heartbeat_response(mut d: kafka.wire.Decoder) -> i16 fails { kafka.wire.WireError } {
+pub fn decode_heartbeat_response(mut d: kafka.wire.Decoder, v: Version<HeartbeatApi>) -> i16 fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let _throttle_time_ms = d.i32()?
     let error_code = d.i16()?
-    d.skip_tagged_fields()?
+    d.tags()?
     error_code
 }
 
-pub fn encode_leave_group_request(correlation_id: i32, client_id: str, group_id: str, member_id: str, group_instance_id: Option<str>) -> Vec<u8> {
-    let e = begin_request(LEAVE_GROUP, correlation_id, client_id)
-    e.compact_string(group_id)
-    e.compact_array_len(1)
-    e.compact_string(member_id)
-    e.compact_nullable_string(group_instance_id)
-    e.no_tagged_fields()
-    e.no_tagged_fields()
+/// Why a consumer leaves its group, as the broker logs it (sent from v5 on).
+pub const LEAVE_REASON: str = "the consumer is closing"
+
+/// One member leaves. Before v3 the request names just the member id; from v3 on, a list of members
+/// with their instance ids; from v5 on, each with `LEAVE_REASON`.
+pub fn encode_leave_group_request(h: Header<LeaveGroupApi>, group_id: str, member_id: str, group_instance_id: Option<str>) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.str(group_id)
+    if v < 3 {
+        e.str(member_id)
+    } else {
+        e.count(1)
+        e.str(member_id)
+        e.opt_str(group_instance_id)
+        if v >= 5 {
+            e.opt_str(.Some(LEAVE_REASON))
+        }
+        e.tags()
+    }
+    e.tags()
     finish_request(move e)
 }
 
 /// The top-level error code of a LeaveGroup response, or the first member-level one.
-pub fn decode_leave_group_response(mut d: kafka.wire.Decoder) -> i16 fails { kafka.wire.WireError } {
+pub fn decode_leave_group_response(mut d: kafka.wire.Decoder, v: Version<LeaveGroupApi>) -> i16 fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let _throttle_time_ms = d.i32()?
     let error_code = d.i16()?
     let first: i16 = error_code
-    for _ in 0..(d.compact_array_len()? ?? 0) {
-        let _member_id = d.compact_string()?
-        let _instance = d.compact_nullable_string()?
-        let member_error = d.i16()?
-        d.skip_tagged_fields()?
-        if first == NONE {
-            first = member_error
+    if v.number >= 3 {
+        for _ in 0..(d.count()? ?? 0) {
+            let _member_id = d.str()?
+            let _instance = d.opt_str()?
+            let member_error = d.i16()?
+            d.tags()?
+            if first == NONE {
+                first = member_error
+            }
         }
     }
-    d.skip_tagged_fields()?
+    d.tags()?
     first
 }

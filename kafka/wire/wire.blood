@@ -21,6 +21,9 @@ pub fn WireError.show(e: WireError) -> str {
 /// Appends Kafka primitives to a growable buffer.
 pub struct Encoder {
     pub out: std.bytes.Bytes
+    /// Whether the message being written is a flexible version. `str`, `opt_str`, `blob`, `count`,
+    /// `null_count` and `tags` follow it: compact encodings and tagged fields when set, classic ones otherwise.
+    pub flexible: bool = false
 }
 
 pub fn Encoder.new() -> Encoder {
@@ -165,12 +168,50 @@ pub fn Encoder.put_i32(mut e: Encoder, at: u64, v: i32) {
     e.out.put_u32_be(at, v.to_u32())
 }
 
+
+// Fields whose encoding depends on the message version: compact in flexible versions, classic before.
+
+/// A STRING or COMPACT_STRING, as the message version wants.
+pub fn Encoder.str(mut e: Encoder, s: str) {
+    if e.flexible { e.compact_string(s) } else { e.string(s) }
+}
+
+/// A NULLABLE_STRING or COMPACT_NULLABLE_STRING, as the message version wants.
+pub fn Encoder.opt_str(mut e: Encoder, s: Option<str>) {
+    if e.flexible { e.compact_nullable_string(s) } else { e.nullable_string(s) }
+}
+
+/// BYTES or COMPACT_BYTES, as the message version wants.
+pub fn Encoder.blob(mut e: Encoder, b: [u8]) {
+    if e.flexible { e.compact_bytes(b) } else { e.bytes(b) }
+}
+
+/// An ARRAY or COMPACT_ARRAY length prefix, as the message version wants; write the elements after it.
+pub fn Encoder.count(mut e: Encoder, n: u64) {
+    if e.flexible { e.compact_array_len(n) } else { e.array_len(n) }
+}
+
+/// A null ARRAY or COMPACT_ARRAY, as the message version wants.
+pub fn Encoder.null_count(mut e: Encoder) {
+    if e.flexible { e.compact_null_array() } else { e.null_array() }
+}
+
+/// The empty TAGGED_FIELDS that end a struct in a flexible version; nothing in a classic one.
+pub fn Encoder.tags(mut e: Encoder) {
+    if e.flexible {
+        e.no_tagged_fields()
+    }
+}
+
 // ---------------------------------------------------------------- decoding
 
 /// Reads Kafka primitives from a borrowed frame.
 @derive(Copy)
 pub struct Decoder {
     pub r: std.bytes.Reader
+    /// Whether the message being read is a flexible version. `str`, `opt_str`, `blob`, `opt_blob`,
+    /// `count` and `tags` follow it, as on `Encoder`.
+    pub flexible: bool = false
 }
 
 pub fn Decoder.new(bytes: [u8]) -> Decoder {
@@ -372,5 +413,39 @@ pub fn Decoder.skip_tagged_fields(mut d: Decoder) fails { WireError } {
         let _tag = d.uvarint()?
         let size = d.uvarint()?
         d.skip(size)?
+    }
+}
+
+// Fields whose encoding depends on the message version: compact in flexible versions, classic before.
+
+/// A STRING or COMPACT_STRING, as the message version wants.
+pub fn Decoder.str(mut d: Decoder) -> str fails { WireError } {
+    if d.flexible { d.compact_string()? } else { d.string()? }
+}
+
+/// A NULLABLE_STRING or COMPACT_NULLABLE_STRING, as the message version wants.
+pub fn Decoder.opt_str(mut d: Decoder) -> Option<str> fails { WireError } {
+    if d.flexible { d.compact_nullable_string()? } else { d.nullable_string()? }
+}
+
+/// BYTES or COMPACT_BYTES, as the message version wants.
+pub fn Decoder.blob(mut d: Decoder) -> Vec<u8> fails { WireError } {
+    if d.flexible { d.compact_bytes()? } else { d.bytes()? }
+}
+
+/// NULLABLE_BYTES or COMPACT_NULLABLE_BYTES, as the message version wants.
+pub fn Decoder.opt_blob(mut d: Decoder) -> Option<Vec<u8>> fails { WireError } {
+    if d.flexible { d.compact_nullable_bytes()? } else { d.nullable_bytes()? }
+}
+
+/// An ARRAY or COMPACT_ARRAY length, as the message version wants; `.None` for a null array.
+pub fn Decoder.count(mut d: Decoder) -> Option<u64> fails { WireError } {
+    if d.flexible { d.compact_array_len()? } else { d.array_len()? }
+}
+
+/// Skips the TAGGED_FIELDS that end a struct in a flexible version; nothing in a classic one.
+pub fn Decoder.tags(mut d: Decoder) fails { WireError } {
+    if d.flexible {
+        d.skip_tagged_fields()?
     }
 }

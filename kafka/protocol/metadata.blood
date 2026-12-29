@@ -1,4 +1,4 @@
-/// Metadata (key 3), v9: brokers, and the partitions and leaders of topics.
+/// Metadata (key 3), v7 to v9: brokers, and the partitions and leaders of topics.
 namespace kafka.protocol
 
 pub struct Broker {
@@ -34,27 +34,30 @@ pub struct MetadataResponse {
 }
 
 /// `topics: .None` asks for every topic; `.Some([])` asks for brokers only.
-pub fn encode_metadata_request(correlation_id: i32, client_id: str, topics: Option<Vec<str>>, allow_auto_topic_creation: bool) -> Vec<u8> {
-    let e = begin_request(METADATA, correlation_id, client_id)
+pub fn encode_metadata_request(h: Header<MetadataApi>, topics: Option<Vec<str>>, allow_auto_topic_creation: bool) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
     match topics {
         .Some(names) => {
-            e.compact_array_len(names.len())
+            e.count(names.len())
             for n in names {
-                e.compact_string(n)
-                e.no_tagged_fields()
+                e.str(n)
+                e.tags()
             }
         }
-        .None => e.compact_null_array()
+        .None => e.null_count()
     }
     e.bool(allow_auto_topic_creation)
-    e.bool(false)
-    e.bool(false)
-    e.no_tagged_fields()
+    if v >= 8 {
+        e.bool(false)
+        e.bool(false)
+    }
+    e.tags()
     finish_request(move e)
 }
 
 fn read_i32s(mut d: kafka.wire.Decoder) -> Vec<i32> fails { kafka.wire.WireError } {
-    let n = d.compact_array_len()? ?? 0
+    let n = d.count()? ?? 0
     let out: Vec<i32> = Vec.with_capacity(std.num.min(n, d.remaining() / 4))
     for _ in 0..n {
         out.push(d.i32()?)
@@ -62,26 +65,27 @@ fn read_i32s(mut d: kafka.wire.Decoder) -> Vec<i32> fails { kafka.wire.WireError
     out
 }
 
-pub fn decode_metadata_response(mut d: kafka.wire.Decoder) -> MetadataResponse fails { kafka.wire.WireError } {
+pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataApi>) -> MetadataResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let brokers: Vec<Broker> = []
-    for _ in 0..(d.compact_array_len()? ?? 0) {
+    for _ in 0..(d.count()? ?? 0) {
         let node_id = d.i32()?
-        let host = d.compact_string()?
+        let host = d.str()?
         let port = d.i32()?
-        let rack = d.compact_nullable_string()?
-        d.skip_tagged_fields()?
+        let rack = d.opt_str()?
+        d.tags()?
         brokers.push(Broker { node_id, host, port, rack })
     }
-    let cluster_id = d.compact_nullable_string()?
+    let cluster_id = d.opt_str()?
     let controller_id = d.i32()?
     let topics: Vec<TopicMetadata> = []
-    for _ in 0..(d.compact_array_len()? ?? 0) {
+    for _ in 0..(d.count()? ?? 0) {
         let error_code = d.i16()?
-        let name = d.compact_string()?
+        let name = d.str()?
         let is_internal = d.bool()?
         let partitions: Vec<PartitionMetadata> = []
-        for _ in 0..(d.compact_array_len()? ?? 0) {
+        for _ in 0..(d.count()? ?? 0) {
             let p_error = d.i16()?
             let partition = d.i32()?
             let leader_id = d.i32()?
@@ -89,14 +93,18 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder) -> MetadataResponse f
             let replicas = read_i32s(mut d)?
             let isr = read_i32s(mut d)?
             let offline_replicas = read_i32s(mut d)?
-            d.skip_tagged_fields()?
+            d.tags()?
             partitions.push(PartitionMetadata { error_code: p_error, partition, leader_id, leader_epoch, replicas, isr, offline_replicas })
         }
-        let _topic_authorized_operations = d.i32()?
-        d.skip_tagged_fields()?
+        if v.number >= 8 {
+            let _topic_authorized_operations = d.i32()?
+        }
+        d.tags()?
         topics.push(TopicMetadata { error_code, name, is_internal, partitions })
     }
-    let _cluster_authorized_operations = d.i32()?
-    d.skip_tagged_fields()?
+    if v.number >= 8 {
+        let _cluster_authorized_operations = d.i32()?
+    }
+    d.tags()?
     MetadataResponse { throttle_time_ms, brokers, cluster_id, controller_id, topics }
 }

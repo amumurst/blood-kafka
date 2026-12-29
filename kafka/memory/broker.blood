@@ -4,7 +4,8 @@
 /// what's hard to provoke on a real cluster: dropped connections, error codes, other members joining the
 /// group, members expiring.
 ///
-/// It is not a broker implementation. It speaks exactly the API versions this client pins, keeps
+/// It is not a broker implementation. It speaks every API version this client does (or fewer, with
+/// `MemoryControl.offer_versions`, to act like an older broker), keeps
 /// record batches as the client wrote them, and runs consumer groups the simple way: JoinGroup
 /// completes at once, so the one real member is always the leader, and "ghost" members added with
 /// `MemoryControl.add_member` only exist to be assigned partitions. Transactions are coordinated
@@ -38,11 +39,17 @@ pub service MemoryControl {
     fn committed(group_id: str, topic: str, partition: i32) -> i64;
     /// How many requests for `api_key` arrived.
     fn requests(api_key: i16) -> u64;
+    /// The version of the last request for `api_key`, or -1 if none arrived.
+    fn version_used(api_key: i16) -> i16;
     /// What the coordinator does when a transaction outlives its timeout: aborts it and bumps the
     /// epoch, so the producer that left it open is fenced.
     fn expire_transaction(transactional_id: str);
     /// Whether `transactional_id` has an open transaction (partitions or offsets added to it).
     fn transaction_open(transactional_id: str) -> bool;
+    /// Advertise and accept only these versions from now on, to act like an older (or newer) broker.
+    /// An API left out isn't served at all. The default is `memory_versions()`; `oldest_versions()`
+    /// acts like Kafka 2.1. Connections already open keep what they agreed on.
+    fn offer_versions(ranges: Vec<kafka.protocol.ApiVersionRange>);
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -158,12 +165,16 @@ struct MemState {
     faults: Vec<MemFault> = []
     responses: Vec<MemResponse> = []
     counts: Map<i16, u64> = Map.new()
+    /// The version of the last request per API key.
+    used: Map<i16, i16> = Map.new()
     next_link: u64 = 1
     next_member: u64 = 1
     next_producer_id: i64 = 1000
     next_topic: u64 = 1
     /// Links the broker closed; their requests fail.
     closed: Vec<u64> = []
+    /// The versions the broker advertises and accepts.
+    offered: Vec<kafka.protocol.ApiVersionRange> = memory_versions()
 }
 
 /// What `send` makes of a request.
@@ -204,13 +215,13 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
         }
     }
 
-    fn receive(mut link: Link, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
+    fn receive(mut link: Link, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> fails { ConnectionError } {
         let _ = timeout_ms
         let id = link.memory_id
         let next = state.with_mutex { s => s.take_response(id) }
         let .Some(frame) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
         let d = kafka.wire.Decoder.new(frame.view_of()[4..frame.len()])
-        let got = try { kafka.protocol.read_response_header(mut d, api)? } catch {
+        let got = try { kafka.protocol.read_response_header(mut d, header)? } catch {
             e => fail ConnectionError.Protocol { reason: "memory broker response header: ${e.show()}" }
         }
         if got != correlation_id {
@@ -220,8 +231,8 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn close(move link: Link) {
-        let Link { host, port, node_id, live, memory_id } = link
-        let _ = (host, port, node_id)
+        let Link { host, port, node_id, live, memory_id, versions } = link
+        let _ = (host, port, node_id, versions)
         match move live {
             .Some(conn) => conn.close()
             .None => {}
@@ -292,6 +303,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
         state.with_mutex { s => s.counts.lookup(api_key) ?? 0 }
     }
 
+    fn version_used(api_key: i16) -> i16 {
+        state.with_mutex { s => s.used.lookup(api_key) ?? -1 }
+    }
+
     fn expire_transaction(transactional_id: str) {
         state.with_mutex { s =>
             let found = s.txns.remove(transactional_id)
@@ -319,6 +334,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
                 .None => false
             }
         }
+    }
+
+    fn offer_versions(ranges: Vec<kafka.protocol.ApiVersionRange>) {
+        state.with_mutex { s => s.offered = ranges.clone() }
     }
 }
 
@@ -538,6 +557,7 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     let h = kafka.protocol.decode_request_header(mut d)?
     let count = (s.counts.lookup(h.api_key) ?? 0) + 1
     s.counts.insert(h.api_key, count)
+    s.used.insert(h.api_key, h.api_version)
     let fault = s.fault(h.api_key)
     if fault is .Some(-1) {
         return .Drop
@@ -546,34 +566,45 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
     let id = h.correlation_id
     let key = h.api_key
     if key == kafka.protocol.API_VERSIONS.key {
-        let _ = kafka.protocol.decode_api_versions_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_api_versions_response(id, api_versions()) }
+        let .Some(v) = h.version<kafka.protocol.ApiVersionsApi>(s.offered) else {
+            // As a real broker does: say which versions it speaks, in v0.
+            return .Reply { frame: kafka.protocol.encode_api_versions_unsupported(id, s.offered) }
+        }
+        let _ = kafka.protocol.decode_api_versions_request(mut d, v)?
+        let r = kafka.protocol.ApiVersionsResponse { error_code: kafka.protocol.NONE, apis: s.offered.clone(), throttle_time_ms: 0 }
+        return .Reply { frame: kafka.protocol.encode_api_versions_response(v, id, r) }
     }
+    // A request in a version this broker didn't offer: a real broker closes the connection.
     if key == kafka.protocol.METADATA.key {
-        let req = kafka.protocol.decode_metadata_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_metadata_response(id, s.metadata(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.MetadataApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_metadata_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_metadata_response(v, id, s.metadata(req, err)) }
     }
     if key == kafka.protocol.FIND_COORDINATOR.key {
-        let req = kafka.protocol.decode_find_coordinator_request(mut d)?
-        let _ = req
+        let .Some(v) = h.version<kafka.protocol.FindCoordinatorApi>(s.offered) else { return .Drop }
+        let _ = kafka.protocol.decode_find_coordinator_request(mut d, v)?
         let r = kafka.protocol.FindCoordinatorResponse { throttle_time_ms: 0, error_code: err, error_message: .None, node_id: MEMORY_NODE, host: MEMORY_HOST, port: MEMORY_PORT.to_i32() }
-        return .Reply { frame: kafka.protocol.encode_find_coordinator_response(id, r) }
+        return .Reply { frame: kafka.protocol.encode_find_coordinator_response(v, id, r) }
     }
     if key == kafka.protocol.JOIN_GROUP.key {
-        let req = kafka.protocol.decode_join_group_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_join_group_response(id, s.join(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.JoinGroupApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_join_group_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_join_group_response(v, id, s.join(req, err)) }
     }
     if key == kafka.protocol.SYNC_GROUP.key {
-        let req = kafka.protocol.decode_sync_group_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_sync_group_response(id, s.sync(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.SyncGroupApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_sync_group_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_sync_group_response(v, id, s.sync(req, err)) }
     }
     if key == kafka.protocol.HEARTBEAT.key {
-        let req = kafka.protocol.decode_heartbeat_request(mut d)?
+        let .Some(v) = h.version<kafka.protocol.HeartbeatApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_heartbeat_request(mut d, v)?
         let code = if err != kafka.protocol.NONE { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, true) }
-        return .Reply { frame: kafka.protocol.encode_heartbeat_response(id, code) }
+        return .Reply { frame: kafka.protocol.encode_heartbeat_response(v, id, code) }
     }
     if key == kafka.protocol.LEAVE_GROUP.key {
-        let req = kafka.protocol.decode_leave_group_request(mut d)?
+        let .Some(v) = h.version<kafka.protocol.LeaveGroupApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_leave_group_request(mut d, v)?
         let g = s.take_group(req.group_id)
         for m in req.members {
             g.members.retain { x => x.member_id != m.member_id }
@@ -582,68 +613,81 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
             g.rebalancing = true
         }
         s.put_group(g)
-        return .Reply { frame: kafka.protocol.encode_leave_group_response(id, kafka.protocol.NONE) }
+        return .Reply { frame: kafka.protocol.encode_leave_group_response(v, id, kafka.protocol.NONE) }
     }
     if key == kafka.protocol.OFFSET_COMMIT.key {
-        let req = kafka.protocol.decode_offset_commit_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_offset_commit_response(id, s.commit(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.OffsetCommitApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_offset_commit_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_offset_commit_response(v, id, s.commit(req, err)) }
     }
     if key == kafka.protocol.OFFSET_FETCH.key {
-        let req = kafka.protocol.decode_offset_fetch_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(id, s.offset_fetch(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.OffsetFetchApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_offset_fetch_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_offset_fetch_response(v, id, s.offset_fetch(req, err)) }
     }
     if key == kafka.protocol.LIST_OFFSETS.key {
-        let req = kafka.protocol.decode_list_offsets_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_list_offsets_response(id, s.list_offsets(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.ListOffsetsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_list_offsets_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_list_offsets_response(v, id, s.list_offsets(req, err)) }
     }
     if key == kafka.protocol.FETCH.key {
-        let req = kafka.protocol.decode_fetch_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_fetch_response(id, s.fetch(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.FetchApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_fetch_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_fetch_response(v, id, s.fetch(req, err)) }
     }
     if key == kafka.protocol.PRODUCE.key {
-        let req = kafka.protocol.decode_produce_request(mut d)?
+        let .Some(v) = h.version<kafka.protocol.ProduceApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_produce_request(mut d, v)?
         let r = s.produce(req, err)
         if req.acks == 0 {
             return .Silent
         }
-        return .Reply { frame: kafka.protocol.encode_produce_response(id, r) }
+        return .Reply { frame: kafka.protocol.encode_produce_response(v, id, r) }
     }
     if key == kafka.protocol.INIT_PRODUCER_ID.key {
-        let req = kafka.protocol.decode_init_producer_id_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_init_producer_id_response(id, s.init_producer_id(req)) }
+        let .Some(v) = h.version<kafka.protocol.InitProducerIdApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_init_producer_id_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_init_producer_id_response(v, id, s.init_producer_id(req)) }
     }
     if key == kafka.protocol.ADD_PARTITIONS_TO_TXN.key {
-        let req = kafka.protocol.decode_add_partitions_to_txn_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_add_partitions_to_txn_response(id, s.add_partitions(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.AddPartitionsToTxnApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_add_partitions_to_txn_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_add_partitions_to_txn_response(v, id, s.add_partitions(req, err)) }
     }
     if key == kafka.protocol.ADD_OFFSETS_TO_TXN.key {
-        let req = kafka.protocol.decode_add_offsets_to_txn_request(mut d)?
+        let .Some(v) = h.version<kafka.protocol.AddOffsetsToTxnApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_add_offsets_to_txn_request(mut d, v)?
         let code = if err != kafka.protocol.NONE { err } else { s.add_offsets(req) }
-        return .Reply { frame: kafka.protocol.encode_txn_error_response(kafka.protocol.ADD_OFFSETS_TO_TXN, id, code) }
+        return .Reply { frame: kafka.protocol.encode_txn_error_response(v, id, code) }
     }
     if key == kafka.protocol.TXN_OFFSET_COMMIT.key {
-        let req = kafka.protocol.decode_txn_offset_commit_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_txn_offset_commit_response(id, s.txn_offset_commit(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.TxnOffsetCommitApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_txn_offset_commit_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_txn_offset_commit_response(v, id, s.txn_offset_commit(req, err)) }
     }
     if key == kafka.protocol.END_TXN.key {
-        let req = kafka.protocol.decode_end_txn_request(mut d)?
+        let .Some(v) = h.version<kafka.protocol.EndTxnApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_end_txn_request(mut d, v)?
         let code = if err != kafka.protocol.NONE { err } else { s.end_txn_request(req) }
-        return .Reply { frame: kafka.protocol.encode_txn_error_response(kafka.protocol.END_TXN, id, code) }
+        return .Reply { frame: kafka.protocol.encode_txn_error_response(v, id, code) }
     }
     if key == kafka.protocol.CREATE_TOPICS.key {
-        let req = kafka.protocol.decode_create_topics_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_create_topics_response(id, s.create_topics(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.CreateTopicsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_create_topics_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_create_topics_response(v, id, s.create_topics(req, err)) }
     }
     if key == kafka.protocol.DELETE_TOPICS.key {
-        let req = kafka.protocol.decode_delete_topics_request(mut d)?
-        return .Reply { frame: kafka.protocol.encode_delete_topics_response(id, s.delete_topics(req, err)) }
+        let .Some(v) = h.version<kafka.protocol.DeleteTopicsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_delete_topics_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_delete_topics_response(v, id, s.delete_topics(req, err)) }
     }
     // Not implemented here (SASL, other admin requests): close, as for anything unparseable.
     .Drop
 }
 
-fn api_versions() -> kafka.protocol.ApiVersionsResponse {
-    let pinned: Vec<kafka.protocol.Api> = [
+/// The APIs the memory broker serves, each with every version this client speaks.
+pub fn memory_versions() -> Vec<kafka.protocol.ApiVersionRange> {
+    let served: Vec<kafka.protocol.Api> = [
         kafka.protocol.PRODUCE, kafka.protocol.FETCH, kafka.protocol.LIST_OFFSETS, kafka.protocol.METADATA,
         kafka.protocol.OFFSET_COMMIT, kafka.protocol.OFFSET_FETCH, kafka.protocol.FIND_COORDINATOR,
         kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
@@ -651,11 +695,18 @@ fn api_versions() -> kafka.protocol.ApiVersionsResponse {
         kafka.protocol.ADD_OFFSETS_TO_TXN, kafka.protocol.END_TXN, kafka.protocol.TXN_OFFSET_COMMIT,
         kafka.protocol.CREATE_TOPICS, kafka.protocol.DELETE_TOPICS,
     ]
-    let apis: Vec<kafka.protocol.ApiVersionRange> = []
-    for a in pinned {
-        apis.push(kafka.protocol.ApiVersionRange { key: a.key, min: 0, max: a.version })
+    [kafka.protocol.ApiVersionRange { key: a.key, min: a.min, max: a.max } for a in served]
+}
+
+/// `memory_versions` cut down to what Kafka 2.1 speaks: the oldest version of each API this client
+/// speaks, and ApiVersions v2. For `MemoryControl.offer_versions`.
+pub fn oldest_versions() -> Vec<kafka.protocol.ApiVersionRange> {
+    let out: Vec<kafka.protocol.ApiVersionRange> = []
+    for r in memory_versions() {
+        let top = if r.key == kafka.protocol.API_VERSIONS.key { 2 } else { r.min }
+        out.push(kafka.protocol.ApiVersionRange { key: r.key, min: 0, max: top })
     }
-    kafka.protocol.ApiVersionsResponse { error_code: kafka.protocol.NONE, apis, throttle_time_ms: 0 }
+    out
 }
 
 fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err: i16) -> kafka.protocol.MetadataResponse {
@@ -766,7 +817,7 @@ fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: i16
         }
     } else { Vec.new() }
     s.put_group(g)
-    kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, assignment: mine }
+    kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, protocol_type: req.protocol_type.clone(), protocol_name: req.protocol_name.clone(), assignment: mine }
 }
 
 /// The error a member's request gets: unknown member, stale generation, or (for heartbeats) a rebalance.

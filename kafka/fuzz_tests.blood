@@ -1,48 +1,116 @@
-namespace kafka
+namespace kafka.protocol
 
 // Decoders read untrusted bytes: any input must give a value or an error, never a trap or a huge
 // allocation. These properties only need each decode to return.
 
 fn decode_everything(bytes: [u8]) -> bool {
     let _ = try kafka.records.decode_batches(bytes)
-    let _ = try kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_produce_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_find_coordinator_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_join_group_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_sync_group_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_sasl_handshake_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_create_topics_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_delete_topics_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_add_partitions_to_txn_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_subscription(bytes)
-    let _ = try kafka.protocol.decode_assignment(bytes)
+    for n in API_VERSIONS.min..=API_VERSIONS.max {
+        let _ = try decode_api_versions_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in METADATA.min..=METADATA.max {
+        let _ = try decode_metadata_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in PRODUCE.min..=PRODUCE.max {
+        let _ = try decode_produce_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in FETCH.min..=FETCH.max {
+        let _ = try decode_fetch_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LIST_OFFSETS.min..=LIST_OFFSETS.max {
+        let _ = try decode_list_offsets_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in FIND_COORDINATOR.min..=FIND_COORDINATOR.max {
+        let _ = try decode_find_coordinator_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in JOIN_GROUP.min..=JOIN_GROUP.max {
+        let _ = try decode_join_group_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in SYNC_GROUP.min..=SYNC_GROUP.max {
+        let _ = try decode_sync_group_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_COMMIT.min..=OFFSET_COMMIT.max {
+        let _ = try decode_offset_commit_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_FETCH.min..=OFFSET_FETCH.max {
+        let _ = try decode_offset_fetch_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in SASL_HANDSHAKE.min..=SASL_HANDSHAKE.max {
+        let _ = try decode_sasl_handshake_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in SASL_AUTHENTICATE.min..=SASL_AUTHENTICATE.max {
+        let _ = try decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in CREATE_TOPICS.min..=CREATE_TOPICS.max {
+        let _ = try decode_create_topics_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_TOPICS.min..=DELETE_TOPICS.max {
+        let _ = try decode_delete_topics_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in INIT_PRODUCER_ID.min..=INIT_PRODUCER_ID.max {
+        let _ = try decode_init_producer_id_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in ADD_PARTITIONS_TO_TXN.min..=ADD_PARTITIONS_TO_TXN.max {
+        let _ = try decode_add_partitions_to_txn_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in END_TXN.min..=END_TXN.max {
+        let _ = try decode_txn_error_response(mut kafka.wire.Decoder.new(bytes), ver<EndTxnApi>(n))
+    }
+    let _ = try decode_subscription(bytes)
+    let _ = try decode_assignment(bytes)
     // The server side, which the memory broker runs on whatever the client sends.
-    let _ = try kafka.protocol.decode_request_header(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_api_versions_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_metadata_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_find_coordinator_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_join_group_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_sync_group_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_heartbeat_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_leave_group_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_offset_commit_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_offset_fetch_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_list_offsets_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_fetch_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_produce_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_init_producer_id_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_add_partitions_to_txn_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_add_offsets_to_txn_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_end_txn_request(mut kafka.wire.Decoder.new(bytes))
-    let _ = try kafka.protocol.decode_txn_offset_commit_request(mut kafka.wire.Decoder.new(bytes))
+    let _ = try decode_request_header(mut kafka.wire.Decoder.new(bytes))
+    for n in API_VERSIONS.min..=API_VERSIONS.max {
+        let _ = try decode_api_versions_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in METADATA.min..=METADATA.max {
+        let _ = try decode_metadata_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in FIND_COORDINATOR.min..=FIND_COORDINATOR.max {
+        let _ = try decode_find_coordinator_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in JOIN_GROUP.min..=JOIN_GROUP.max {
+        let _ = try decode_join_group_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in SYNC_GROUP.min..=SYNC_GROUP.max {
+        let _ = try decode_sync_group_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in HEARTBEAT.min..=HEARTBEAT.max {
+        let _ = try decode_heartbeat_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LEAVE_GROUP.min..=LEAVE_GROUP.max {
+        let _ = try decode_leave_group_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_COMMIT.min..=OFFSET_COMMIT.max {
+        let _ = try decode_offset_commit_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_FETCH.min..=OFFSET_FETCH.max {
+        let _ = try decode_offset_fetch_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LIST_OFFSETS.min..=LIST_OFFSETS.max {
+        let _ = try decode_list_offsets_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in FETCH.min..=FETCH.max {
+        let _ = try decode_fetch_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in PRODUCE.min..=PRODUCE.max {
+        let _ = try decode_produce_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in INIT_PRODUCER_ID.min..=INIT_PRODUCER_ID.max {
+        let _ = try decode_init_producer_id_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in ADD_PARTITIONS_TO_TXN.min..=ADD_PARTITIONS_TO_TXN.max {
+        let _ = try decode_add_partitions_to_txn_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in ADD_OFFSETS_TO_TXN.min..=ADD_OFFSETS_TO_TXN.max {
+        let _ = try decode_add_offsets_to_txn_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in END_TXN.min..=END_TXN.max {
+        let _ = try decode_end_txn_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in TXN_OFFSET_COMMIT.min..=TXN_OFFSET_COMMIT.max {
+        let _ = try decode_txn_offset_commit_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
     true
 }
 

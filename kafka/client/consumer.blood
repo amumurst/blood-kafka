@@ -198,7 +198,6 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
     if topics.is_empty() {
         return stale
     }
-    let id = c.correlation_id()
     let req = kafka.protocol.FetchRequest {
         max_wait_ms,
         min_bytes: cons.config.min_bytes,
@@ -206,9 +205,8 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
         isolation_level: cons.config.isolation_level,
         topics,
     }
-    let frame = kafka.protocol.encode_fetch_request(id, c.config.client_id, req)
-    let body = c.call(node, kafka.protocol.FETCH, id, frame)?
-    let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(body))? } catch {
+    let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    let resp = try { kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
     if resp.error_code != kafka.protocol.NONE {
@@ -345,10 +343,9 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
                 topics.push(kafka.protocol.ListOffsetsTopic { topic: p.topic.clone(), partitions: [lp] })
             }
         }
-        let id = c.correlation_id()
-        let frame = kafka.protocol.encode_list_offsets_request(id, c.config.client_id, cons.config.isolation_level, topics)
-        let body = c.call(node, kafka.protocol.LIST_OFFSETS, id, frame)?
-        let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(body))? } catch {
+        let isolation = cons.config.isolation_level
+        let reply = c.call(node) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
+        let resp = try { kafka.protocol.decode_list_offsets_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)
         }
         for t in resp.topics {

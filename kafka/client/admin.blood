@@ -3,9 +3,9 @@ namespace kafka
 
 pub struct NewTopic {
     pub name: str
-    /// -1 takes the broker's `num.partitions`.
+    /// -1 takes the broker's `num.partitions` (Kafka 2.4 or newer).
     pub partitions: i32 = -1
-    /// -1 takes the broker's `default.replication.factor`.
+    /// -1 takes the broker's `default.replication.factor` (Kafka 2.4 or newer).
     pub replication_factor: i16 = -1
     /// Topic configs such as `cleanup.policy` or `retention.ms`.
     pub configs: Vec<kafka.protocol.TopicConfig> = []
@@ -49,13 +49,13 @@ fn Client.send_create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64,
     }
     let request = kafka.protocol.CreateTopicsRequest { topics: creatable, timeout_ms: timeout_ms.to_i32(), validate_only: mode == .Validate }
     let exists_ok = mode == .Create { exists_ok: true }
+    let from: i16 = if request.uses_broker_defaults() { kafka.protocol.CREATE_TOPICS_DEFAULTS_FROM } else { -1 }
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?
-        let id = c.correlation_id()
-        let frame = kafka.protocol.encode_create_topics_request(id, c.config.client_id, request)
-        let body = c.call_within(node, kafka.protocol.CREATE_TOPICS, id, frame, timeout_ms + c.config.request_timeout_ms)?
-        let results = try { kafka.protocol.decode_create_topics_response(mut kafka.wire.Decoder.new(body))? } catch {
+        let wait = timeout_ms + c.config.request_timeout_ms
+        let reply = c.call_from(node, from, "creating a topic with the broker's default partitions or replication factor", wait) { h => kafka.protocol.encode_create_topics_request(h, request) }?
+        let results = try { kafka.protocol.decode_create_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("create topics response", move e)
         }
         let moved = results.any { r => r.error_code == kafka.protocol.NOT_CONTROLLER }
@@ -79,10 +79,9 @@ pub fn Client.delete_topics(mut c: Client, names: [str], timeout_ms: u64) needs 
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?
-        let id = c.correlation_id()
-        let frame = kafka.protocol.encode_delete_topics_request(id, c.config.client_id, names, timeout_ms.to_i32())
-        let body = c.call_within(node, kafka.protocol.DELETE_TOPICS, id, frame, timeout_ms + c.config.request_timeout_ms)?
-        let results = try { kafka.protocol.decode_delete_topics_response(mut kafka.wire.Decoder.new(body))? } catch {
+        let wait = timeout_ms + c.config.request_timeout_ms
+        let reply = c.call_within(node, wait) { h => kafka.protocol.encode_delete_topics_request(h, names, timeout_ms.to_i32()) }?
+        let results = try { kafka.protocol.decode_delete_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("delete topics response", move e)
         }
         let moved = results.any { r => r.error_code == kafka.protocol.NOT_CONTROLLER }

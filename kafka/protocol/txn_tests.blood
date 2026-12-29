@@ -4,12 +4,12 @@ namespace kafka.protocol
 
 test "AddPartitionsToTxn v3 request matches Java" {
     let topics: Vec<TxnTopic> = [TxnTopic { topic: "orders", partitions: [0, 2] }]
-    assert encode_add_partitions_to_txn_request(14, "app", "tx", 4242, 3, topics) == gx("0000002e001800030000000e0003617070000374780000000000001092000302076f72646572730300000000000000020000")
+    assert encode_add_partitions_to_txn_request(hdr(3, 14), "tx", 4242, 3, topics) == gx("0000002e001800030000000e0003617070000374780000000000001092000302076f72646572730300000000000000020000")
 }
 
 test "AddPartitionsToTxn v3 response decodes Java's" {
     let d = kafka.wire.Decoder.new(gx("0000000002076f72646572730300000000000000000000020033000000"))
-    let r = decode_add_partitions_to_txn_response(mut d)?
+    let r = decode_add_partitions_to_txn_response(mut d, ver(3))?
     assert decoder_done(d)
     assert r.len() == 2
     assert r[0].topic == "orders" && r[0].partition == 0 && r[0].error_code == NONE
@@ -17,16 +17,16 @@ test "AddPartitionsToTxn v3 response decodes Java's" {
 }
 
 test "AddOffsetsToTxn v3 matches Java" {
-    assert encode_add_offsets_to_txn_request(15, "app", "tx", 4242, 3, "g") == gx("0000001e001900030000000f00036170700003747800000000000010920003026700")
+    assert encode_add_offsets_to_txn_request(hdr(3, 15), "tx", 4242, 3, "g") == gx("0000001e001900030000000f00036170700003747800000000000010920003026700")
     let d = kafka.wire.Decoder.new(gx("00000000003300"))
-    assert decode_txn_error_response(mut d)? == CONCURRENT_TRANSACTIONS
+    assert decode_txn_error_response(mut d, ver<AddOffsetsToTxnApi>(3))? == CONCURRENT_TRANSACTIONS
     assert decoder_done(d)
 }
 
 test "EndTxn v3 matches Java" {
-    assert encode_end_txn_request(16, "app", "tx", 4242, 3, true) == gx("0000001d001a000300000010000361707000037478000000000000109200030100")
+    assert encode_end_txn_request(hdr(3, 16), "tx", 4242, 3, true) == gx("0000001d001a000300000010000361707000037478000000000000109200030100")
     let d = kafka.wire.Decoder.new(gx("00000000000000"))
-    assert decode_txn_error_response(mut d)? == NONE
+    assert decode_txn_error_response(mut d, ver<EndTxnApi>(3))? == NONE
     assert decoder_done(d)
 }
 
@@ -41,5 +41,5 @@ test "TxnOffsetCommit v3 request matches Java" {
         member_id: "m-1",
         topics: [OffsetCommitTopic { topic: "orders", partitions: parts }],
     }
-    assert encode_txn_offset_commit_request(17, "app", req) == gx("00000043001c00030000001100036170700003747802670000000000001092000300000005046d2d310002076f726465727302000000010000000000000063ffffffff00000000")
+    assert encode_txn_offset_commit_request(hdr(3, 17), req) == gx("00000043001c00030000001100036170700003747802670000000000001092000300000005046d2d310002076f726465727302000000010000000000000063ffffffff00000000")
 }

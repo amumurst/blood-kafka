@@ -1,4 +1,4 @@
-/// InitProducerId (key 22) v4: a producer id and epoch for idempotent (or transactional) producing.
+/// InitProducerId (key 22), v1 to v4: a producer id and epoch for idempotent (or transactional) producing.
 namespace kafka.protocol
 
 @derive(Copy)
@@ -10,22 +10,27 @@ pub struct InitProducerIdResponse {
 }
 
 /// `transactional_id: .None` asks for an idempotent producer. `producer_id`/`producer_epoch` are the
-/// current ones when bumping the epoch, else -1.
-pub fn encode_init_producer_id_request(correlation_id: i32, client_id: str, transactional_id: Option<str>, transaction_timeout_ms: i32, producer_id: i64, producer_epoch: i16) -> Vec<u8> {
-    let e = begin_request(INIT_PRODUCER_ID, correlation_id, client_id)
-    e.compact_nullable_string(transactional_id)
+/// current ones when bumping the epoch, else -1. They are sent from v3 on; before that, asking again
+/// for the same transactional id bumps the epoch just the same.
+pub fn encode_init_producer_id_request(h: Header<InitProducerIdApi>, transactional_id: Option<str>, transaction_timeout_ms: i32, producer_id: i64, producer_epoch: i16) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.opt_str(transactional_id)
     e.i32(transaction_timeout_ms)
-    e.i64(producer_id)
-    e.i16(producer_epoch)
-    e.no_tagged_fields()
+    if v >= 3 {
+        e.i64(producer_id)
+        e.i16(producer_epoch)
+    }
+    e.tags()
     finish_request(move e)
 }
 
-pub fn decode_init_producer_id_response(mut d: kafka.wire.Decoder) -> InitProducerIdResponse fails { kafka.wire.WireError } {
+pub fn decode_init_producer_id_response(mut d: kafka.wire.Decoder, v: Version<InitProducerIdApi>) -> InitProducerIdResponse fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let throttle_time_ms = d.i32()?
     let error_code = d.i16()?
     let producer_id = d.i64()?
     let producer_epoch = d.i16()?
-    d.skip_tagged_fields()?
+    d.tags()?
     InitProducerIdResponse { throttle_time_ms, error_code, producer_id, producer_epoch }
 }

@@ -1,5 +1,5 @@
-/// Transactions: AddPartitionsToTxn (key 24) v3, AddOffsetsToTxn (key 25) v3, EndTxn (key 26) v3
-/// and TxnOffsetCommit (key 28) v3. All but TxnOffsetCommit go to the transaction coordinator.
+/// Transactions: AddPartitionsToTxn (key 24), AddOffsetsToTxn (key 25) and EndTxn (key 26), v1 to v3,
+/// and TxnOffsetCommit (key 28), v2 to v3. All but TxnOffsetCommit go to the transaction coordinator.
 namespace kafka.protocol
 
 pub struct TxnTopic {
@@ -8,69 +8,58 @@ pub struct TxnTopic {
 }
 
 /// Registers partitions with the ongoing transaction before the producer writes to them.
-pub fn encode_add_partitions_to_txn_request(correlation_id: i32, client_id: str, transactional_id: str, producer_id: i64, producer_epoch: i16, topics: [TxnTopic]) -> Vec<u8> {
-    let e = begin_request(ADD_PARTITIONS_TO_TXN, correlation_id, client_id)
-    e.compact_string(transactional_id)
+pub fn encode_add_partitions_to_txn_request(h: Header<AddPartitionsToTxnApi>, transactional_id: str, producer_id: i64, producer_epoch: i16, topics: [TxnTopic]) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(transactional_id)
     e.i64(producer_id)
     e.i16(producer_epoch)
-    e.compact_array_len(topics.len())
+    e.count(topics.len())
     for t in topics {
-        e.compact_string(t.topic)
-        e.compact_array_len(t.partitions.len())
+        e.str(t.topic)
+        e.count(t.partitions.len())
         for p in t.partitions {
             e.i32(p)
         }
-        e.no_tagged_fields()
+        e.tags()
     }
-    e.no_tagged_fields()
+    e.tags()
     finish_request(move e)
 }
 
 /// Every partition's result; check each `error_code`.
-pub fn decode_add_partitions_to_txn_response(mut d: kafka.wire.Decoder) -> Vec<PartitionError> fails { kafka.wire.WireError } {
-    let _throttle_time_ms = d.i32()?
-    let out: Vec<PartitionError> = []
-    for _ in 0..(d.compact_array_len()? ?? 0) {
-        let topic = d.compact_string()?
-        for _ in 0..(d.compact_array_len()? ?? 0) {
-            let partition = d.i32()?
-            let error_code = d.i16()?
-            d.skip_tagged_fields()?
-            out.push(PartitionError { topic: topic.clone(), partition, error_code })
-        }
-        d.skip_tagged_fields()?
-    }
-    d.skip_tagged_fields()?
-    out
+pub fn decode_add_partitions_to_txn_response(mut d: kafka.wire.Decoder, v: Version<AddPartitionsToTxnApi>) -> Vec<PartitionError> fails { kafka.wire.WireError } {
+    reading(mut d, v)
+    read_partition_errors(mut d)?
 }
 
 /// Adds a group's offsets topic partition to the transaction, ahead of TxnOffsetCommit.
-pub fn encode_add_offsets_to_txn_request(correlation_id: i32, client_id: str, transactional_id: str, producer_id: i64, producer_epoch: i16, group_id: str) -> Vec<u8> {
-    let e = begin_request(ADD_OFFSETS_TO_TXN, correlation_id, client_id)
-    e.compact_string(transactional_id)
+pub fn encode_add_offsets_to_txn_request(h: Header<AddOffsetsToTxnApi>, transactional_id: str, producer_id: i64, producer_epoch: i16, group_id: str) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(transactional_id)
     e.i64(producer_id)
     e.i16(producer_epoch)
-    e.compact_string(group_id)
-    e.no_tagged_fields()
+    e.str(group_id)
+    e.tags()
     finish_request(move e)
 }
 
 /// The error code of an AddOffsetsToTxn or EndTxn response, which carry nothing else.
-pub fn decode_txn_error_response(mut d: kafka.wire.Decoder) -> i16 fails { kafka.wire.WireError } {
+pub fn decode_txn_error_response<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) -> i16 fails { kafka.wire.WireError } {
+    reading(mut d, v)
     let _throttle_time_ms = d.i32()?
     let error_code = d.i16()?
-    d.skip_tagged_fields()?
+    d.tags()?
     error_code
 }
 
 /// Commits (`committed: true`) or aborts the ongoing transaction.
-pub fn encode_end_txn_request(correlation_id: i32, client_id: str, transactional_id: str, producer_id: i64, producer_epoch: i16, committed: bool) -> Vec<u8> {
-    let e = begin_request(END_TXN, correlation_id, client_id)
-    e.compact_string(transactional_id)
+pub fn encode_end_txn_request(h: Header<EndTxnApi>, transactional_id: str, producer_id: i64, producer_epoch: i16, committed: bool) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(transactional_id)
     e.i64(producer_id)
     e.i16(producer_epoch)
     e.bool(committed)
-    e.no_tagged_fields()
+    e.tags()
     finish_request(move e)
 }
 
@@ -80,37 +69,35 @@ pub struct TxnOffsetCommitRequest {
     pub producer_id: i64
     pub producer_epoch: i16
     /// The group generation and member the offsets come from, so a zombie member can't commit;
-    /// -1 and "" skip the check.
+    /// -1 and "" skip the check. Sent from v3 on; v2 has no such check (Kafka before 2.5).
     pub generation_id: i32 = -1
     pub member_id: str = ""
+    /// Sent from v3 on; a static member needs it (`static_membership_from`).
     pub group_instance_id: Option<str> = .None
     pub topics: Vec<OffsetCommitTopic>
 }
 
 /// Commits group offsets as part of the transaction; sent to the group coordinator. The response
-/// has OffsetCommit's shape: decode it with `decode_offset_commit_response`.
-pub fn encode_txn_offset_commit_request(correlation_id: i32, client_id: str, r: TxnOffsetCommitRequest) -> Vec<u8> {
-    let e = begin_request(TXN_OFFSET_COMMIT, correlation_id, client_id)
-    e.compact_string(r.transactional_id)
-    e.compact_string(r.group_id)
+/// has OffsetCommit's shape: decode it with `decode_txn_offset_commit_response`.
+pub fn encode_txn_offset_commit_request(h: Header<TxnOffsetCommitApi>, r: TxnOffsetCommitRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.str(r.transactional_id)
+    e.str(r.group_id)
     e.i64(r.producer_id)
     e.i16(r.producer_epoch)
-    e.i32(r.generation_id)
-    e.compact_string(r.member_id)
-    e.compact_nullable_string(r.group_instance_id)
-    e.compact_array_len(r.topics.len())
-    for t in r.topics {
-        e.compact_string(t.topic)
-        e.compact_array_len(t.partitions.len())
-        for p in t.partitions {
-            e.i32(p.partition)
-            e.i64(p.offset)
-            e.i32(p.leader_epoch)
-            e.compact_nullable_string(p.metadata)
-            e.no_tagged_fields()
-        }
-        e.no_tagged_fields()
+    if v >= 3 {
+        e.i32(r.generation_id)
+        e.str(r.member_id)
+        e.opt_str(r.group_instance_id)
     }
-    e.no_tagged_fields()
+    write_commit_topics(mut e, r.topics)
+    e.tags()
     finish_request(move e)
+}
+
+/// Every partition's result; check each `error_code`.
+pub fn decode_txn_offset_commit_response(mut d: kafka.wire.Decoder, v: Version<TxnOffsetCommitApi>) -> Vec<PartitionError> fails { kafka.wire.WireError } {
+    reading(mut d, v)
+    read_partition_errors(mut d)?
 }

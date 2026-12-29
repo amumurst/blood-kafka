@@ -340,12 +340,12 @@ fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, write
 
 /// Reads the next response frame and returns its body, after the response header. The header's
 /// correlation id must be `correlation_id`: this connection keeps one request in flight at a time.
-pub fn Connection.receive(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
-    c.receive_within(api, correlation_id, c.timeout_ms)?
+pub fn Connection.receive(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+    c.receive_within(header, correlation_id, c.timeout_ms)?
 }
 
 /// `receive` with its own timeout, for requests the broker may hold for long (such as JoinGroup).
-pub fn Connection.receive_within(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.receive_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let deadline = deadline_after(timeout_ms)
     c.fill(4, deadline)?
     let head = std.bytes.Reader.new(c.rx.view_of())
@@ -357,8 +357,8 @@ pub fn Connection.receive_within(mut c: Connection, api: kafka.protocol.Api, cor
     let total = 4 + size.to_u64()
     c.fill(total, deadline)?
     let d = kafka.wire.Decoder.new(c.rx.view_range(4, total))
-    let header = try kafka.protocol.read_response_header(mut d, api)
-    let got = match header {
+    let read = try kafka.protocol.read_response_header(mut d, header)
+    let got = match read {
         .Ok(id) => id
         .Err(e) => {
             c.fail_closed()
@@ -375,15 +375,15 @@ pub fn Connection.receive_within(mut c: Connection, api: kafka.protocol.Api, cor
 }
 
 /// Sends a request frame built with the id from `correlation_id()` and returns the response body.
-pub fn Connection.round_trip(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.round_trip(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     c.send(frame)?
-    c.receive(api, correlation_id)?
+    c.receive(header, correlation_id)?
 }
 
 /// `round_trip` waiting up to `timeout_ms` for the response.
-pub fn Connection.round_trip_within(mut c: Connection, api: kafka.protocol.Api, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.round_trip_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     c.send(frame)?
-    c.receive_within(api, correlation_id, timeout_ms)?
+    c.receive_within(header, correlation_id, timeout_ms)?
 }
 
 /// Closes the socket after a protocol violation: what follows in the stream can't be trusted.
