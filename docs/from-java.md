@@ -19,6 +19,9 @@ and choices are enums.
 | `security.protocol` | `tls` and `sasl` | `SSL` is `tls: .Some(..)`, `SASL_PLAINTEXT` is `sasl: .Some(..)`, `SASL_SSL` is both |
 | `ssl.truststore.*` | `tls: .Some(kafka.TlsConfig { roots })` | `kafka.trust_from_pem(pem)` or `kafka.system_trust()` |
 | `sasl.mechanism`, `sasl.jaas.config` | `sasl: .Some(.Plain { username, password })` or `.Scram { mechanism: .Sha256 / .Sha512, username, password }` | passwords are `std.Redacted<str>` |
+| `sasl.mechanism=OAUTHBEARER`, `sasl.login.callback.handler.class` | `sasl: .Some(.OAuthBearer { extensions })` with a `kafka.TokenSource` layer and `kafka.Network.Tokens` | `TokenSource.Static(token)` for a fixed token; your own layer to fetch or renew (no OIDC layer is built in yet) |
+| SASL extensions (`OAuthBearerExtensionsValidatorCallback`, `SaslExtensionsCallback`) | `OAuthBearer { extensions: [kafka.SaslExtension { key, value }] }` | checked when `Kafka.Live` starts |
+| re-authentication (`connections.max.reauth.ms` on the broker) | automatic | at 85% of the session the broker gives; `Event.Reauthenticated` |
 | environment variables | `ClientConfig.from_env(prefix)` | see [Connecting](connecting.md#configuration) |
 
 ## Producer (`ProducerConfig`)
@@ -97,6 +100,7 @@ and choices are enums.
   batches go out one per request, in order.
 - **`key.serializer`, `value.serializer` as classes.** The topic's types pick the formats at compile time.
 - **`subscribe(Pattern)`, `partition.assignment.strategy`.** Topics are listed, and assignment is range only.
-- **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` or `OAUTHBEARER`.** Not
-  supported yet.
+- **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` (Kerberos), and the
+  built-in OIDC login handler (`sasl.oauthbearer.token.endpoint.url`).** Not supported yet; for OAUTHBEARER, a
+  `TokenSource` layer of your own fetches tokens.
 - **`acks=0` in a transaction.** A transactional producer's delivery is sealed: it can't be changed.

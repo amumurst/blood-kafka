@@ -14,6 +14,7 @@ priv fn advice(e: kafka.ClientError) -> str {
         .Broker { error, .. } if error.reaction() == .Retry => "the cluster is busy: ${e.show()}"
         .Connection { error: .Tls { reason } } => "TLS: $reason (check the CA and the host name)"
         .Auth { reason } => "SASL: $reason (check the mechanism and the credentials)"
+        .TokenRejected { status, .. } => "OAUTHBEARER: the token is refused as $status (check the TokenSource)"
         .Unsupported { error } => error.show()                     // names the API and both version ranges
         _ => e.show()
     }
@@ -31,7 +32,8 @@ priv fn advice(e: kafka.ClientError) -> str {
 | `Config { error }` | A setting that can't work: a bootstrap list that doesn't parse, contradicting timeouts, an empty id. `error.reason` says which | Fix the setting the sentence names |
 | `UnknownTopic { topic }` | The cluster doesn't list the topic yet. Retriable: a producer waits up to `max_block` for it | Create it (`create_topics`), or check the name |
 | `Unsupported { error }` | The broker and the client have no version of an API in common, or none new enough for a feature | Kafka 2.1 or newer is required; some features need newer (below) |
-| `Auth { reason }` | SASL failed: the broker refused the mechanism, the credentials, or the SCRAM server signature didn't check out | Check the mechanism, the user and the password |
+| `Auth { reason }` | SASL failed: the broker refused the mechanism or the credentials, the SCRAM server signature didn't check out, or the OAUTHBEARER `TokenSource` had no usable token | Check the mechanism, the user and the password |
+| `TokenRejected { status, scope, openid_configuration }` | SASL/OAUTHBEARER: the broker refused the token, with the fields of its JSON error (RFC 7628): `status` such as `invalid_token` (expired, malformed, wrong signature) or `insufficient_scope`, the `scope` it requires, and where the provider's `openid-configuration` is | Check what the `TokenSource` hands out: its expiry, audience and scope |
 | `RecordTooLarge { size, limit }` | A record is bigger than `max_request_size` as a batch of one, so it is never sent | Raise `ProducerConfig.max_request_size` (and the broker's `message.max.bytes`), or send smaller records |
 
 `ClientError.is_retriable()` says whether retrying (after a metadata refresh) may succeed: connection failures,
@@ -115,6 +117,17 @@ A plaintext client on a TLS listener sees `ConnectionError.Closed` or `TimedOut`
 - The broker's message, or the error name, for wrong credentials (`SASL_AUTHENTICATION_FAILED`).
 - A SCRAM server signature that doesn't check out: the broker doesn't know the password either, or something is in
   between.
+
+OAUTHBEARER:
+- `ClientError.TokenRejected { status, .. }`: the broker's validator refused the token. `invalid_token` is often an
+  expired one: a `TokenSource` that caches must renew before the expiry, not at it.
+- `ClientError.Auth` with `the TokenSource has no token: ...`: the token source failed (the identity provider didn't
+  answer); the reason is the `TokenError`'s.
+- `ClientError.Config` naming `kafka.Network.Tokens`: the `provide` has no `Network.Tokens`, so no token reaches the
+  connection.
+- A broker that limits session lifetimes (`connections.max.reauth.ms`) closes a connection whose session ended; the
+  client re-authenticates before that (KIP-368). One that sat idle past the end may be closed when next used; the
+  request is retried on a new connection.
 
 A SASL client on a plaintext listener, or the other way round, usually sees the connection closed: check
 `security.protocol` (`tls` and `sasl` together are `SASL_SSL`).

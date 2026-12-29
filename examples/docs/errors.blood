@@ -9,6 +9,7 @@ priv fn advice(e: kafka.ClientError) -> str {
         .Broker { error, .. } if error.reaction() == .Retry => "the cluster is busy: ${e.show()}"
         .Connection { error: .Tls { reason } } => "TLS: $reason (check the CA and the host name)"
         .Auth { reason } => "SASL: $reason (check the mechanism and the credentials)"
+        .TokenRejected { status, .. } => "OAUTHBEARER: the token is refused as $status (check the TokenSource)"
         .Unsupported { error } => error.show()                     // names the API and both version ranges
         _ => e.show()
     }

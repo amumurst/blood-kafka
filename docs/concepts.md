@@ -162,8 +162,8 @@ Every setting is a typed field that names its Java equivalent in its doc comment
 (`std.time.seconds(30)`, not `30_000`), counts that must be positive are refined types (`max_poll_records: 0`
 doesn't compile, `contract_violation_static`), and choices are enums instead of sentinels (`Partitions.BrokerDefault`
 instead of `-1`, `Isolation.ReadCommitted` instead of `1`, `GroupMembership.Static { instance_id }` instead of an
-optional string). SASL passwords are `std.Redacted<str>`, so showing a configuration never prints them. See
-[Connecting](connecting.md) and [From Java](from-java.md).
+optional string). SASL passwords and OAUTHBEARER tokens are `std.Redacted<str>`, so showing a configuration or a
+token never prints them. See [Connecting](connecting.md) and [From Java](from-java.md).
 
 ## Errors as values
 

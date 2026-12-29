@@ -112,11 +112,12 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
   latest modes, subject naming strategies, references, and the bytes Confluent's serializers write. `.avsc` files
   both ways.
 - Admin: create, validate, list and delete topics; beginning, end and time offsets; group lag.
-- TLS 1.3, SASL/PLAIN and SASL/SCRAM-SHA-256 or -512. Deadlines on every socket wait.
+- TLS 1.3, SASL/PLAIN, SASL/SCRAM-SHA-256 or -512, and SASL/OAUTHBEARER with tokens from a `kafka.TokenSource` layer,
+  SASL extensions, and re-authentication before the broker's session ends. Deadlines on every socket wait.
 - Typed client events (`kafka.Events`) for metrics and logs, at no cost when nothing observes them.
 - A memory broker with scripted faults, version profiles of real Kafka releases, and model tests.
 
-Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI and OAUTHBEARER, Xassignors other than range, subscribing by pattern, admin beyond topics and offsets
+Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, assignors other than range, subscribing by pattern, admin beyond topics and offsets
 (configs, ACLs, consumer group management), and `kafka.avro` as a Git dependency (see above).
 
 ## Documentation
@@ -154,7 +155,7 @@ against the memory broker. `blood test` runs them all.
 | [`owned_txn`](examples/owned_txn.blood) | The owned `open`/commit loop that ends when fenced |
 | [`avro_registry`](examples/avro_registry.blood) | `@derive(avro.Avro)`, `kafka.avro.writer` and `decode`, `Registry.Live` and `Registry.Memory` |
 | [`testing_with_memory_broker`](examples/testing_with_memory_broker.blood) | Tests with `MemoryControl` faults, version profiles and `std.sys.Clock.Test` |
-| [`config`](examples/config.blood) | `ClientConfig.from_env`, TLS, SASL/SCRAM, producer, group and transaction settings |
+| [`config`](examples/config.blood) | `ClientConfig.from_env`, TLS, SASL/SCRAM, SASL/OAUTHBEARER, producer, group and transaction settings |
 | [`events`](examples/events.blood) | `Events.Counting` with `Kafka.Observed`, and a layer of your own |
 
 ## Licence

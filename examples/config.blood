@@ -30,6 +30,38 @@ priv fn scram_over_tls(bootstrap: str, user: str, password: str, ca_pem: [u8]) -
 }
 // end: by-hand
 
+// snippet: oauth
+/// SASL_SSL with OAUTHBEARER, sending one SASL extension. The token isn't in the configuration: it
+/// comes from a `kafka.TokenSource` for every new connection and re-authentication.
+priv fn oauth_over_tls(bootstrap: str) -> kafka.ClientConfig needs { std.sys.TlsRoots } fails { kafka.ConfigError } {
+    kafka.ClientConfig {
+        bootstrap: bootstrap.clone(),
+        tls: .Some(kafka.TlsConfig { roots: kafka.system_trust()? }),
+        sasl: .Some(.OAuthBearer { extensions: [kafka.SaslExtension { key: "logicalCluster", value: "lkc-1" }] }),
+    }
+}
+
+/// A token a sidecar (or the platform) writes to `path` and renews before it expires. Read again each
+/// time the client asks, so a renewed token is picked up by the next connection or re-authentication.
+layer kafka.TokenSource.File(move path: str): kafka.TokenSource needs { std.sys.Fs } {
+    fn token() -> std.Redacted<str> fails { kafka.TokenError } {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail kafka.TokenError { reason: "can't read the token in $path" }
+        }
+        std.Redacted.new(std.text.from_utf8_lossy(std.bytes.trim_ascii(bytes)))
+    }
+}
+
+/// The brokers, connected with a token from a file. `Network.Tokens` hands the `TokenSource`'s
+/// tokens to the connections; `TokenSource.Static(token)` would do for a fixed one.
+priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
+    let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
+    provide { kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+        kafka.Kafka.broker_ids().len()
+    }
+}
+// end: oauth
+
 // snippet: settings
 /// Producer, group and transaction settings that contradict each other fail when the object is made,
 /// with a sentence saying why; counts that must be positive are refined types, so `0` doesn't compile.
@@ -81,4 +113,21 @@ test "config: from_env reads SASL/SCRAM over TLS" {
     assert bad.is_err()
     let (_, group, _) = settings()
     assert group.group_id == "orders"
+}
+
+test "config: OAUTHBEARER with a token from a file" {
+    provide { std.sys.TlsRoots.Live } {
+        let config = oauth_over_tls("h1:9093")?
+        assert config.sasl is .Some(.OAuthBearer { extensions }) && extensions.len() == 1
+    }
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/token", std.bytes.of_str("eyJhbGciOiJub25lIn0.e30.\n"))?
+        provide { kafka.TokenSource.File("/token") } {
+            assert kafka.TokenSource.token()?.expose() == "eyJhbGciOiJub25lIn0.e30."
+        }
+        provide { kafka.TokenSource.File("/missing") } {
+            let r = try kafka.TokenSource.token()
+            assert r is .Err(kafka.TokenError { reason }) && reason == "can't read the token in /missing"
+        }
+    }
 }

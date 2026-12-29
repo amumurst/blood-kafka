@@ -42,13 +42,14 @@ when it starts, so the bootstrap connection `Kafka.Live` opened before isn't amo
 | `Throttled { broker, wait }` | A broker asked the client to hold its next request (a quota, KIP-219) |
 | `ConnectionOpened { broker, address }` | A connection was opened and its handshake (ApiVersions, SASL) went through |
 | `ConnectionClosed { broker, address, broken }` | A connection was closed: `broken` if it failed |
+| `Reauthenticated { broker, address }` | A connection authenticated again before the SASL session the broker gave it ended (KIP-368) |
 | `Assigned { group, partitions }` | A group consumer joined and was given partitions |
 | `Revoked { group, partitions, lost }` | A group consumer gave partitions up to rejoin: `lost` if they were taken away |
 | `EpochBumped { producer_id, epoch }` | A producer moved to a new epoch, so its sequences start over |
 | `TransactionEnded { transactional_id, end }` | A transaction ended: `Committed`, `Aborted`, `Fenced` or `InDoubt` |
 
 `EventCounts` has `requests`, `failed_requests`, `request_ns`, `retries`, `throttles`, `throttled_ns`,
-`connections_opened`, `connections_closed`, `connections_broken`, `assigned`, `revoked`, `epoch_bumps`, `commits`,
+`connections_opened`, `connections_closed`, `connections_broken`, `reauthentications`, `assigned`, `revoked`, `epoch_bumps`, `commits`,
 `aborts`, `fenced` and `in_doubt`.
 
 To feed metrics elsewhere, write a layer of your own, with a service of your own to read it:

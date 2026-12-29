@@ -8,7 +8,7 @@
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages in every supported version, version negotiation (`Version<A>`, `Versions`), error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
-| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, offsets, typed `Topic<K, V>`, client events (`Events`, `Kafka.Observed`) |
+| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL including OAUTHBEARER and re-authentication), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, offsets, typed `Topic<K, V>`, client events (`Events`, `Kafka.Observed`) |
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, `MemoryControl`, and the version profiles of real releases |
@@ -97,7 +97,7 @@ the newest version worth its cost: the first flexible version, plus anything che
 | AddOffsetsToTxn | 1 to 3 | 3 | |
 | EndTxn | 1 to 3 | 3 | |
 | TxnOffsetCommit | 2 to 3 | 3 | v3: generation, member id and group instance id (fencing of zombie group members) |
-| SaslAuthenticate | 0 to 2 | 2 | v1: session lifetime |
+| SaslAuthenticate | 0 to 2 | 2 | v1: session lifetime, which re-authentication follows (KIP-368) |
 
 Left out on purpose:
 - Fetch 13+ and Metadata 10+ identify topics by id. That's a different shape everywhere, for nothing this client uses.

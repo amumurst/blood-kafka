@@ -96,8 +96,9 @@ pub fn from_env() -> kafka.ClientConfig needs { std.sys.Env, std.sys.Fs, std.sys
 ```
 
 `ClientConfig.from_env(prefix)` reads `<prefix>_BOOTSTRAP_SERVERS` (required), `_CLIENT_ID`, `_SECURITY_PROTOCOL`
-(`PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`), `_SASL_MECHANISM` (`PLAIN`, `SCRAM-SHA-256` or
-`SCRAM-SHA-512`), `_SASL_USERNAME`, `_SASL_PASSWORD`, `_SSL_CA_LOCATION` (a PEM file; the system roots when unset),
+(`PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`), `_SASL_MECHANISM` (`PLAIN`, `SCRAM-SHA-256`,
+`SCRAM-SHA-512` or `OAUTHBEARER`), `_SASL_USERNAME`, `_SASL_PASSWORD` (not for `OAUTHBEARER`),
+`_SASL_OAUTHBEARER_EXTENSIONS` (`key=value[,key=value...]`), `_SSL_CA_LOCATION` (a PEM file; the system roots when unset),
 `_REQUEST_TIMEOUT_MS` and `_CONNECT_TIMEOUT_MS`. Its errors name the variable that is missing or wrong. Then by hand,
 with TLS against a private CA and SASL/SCRAM:
 
@@ -122,6 +123,69 @@ priv fn scram_over_tls(bootstrap: str, user: str, password: str, ca_pem: [u8]) -
 `SASL_PLAINTEXT`. The broker's certificate must chain to the trust roots (`kafka.system_trust()` or
 `kafka.trust_from_pem(pem)`) and name the host connected to. Only TLS 1.3 is spoken, and there is no client
 certificate (mutual TLS).
+
+### SASL/OAUTHBEARER
+
+`Sasl.OAuthBearer { extensions }` authenticates with a bearer token (KIP-255, RFC 7628), sent with the SASL extensions
+in `extensions` (KIP-342), such as the logical cluster a managed service asks for. The token isn't part of the
+configuration: it comes from the `kafka.TokenSource` service, which the client asks for every new connection and every
+re-authentication, and `kafka.Network.Tokens` hands it to the connections. `TokenSource.Static(token)` gives a fixed
+token; a layer of your own fetches or renews one, here from a file a sidecar keeps fresh:
+
+<!-- from: examples/config.blood#oauth -->
+```blood
+/// SASL_SSL with OAUTHBEARER, sending one SASL extension. The token isn't in the configuration: it
+/// comes from a `kafka.TokenSource` for every new connection and re-authentication.
+priv fn oauth_over_tls(bootstrap: str) -> kafka.ClientConfig needs { std.sys.TlsRoots } fails { kafka.ConfigError } {
+    kafka.ClientConfig {
+        bootstrap: bootstrap.clone(),
+        tls: .Some(kafka.TlsConfig { roots: kafka.system_trust()? }),
+        sasl: .Some(.OAuthBearer { extensions: [kafka.SaslExtension { key: "logicalCluster", value: "lkc-1" }] }),
+    }
+}
+
+/// A token a sidecar (or the platform) writes to `path` and renews before it expires. Read again each
+/// time the client asks, so a renewed token is picked up by the next connection or re-authentication.
+layer kafka.TokenSource.File(move path: str): kafka.TokenSource needs { std.sys.Fs } {
+    fn token() -> std.Redacted<str> fails { kafka.TokenError } {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail kafka.TokenError { reason: "can't read the token in $path" }
+        }
+        std.Redacted.new(std.text.from_utf8_lossy(std.bytes.trim_ascii(bytes)))
+    }
+}
+
+/// The brokers, connected with a token from a file. `Network.Tokens` hands the `TokenSource`'s
+/// tokens to the connections; `TokenSource.Static(token)` would do for a fixed one.
+priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
+    let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
+    provide { kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+        kafka.Kafka.broker_ids().len()
+    }
+}
+```
+
+A layer that fetches tokens over HTTP (an OIDC client-credentials grant, say) should keep one until shortly before it
+expires: the client calls `token()` for each new connection, not once. There is no such layer in the library yet: std
+has no HTTP client and `kafka` doesn't depend on the `http` package, so it is yours to write, with `http` or whatever
+your identity provider needs.
+
+- A token source that fails (`TokenError`), or gives an empty token or one with characters a bearer token can't have,
+  fails the connection with `ClientError.Auth`. A broker that refuses the token fails it with
+  `ClientError.TokenRejected { status, scope, openid_configuration }`, the fields of the broker's JSON error.
+- Extension keys are letters only and not `auth`; values printable ASCII. Others fail `Kafka.Live` with
+  `ClientError.Config` before it connects.
+- Without `Network.Tokens` in the `provide`, there is no token to send, and `Kafka.Live` fails to start with
+  `ClientError.Config` naming it. This is checked when the first connection authenticates, not at compile time: the
+  token has to reach the connection through `Network`, because a `Kafka.Live` that needed `TokenSource` would need it
+  for every cluster, with SASL or not.
+
+**Re-authentication (KIP-368).** A broker with `connections.max.reauth.ms` set gives each SASL session a lifetime
+(for OAUTHBEARER, at most until the token expires) and closes a connection whose session has ended. The client
+authenticates such a connection again, on the same connection and with a fresh token, before its next request once 85%
+of the lifetime has passed, as the Java client does at the earliest. This works for every mechanism. A connection that
+sat idle past its session's end may be closed by the broker when next used; the request is retried on a new one.
+Each re-authentication is an `Event.Reauthenticated` (see [Events](events.md)).
 
 Settings that contradict each other fail when the object is made, with a sentence saying why: a producer whose
 `ack_timeout` isn't shorter than the client's `request_timeout`, a group whose `heartbeat_interval` isn't shorter

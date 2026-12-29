@@ -142,7 +142,8 @@ The other targets by hand:
 scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce-1 140 &
 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_MIXED_GROUP=mixed-group blood test --tag java
 
-# sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret.
+# sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret, and OAUTHBEARER with unsigned JWTs
+# (Kafka's unsecured validator) and 10 s sessions, so re-authentication is tested too.
 tools/sasl-broker.sh
 KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl
 
@@ -193,6 +194,7 @@ scala tools/java-reference/messages.scala --main-class msgs   # also messages2, 
 scala tools/java-reference/avro.scala           # Avro binary and canonical form (Apache Avro 1.12): avro/*_tests.blood
 scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
 scala tools/java-reference/avro-resolve.scala   # schema resolution: avro/resolve_tests.blood
+scala tools/java-reference/oauth.scala          # OAUTHBEARER initial responses: kafka/client/oauth_tests.blood
 ```
 
 `tools/check-vectors.sh` runs all of them into a temporary directory and fails if anything in the repo is stale:
