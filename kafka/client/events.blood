@@ -29,6 +29,9 @@ pub enum Event {
     /// A connection was closed: `broken` if it failed, otherwise because the client was done with it
     /// (a bootstrap server after its request, or a broker that left the cluster).
     ConnectionClosed { broker: Option<kafka.protocol.NodeId>, address: str, broken: bool }
+    /// A connection authenticated again (SASL, with a fresh token for OAUTHBEARER) before the session the
+    /// broker gave it ended (KIP-368).
+    Reauthenticated { broker: Option<kafka.protocol.NodeId>, address: str }
     /// A group consumer joined `group` and was given `partitions`.
     Assigned { group: str, partitions: Vec<TopicPartition> }
     /// A group consumer gave up `partitions` of `group` to rejoin it: `lost` if they were taken away
@@ -85,6 +88,8 @@ pub struct EventCounts {
     pub connections_closed: u64 = 0
     /// Of `connections_closed`, those that broke.
     pub connections_broken: u64 = 0
+    /// Connections authenticated again before their SASL session ended.
+    pub reauthentications: u64 = 0
     /// Partitions assigned and revoked, added up over every rebalance.
     pub assigned: u64 = 0
     pub revoked: u64 = 0
@@ -128,6 +133,7 @@ priv fn count_event(mut t: EventCounts, e: Event) {
             t.throttled_ns += duration_ns(wait)
         }
         .ConnectionOpened { .. } => t.connections_opened += 1
+        .Reauthenticated { .. } => t.reauthentications += 1
         .ConnectionClosed { broken, .. } => {
             t.connections_closed += 1
             if broken {
@@ -166,6 +172,7 @@ priv fn log_event(e: Event) needs { std.Log } {
         .Retry { attempt, waited } => std.Log.log(.Debug, "kafka", "retry", [.Uint("attempt", attempt.to_u64()), .Uint("waited_ns", duration_ns(waited))])
         .Throttled { broker, wait } => std.Log.log(.Warn, "kafka", "throttled", [.Int("broker", broker.to_i32().to_i64()), .Uint("wait_ns", duration_ns(wait))])
         .ConnectionOpened { broker, address } => std.Log.log(.Info, "kafka", "connection opened", [.Int("broker", node_field(broker)), .Str("address", address)])
+        .Reauthenticated { broker, address } => std.Log.log(.Info, "kafka", "reauthenticated", [.Int("broker", node_field(broker)), .Str("address", address)])
         .ConnectionClosed { broker, address, broken } => {
             let level: std.log.Level = if broken { .Warn } else { .Info }
             std.Log.log(level, "kafka", "connection closed", [.Int("broker", node_field(broker)), .Str("address", address), .Bool("broken", broken)])

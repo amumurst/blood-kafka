@@ -1,7 +1,9 @@
 #!/bin/sh
 # A throwaway single-node broker that only accepts SASL_PLAINTEXT on localhost:9093, with PLAIN,
-# SCRAM-SHA-256 and SCRAM-SHA-512. Test users: admin/admin-secret (PLAIN) and alice/alice-secret
-# (all three). Usage: tools/sasl-broker.sh [podman|docker]
+# SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER. Test users: admin/admin-secret (PLAIN) and
+# alice/alice-secret (PLAIN and SCRAM). OAUTHBEARER takes Kafka's unsecured tokens (an unsigned JWT,
+# alg none, with `sub` and `exp`) and ends each session after 10 s, so clients must re-authenticate
+# (KIP-368). Usage: tools/sasl-broker.sh [podman|docker]
 # KAFKA_IMAGE picks another apache/kafka image (default 3.9.0).
 set -eu
 engine=${1:-podman}
@@ -30,7 +32,9 @@ PROPS
   -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT \
   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9094 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
   -e KAFKA_INTER_BROKER_LISTENER_NAME=SASL_PLAINTEXT \
-  -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512 -e KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL=PLAIN \
+  -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER -e KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL=PLAIN \
+  -e KAFKA_LISTENER_NAME_SASL__PLAINTEXT_OAUTHBEARER_SASL_JAAS_CONFIG="org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub=\"admin\";" \
+  -e KAFKA_LISTENER_NAME_SASL__PLAINTEXT_OAUTHBEARER_CONNECTIONS_MAX_REAUTH_MS=10000 \
   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
   -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
   "${KAFKA_IMAGE:-docker.io/apache/kafka:3.9.0}"

@@ -820,6 +820,7 @@ priv fn Cluster.reauthenticate_if_due(mut c: Cluster, move conn: Link) -> Link n
             fail e
         }
         conn.reauth_at = reauth_deadline(std.sys.Clock.now(), conn.session_ms)
+        c.note(.Reauthenticated { broker: conn.node, address: "${conn.host}:${conn.port}" })
     }
     conn
 }

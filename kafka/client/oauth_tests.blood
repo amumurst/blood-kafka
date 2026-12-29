@@ -140,3 +140,11 @@ test "memory: Network.Tokens leaves connections without SASL alone" {
         assert r is .Ok(ids) && ids.len() >= 1
     }
 }
+
+test "events: a re-authentication is counted" {
+    provide { Events.Counting } {
+        Events.emit(.Reauthenticated { broker: .None, address: "h:9093" })
+        assert EventMetrics.counts().reauthentications == 1
+        assert EventMetrics.counts().connections_opened == 0
+    }
+}

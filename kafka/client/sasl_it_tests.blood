@@ -79,3 +79,54 @@ test "sasl broker: SCRAM with a wrong password fails with an authentication erro
         }
     }
 }
+
+// SASL/OAUTHBEARER with Kafka's unsecured tokens: unsigned JWTs (alg none) for sub "alice".
+/// Expires in 2100.
+const IT_JWT: str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwfQ."
+/// Expired in 2001.
+const IT_EXPIRED_JWT: str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSIsImlhdCI6MTAwMDAwMDAwMCwiZXhwIjoxMDAwMDAwMDAxfQ."
+
+fn oauth_it_config() -> ClientConfig needs { std.sys.Env } fails { ClientError } {
+    let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
+    let extensions: Vec<SaslExtension> = [SaslExtension { key: "traceId", value: "blood-kafka it" }]
+    ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl: .Some(.OAuthBearer { extensions }), connect_timeout: std.time.seconds(3) }
+}
+
+@tag("it", "sasl")
+test "sasl broker: OAUTHBEARER with an unsigned token and an extension connects" {
+    provide { std.sys.Host, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
+        let r = connect_with(oauth_it_config()?)
+        std.test.assert_eq_str("OAUTHBEARER", connect_outcome(r), "connected")
+    }
+}
+
+@tag("it", "sasl")
+test "sasl broker: an expired OAUTHBEARER token is refused with the broker's status" {
+    provide { std.sys.Host, Network.Live, TokenSource.Static(std.Redacted.new(IT_EXPIRED_JWT.clone())), Network.Tokens } {
+        let r = connect_with(oauth_it_config()?)
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => std.test.assert_msg(e is ClientError.TokenRejected { status, .. } && status == "invalid_token", "invalid_token, not ${e.show()}")
+        }
+    }
+}
+
+@tag("it", "sasl")
+test "sasl broker: an OAUTHBEARER connection re-authenticates before its 10 s session ends" {
+    provide { std.sys.Host, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
+        let config = oauth_it_config()?
+        provide { Kafka.Live(config), Events.Counting, Kafka.Observed } {
+            let none: Vec<str> = []
+            Kafka.refresh_metadata(none)?
+            let before = EventMetrics.counts()
+            std.sys.Clock.sleep(std.time.seconds(9))
+            Kafka.refresh_metadata(none)?
+            std.sys.Clock.sleep(std.time.seconds(9))
+            Kafka.refresh_metadata(none)?
+            let after = EventMetrics.counts()
+            std.test.assert_msg(after.reauthentications >= 2, "two re-authentications, not ${after.reauthentications}")
+            std.test.assert_msg(after.connections_broken == before.connections_broken, "no connection broke: ${after.connections_broken - before.connections_broken}")
+            std.test.assert_msg(after.connections_opened == before.connections_opened, "no new connection: ${after.connections_opened - before.connections_opened}")
+        }
+    }
+}
