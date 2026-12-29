@@ -294,6 +294,8 @@ target_tls() {
     # Under the home directory: the podman VM on macOS doesn't share /tmp.
     local dir
     dir=$(mktemp -d "$HOME/.blood-kafka-tls.XXXXXX") || return 1
+    # mktemp makes it 700: the broker runs as another user and has to read it (on Linux, without the VM).
+    chmod 755 "$dir"
     dirs+=("$dir")
     containers+=(kafka-tls)
     echo "starting the TLS broker"

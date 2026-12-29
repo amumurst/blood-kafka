@@ -75,7 +75,9 @@ jobs:
         # tools/it.sh and the reference programs call it `scala`.
         run: |
           mkdir -p "$HOME/.local/bin"
-          ln -sf "$(command -v scala-cli)" "$HOME/.local/bin/scala"
+          # A wrapper, not a link: the scala-cli launcher finds its binary next to its own path.
+          printf '#!/bin/sh\nexec scala-cli "$@"\n' > "$HOME/.local/bin/scala"
+          chmod +x "$HOME/.local/bin/scala"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Cache scala-cli and Maven artifacts
@@ -107,7 +109,9 @@ jobs:
       - name: scala-cli as `scala`
         run: |
           mkdir -p "$HOME/.local/bin"
-          ln -sf "$(command -v scala-cli)" "$HOME/.local/bin/scala"
+          # A wrapper, not a link: the scala-cli launcher finds its binary next to its own path.
+          printf '#!/bin/sh\nexec scala-cli "$@"\n' > "$HOME/.local/bin/scala"
+          chmod +x "$HOME/.local/bin/scala"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: tools/check-vectors.sh

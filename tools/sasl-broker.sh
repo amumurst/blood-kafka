@@ -8,6 +8,8 @@
 set -eu
 engine=${1:-podman}
 dir=$(mktemp -d)
+# mktemp makes it 700: the broker runs as another user and has to read it.
+chmod 755 "$dir"
 cat > "$dir/jaas.conf" <<'JAAS'
 KafkaServer {
   org.apache.kafka.common.security.plain.PlainLoginModule required
