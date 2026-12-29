@@ -39,7 +39,7 @@ priv fn random_purchase(mut t: std.Tape) -> Purchase {
     }
 }
 
-priv fn random_event(mut t: std.Tape) -> Event fails { AvroError } {
+priv fn random_event(mut t: std.Tape) -> Event fails { Error } {
     Event {
         day: std.time.civil_from_days(t.int_span(-200_000, 200_000))
         at: std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000, 4_000_000_000_000_000_000) }
@@ -52,7 +52,7 @@ priv fn random_event(mut t: std.Tape) -> Event fails { AvroError } {
     }
 }
 
-priv fn value_path_read<T: Avro>(s: Schema, bytes: [u8]) -> T fails { AvroError } {
+priv fn value_path_read<T: Avro>(s: Schema, bytes: [u8]) -> T fails { Error } {
     T.from_avro(read(s, bytes)?)?
 }
 
@@ -99,10 +99,10 @@ test "direct path: decode takes it for the type's own schema, and resolves any o
     // Trailing and truncated bytes fail on the direct path as on the other.
     let extra = bytes.clone()
     extra.push(0)
-    let r = try { let _ = decode<Order>(Order.avro_schema(), extra)?; "" } catch { e => e.reason }
+    let r = try { let _ = decode<Order>(Order.avro_schema(), extra)?; "" } catch { e => e.show() }
     assert r == "1 bytes left over after the value"
     for n in 0u64..bytes.len() {
-        let cut = try { let _ = decode<Order>(Order.avro_schema(), bytes[0..n])?; "" } catch { e => e.reason }
+        let cut = try { let _ = decode<Order>(Order.avro_schema(), bytes[0..n])?; "" } catch { e => e.show() }
         assert cut != ""
     }
 }
@@ -125,14 +125,14 @@ pub struct Cents {
 impl Avro for Cents {
     fn avro_schema() -> Schema { Schema.long() }
     fn to_avro(x: Cents) -> Value { .Long { value: x.n } }
-    fn from_avro(v: Value) -> Cents fails { AvroError } {
+    fn from_avro(v: Value) -> Cents fails { Error } {
         match v {
             .Long { value } => Cents { n: value }
-            other => fail AvroError { reason: "expected long, got ${other.kind()}" }
+            other => fail Error.Mismatch { want: "long", got: other.kind() }
         }
     }
-    fn write_avro(x: Cents, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } { write_via_value(x, opts, mut out)? }
-    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Cents fails { AvroError } { read_via_value(opts, bytes, mut at)? }
+    fn write_avro(x: Cents, opts: FieldOpts, mut out: std.bytes.Bytes) fails { Error } { write_via_value(x, opts, mut out)? }
+    fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Cents fails { Error } { read_via_value(opts, bytes, mut at)? }
 }
 
 @derive(avro.Avro, Copy)

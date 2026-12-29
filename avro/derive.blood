@@ -354,7 +354,7 @@ priv fn check_default(s: std.meta.Schema, f: std.meta.Field, default: str, opts:
     let .Some(base) = known else { return }
     let schema = opts.applied(base)
     let _ = try { default_value(schema, schema.root, default, .Strict)? } catch {
-        AvroError { reason } => fail std.meta.Refused { field: f.name.clone(), reason: "the default `$default` doesn't fit the field: $reason" }
+        e => fail std.meta.Refused { field: f.name.clone(), reason: "the default `$default` doesn't fit the field: ${e.show()}" }
     }
 }
 

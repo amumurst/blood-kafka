@@ -3,7 +3,7 @@
 namespace avro
 
 /// `x` as Avro binary, with `T`'s own schema, written straight from the value.
-pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { AvroError } {
+pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
     T.write_avro(x, FieldOpts {}, mut out)?
     out.into_vec()
@@ -12,35 +12,35 @@ pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { AvroError } {
 /// Bytes written with schema `writer`, read as a `T`. When `writer` is `T`'s own schema (see
 /// `same_shape`), straight from the bytes; otherwise resolved against `T`'s schema first, so fields
 /// are matched by name or alias and those the writer didn't have read as their defaults.
-pub fn decode<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
+pub fn decode<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { Error } {
     let reader = T.avro_schema()
     if same_shape(reader, writer) { return decode_own<T>(bytes)? }
     T.from_avro(read_as(reader, writer, bytes)?)?
 }
 
 /// Bytes written with `T`'s own schema, read straight into a `T`.
-priv fn decode_own<T: Avro>(bytes: [u8]) -> T fails { AvroError } {
+priv fn decode_own<T: Avro>(bytes: [u8]) -> T fails { Error } {
     let at: u64 = 0
     let v = T.read_avro(FieldOpts {}, bytes, mut at)?
     if at != bytes.len() {
-        fail AvroError { reason: "${bytes.len() - at} bytes left over after the value" }
+        fail Error.Malformed { reason: "${bytes.len() - at} bytes left over after the value" }
     }
     v
 }
 
 /// `v` as Avro binary with schema `s`; fails if `v` doesn't fit `s`.
-pub fn write(s: Schema, v: Value) -> Vec<u8> fails { AvroError } {
+pub fn write(s: Schema, v: Value) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
     write_node(s, s.root(), v, mut out, "")?
     out.into_vec()
 }
 
 /// One value of schema `s` from `bytes`, which must hold exactly that.
-pub fn read(s: Schema, bytes: [u8]) -> Value fails { AvroError } {
+pub fn read(s: Schema, bytes: [u8]) -> Value fails { Error } {
     let at: u64 = 0
     let v = read_node(s, s.root(), bytes, mut at, 0)?
     if at != bytes.len() {
-        fail AvroError { reason: "${bytes.len() - at} bytes left over after the value" }
+        fail Error.Malformed { reason: "${bytes.len() - at} bytes left over after the value" }
     }
     v
 }
@@ -59,50 +59,50 @@ priv fn put_bytes(mut out: std.bytes.Bytes, b: [u8]) {
     out.push_bytes(b)
 }
 
-priv fn at_path(path: str, reason: str) -> AvroError {
-    if path == "" { AvroError { reason: reason.clone() } } else { AvroError { reason: "$path: $reason" } }
+priv fn at_path(path: str, move e: Error) -> Error {
+    if path == "" { e } else { Error.At { path: path.clone(), error: Box.new(e) } }
 }
 
-priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { AvroError } {
+priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { Error } {
     let node = s.node(at)
     match node {
-        .Null => if !(v is .Null) { fail at_path(path, "expected null, got ${v.kind()}") }
+        .Null => if !(v is .Null) { fail at_path(path, Error.Mismatch { want: "null", got: v.kind() }) }
         .Boolean => match v {
             .Boolean { value } => out.push_byte(if value { 1u8 } else { 0u8 })
-            other => fail at_path(path, "expected boolean, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "boolean", got: other.kind() })
         }
         .Int => match v {
             .Int { value } => put_long(mut out, value.to_i64())
-            other => fail at_path(path, "expected int, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "int", got: other.kind() })
         }
         .Long => match v {
             .Long { value } => put_long(mut out, value)
             .Int { value } => put_long(mut out, value.to_i64())
-            other => fail at_path(path, "expected long, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "long", got: other.kind() })
         }
         .Float => match v {
             .Float { value } => out.push_u32_le(std.f32.to_bits(value))
-            other => fail at_path(path, "expected float, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "float", got: other.kind() })
         }
         .Double => match v {
             .Double { value } => out.push_u64_le(std.f64.to_bits(value))
             .Float { value } => out.push_u64_le(std.f64.to_bits(value.to_f64()))
-            other => fail at_path(path, "expected double, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "double", got: other.kind() })
         }
         .Bytes => match v {
             .Bytes { value } => put_bytes(mut out, value)
-            other => fail at_path(path, "expected bytes, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "bytes", got: other.kind() })
         }
         .String => match v {
             .String { value } => put_bytes(mut out, std.bytes.of_str(value))
-            other => fail at_path(path, "expected string, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "string", got: other.kind() })
         }
         .Fixed { name, size } => match v {
             .Fixed { value } => {
-                if value.len() != size { fail at_path(path, "$name is $size bytes, not ${value.len()}") }
+                if value.len() != size { fail at_path(path, Error.Malformed { reason: "$name is $size bytes, not ${value.len()}" }) }
                 out.push_bytes(value)
             }
-            other => fail at_path(path, "expected fixed $name, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "fixed $name", got: other.kind() })
         }
         .Enum { name, symbols } => match v {
             .Enum { symbol } => {
@@ -112,9 +112,9 @@ priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path:
                         return
                     }
                 }
-                fail at_path(path, "$symbol is not a symbol of $name")
+                fail at_path(path, Error.Malformed { reason: "$symbol is not a symbol of $name" })
             }
-            other => fail at_path(path, "expected enum $name, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "enum $name", got: other.kind() })
         }
         .Record { name, fields } => match v {
             .Record { fields: values, .. } => {
@@ -126,10 +126,10 @@ priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path:
                             break true
                         }
                     } else { false }
-                    if !found { fail at_path(inner, "missing") }
+                    if !found { fail Error.NoValue { name: inner } }
                 }
             }
-            other => fail at_path(path, "expected record $name, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "record $name", got: other.kind() })
         }
         .Array { items } => match v {
             .Array { items: values } => {
@@ -141,7 +141,7 @@ priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path:
                 }
                 out.push_byte(0u8)
             }
-            other => fail at_path(path, "expected array, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "array", got: other.kind() })
         }
         .Map { values } => match v {
             .Map { entries } => {
@@ -154,12 +154,12 @@ priv fn write_node(s: Schema, at: u64, v: Value, mut out: std.bytes.Bytes, path:
                 }
                 out.push_byte(0u8)
             }
-            other => fail at_path(path, "expected map, got ${other.kind()}")
+            other => fail at_path(path, Error.Mismatch { want: "map", got: other.kind() })
         }
         .Logical { kind, base } => write_logical(s, kind, base, v, mut out, path)?
         .Union { branches } => {
             let branch = pick_branch(s, branches, v)
-            let .Some(i) = branch else { fail at_path(path, "no branch of the union takes a ${v.kind()}") }
+            let .Some(i) = branch else { fail at_path(path, Error.Malformed { reason: "no branch of the union takes a ${v.kind()}" }) }
             put_long(mut out, i.to_i64())
             write_node(s, branches[i], v, mut out, path)?
         }
@@ -210,16 +210,16 @@ priv fn exact(n: Node, v: Value) -> bool {
 /// How deep a value may nest before reading refuses it (a recursive schema can nest without end).
 priv const MAX_DEPTH: u64 = 256
 
-priv fn truncated(what: str) -> AvroError {
-    AvroError { reason: "truncated: the bytes end inside $what" }
+priv fn truncated(what: str) -> Error {
+    Error.Truncated { what: what.clone() }
 }
 
-priv fn get_long(bytes: [u8], mut at: u64) -> i64 fails { AvroError } {
+priv fn get_long(bytes: [u8], mut at: u64) -> i64 fails { Error } {
     let z: u64 = 0
     let shift: u64 = 0
     loop {
         if at >= bytes.len() { fail truncated("a number") }
-        if shift >= 64 { fail AvroError { reason: "a number is longer than 10 bytes" } }
+        if shift >= 64 { fail Error.Malformed { reason: "a number is longer than 10 bytes" } }
         let b = bytes[at]
         at += 1
         z = z | ((b & 0x7f).to_u64() << shift)
@@ -229,23 +229,23 @@ priv fn get_long(bytes: [u8], mut at: u64) -> i64 fails { AvroError } {
     (z >> 1).to_i64() ^ (0 - (z & 1).to_i64())
 }
 
-priv fn get_int(bytes: [u8], mut at: u64) -> i32 fails { AvroError } {
+priv fn get_int(bytes: [u8], mut at: u64) -> i32 fails { Error } {
     let n = get_long(bytes, mut at)?
     if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
-        fail AvroError { reason: "$n doesn't fit an int" }
+        fail Error.OutOfRange { reason: "$n doesn't fit an int" }
     }
     n.to_i32()
 }
 
-priv fn get_len(bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+priv fn get_len(bytes: [u8], mut at: u64) -> u64 fails { Error } {
     let n = get_long(bytes, mut at)?
     if n < 0 || n.to_u64() > bytes.len() - at {
-        fail AvroError { reason: "a length of $n doesn't fit the ${bytes.len() - at} bytes left" }
+        fail Error.Malformed { reason: "a length of $n doesn't fit the ${bytes.len() - at} bytes left" }
     }
     n.to_u64()
 }
 
-priv fn get_bytes(bytes: [u8], mut at: u64) -> Vec<u8> fails { AvroError } {
+priv fn get_bytes(bytes: [u8], mut at: u64) -> Vec<u8> fails { Error } {
     let n = get_len(bytes, mut at)?
     let out = bytes[at..at + n].to_vec()
     at += n
@@ -253,20 +253,20 @@ priv fn get_bytes(bytes: [u8], mut at: u64) -> Vec<u8> fails { AvroError } {
 }
 
 /// The item count of the next block of an array or map, 0 at the end.
-priv fn get_block(bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+priv fn get_block(bytes: [u8], mut at: u64) -> u64 fails { Error } {
     let n = get_long(bytes, mut at)?
     if n == 0 { return 0 }
     if n < 0 {
         // A negative count is followed by the block's size in bytes, for skipping.
         let _ = get_long(bytes, mut at)?
-        if n == std.i64.MIN { fail AvroError { reason: "a block count is out of range" } }
+        if n == std.i64.MIN { fail Error.Malformed { reason: "a block count is out of range" } }
         return (0 - n).to_u64()
     }
     n.to_u64()
 }
 
-priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { AvroError } {
-    if depth > MAX_DEPTH { fail AvroError { reason: "values nest deeper than $MAX_DEPTH" } }
+priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail Error.Malformed { reason: "values nest deeper than $MAX_DEPTH" } }
     match s.node(at_node) {
         .Null => .Null
         .Boolean => {
@@ -276,7 +276,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
             match b {
                 0 => .Boolean { value: false }
                 1 => .Boolean { value: true }
-                _ => fail AvroError { reason: "a boolean is 0 or 1, not $b" }
+                _ => fail Error.Malformed { reason: "a boolean is 0 or 1, not $b" }
             }
         }
         .Int => .Int { value: get_int(bytes, mut at)? }
@@ -297,7 +297,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
         .String => {
             let raw = get_bytes(bytes, mut at)?
             let text = try { std.bytes.to_str(raw)? } catch {
-                std.Malformed { .. } => fail AvroError { reason: "a string isn't UTF-8" }
+                std.Malformed { .. } => fail Error.Malformed { reason: "a string isn't UTF-8" }
             }
             .String { value: text }
         }
@@ -310,7 +310,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
         .Enum { name, symbols } => {
             let i = get_long(bytes, mut at)?
             if i < 0 || i.to_u64() >= symbols.len() {
-                fail AvroError { reason: "$i is not a symbol index of $name" }
+                fail Error.Malformed { reason: "$i is not a symbol index of $name" }
             }
             .Enum { symbol: symbols[i.to_u64()].clone() }
         }
@@ -329,7 +329,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
                 if n == 0 { break }
                 // Every item but a null or an empty record takes a byte, so a count beyond the bytes
                 // left is a lie; refuse it before allocating for it.
-                if n > bytes.len() - at + 1024 { fail AvroError { reason: "an array block of $n items doesn't fit the bytes left" } }
+                if n > bytes.len() - at + 1024 { fail Error.Malformed { reason: "an array block of $n items doesn't fit the bytes left" } }
                 for _ in 0u64..n {
                     out.push(read_node(s, items, bytes, mut at, depth + 1)?)
                 }
@@ -341,11 +341,11 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
             loop {
                 let n = get_block(bytes, mut at)?
                 if n == 0 { break }
-                if n > bytes.len() - at { fail AvroError { reason: "a map block of $n entries doesn't fit the bytes left" } }
+                if n > bytes.len() - at { fail Error.Malformed { reason: "a map block of $n entries doesn't fit the bytes left" } }
                 for _ in 0u64..n {
                     let raw = get_bytes(bytes, mut at)?
                     let key = try { std.bytes.to_str(raw)? } catch {
-                        std.Malformed { .. } => fail AvroError { reason: "a map key isn't UTF-8" }
+                        std.Malformed { .. } => fail Error.Malformed { reason: "a map key isn't UTF-8" }
                     }
                     let v = read_node(s, values, bytes, mut at, depth + 1)?
                     out.push(MapEntry { key, value: v })
@@ -357,7 +357,7 @@ priv fn read_node(s: Schema, at_node: u64, bytes: [u8], mut at: u64, depth: u64)
         .Union { branches } => {
             let i = get_long(bytes, mut at)?
             if i < 0 || i.to_u64() >= branches.len() {
-                fail AvroError { reason: "$i is not a branch of a union of ${branches.len()}" }
+                fail Error.Malformed { reason: "$i is not a branch of a union of ${branches.len()}" }
             }
             read_node(s, branches[i.to_u64()], bytes, mut at, depth + 1)?
         }
@@ -374,14 +374,14 @@ priv fn per_second(u: Unit) -> i64 {
 
 /// `value` in `from` units, in `to` units: finer is exact or fails if it doesn't fit, coarser
 /// rounds down (towards the past, as Java's `floorDiv`).
-pub fn convert_unit(value: i64, from: Unit, to: Unit) -> i64 fails { AvroError } {
+pub fn convert_unit(value: i64, from: Unit, to: Unit) -> i64 fails { Error } {
     let f = per_second(from)
     let t = per_second(to)
     if f == t { return value }
     if t > f {
         let k = t / f
         if value > std.i64.MAX / k || value < std.i64.MIN / k {
-            fail AvroError { reason: "$value ${unit_name(from)} doesn't fit in ${unit_name(to)}" }
+            fail Error.OutOfRange { reason: "$value ${unit_name(from)} doesn't fit in ${unit_name(to)}" }
         }
         return value * k
     }
@@ -390,26 +390,26 @@ pub fn convert_unit(value: i64, from: Unit, to: Unit) -> i64 fails { AvroError }
     if value % k != 0 && value < 0 { q - 1 } else { q }
 }
 
-priv fn pow10(n: u32) -> i64 fails { AvroError } {
-    if n > 18 { fail AvroError { reason: "a scale of $n doesn't fit in an i64 decimal" } }
+priv fn pow10(n: u32) -> i64 fails { Error } {
+    if n > 18 { fail Error.OutOfRange { reason: "a scale of $n doesn't fit in an i64 decimal" } }
     let p: i64 = 1
     for _ in 0u32..n { p = p * 10 }
     p
 }
 
 /// `unscaled` at `from` scale, at scale `to`; fails rather than round.
-pub fn rescale(unscaled: i64, from: u32, to: u32) -> i64 fails { AvroError } {
+pub fn rescale(unscaled: i64, from: u32, to: u32) -> i64 fails { Error } {
     if from == to { return unscaled }
     if to > from {
         let k = pow10(to - from)?
         if unscaled > std.i64.MAX / k || unscaled < std.i64.MIN / k {
-            fail AvroError { reason: "a decimal doesn't fit an i64 at scale $to" }
+            fail Error.OutOfRange { reason: "a decimal doesn't fit an i64 at scale $to" }
         }
         return unscaled * k
     }
     let k = pow10(from - to)?
     if unscaled % k != 0 {
-        fail AvroError { reason: "a decimal at scale $from would be rounded to fit scale $to" }
+        fail Error.OutOfRange { reason: "a decimal at scale $from would be rounded to fit scale $to" }
     }
     unscaled / k
 }
@@ -439,15 +439,15 @@ priv fn twos_complement(n: i64) -> Vec<u8> {
     all[start..8].to_vec()
 }
 
-priv fn from_twos_complement(b: [u8]) -> i64 fails { AvroError } {
+priv fn from_twos_complement(b: [u8]) -> i64 fails { Error } {
     if b.len() == 0 { return 0 }
     let negative = b[0] >= 0x80
     let fill: u8 = if negative { 0xff } else { 0 }
     if b.len() > 8 {
         for i in 0u64..b.len() - 8 {
-            if b[i] != fill { fail AvroError { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
+            if b[i] != fill { fail Error.OutOfRange { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
         }
-        if (b[b.len() - 8] >= 0x80) != negative { fail AvroError { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
+        if (b[b.len() - 8] >= 0x80) != negative { fail Error.OutOfRange { reason: "a decimal of ${b.len()} bytes doesn't fit an i64" } }
     }
     let n: i64 = if negative { -1 } else { 0 }
     for x in b {
@@ -456,38 +456,38 @@ priv fn from_twos_complement(b: [u8]) -> i64 fails { AvroError } {
     n
 }
 
-priv fn write_logical(s: Schema, kind: Logical, base: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { AvroError } {
+priv fn write_logical(s: Schema, kind: Logical, base: u64, v: Value, mut out: std.bytes.Bytes, path: str) fails { Error } {
     let want = kind.name()
     match (kind, v) {
         (.Date, .Date { days }) => {
-            if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail at_path(path, "$days days is out of range for a date") }
+            if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail at_path(path, Error.OutOfRange { reason: "$days days is out of range for a date" }) }
             put_long(mut out, days)
         }
         (.Time { unit }, .Time { value, unit: from }) => {
-            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e.reason) }
-            if unit == .Millis && (n < 0 || n > std.i32.MAX.to_i64()) { fail at_path(path, "$n isn't a time of day in millis") }
+            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e) }
+            if unit == .Millis && (n < 0 || n > std.i32.MAX.to_i64()) { fail at_path(path, Error.OutOfRange { reason: "$n isn't a time of day in millis" }) }
             put_long(mut out, n)
         }
         (.Timestamp { unit, local }, .Timestamp { value, unit: from, local: vlocal }) => {
-            if local != vlocal { fail at_path(path, "expected $want, got ${v.kind()}") }
-            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e.reason) }
+            if local != vlocal { fail at_path(path, Error.Mismatch { want: "$want", got: v.kind() }) }
+            let n = try { convert_unit(value, from, unit)? } catch { e => fail at_path(path, e) }
             put_long(mut out, n)
         }
         (.Uuid, .Uuid { value }) => match s.node(base) {
             .Fixed { size, .. } => {
-                if size != 16 { fail at_path(path, "a uuid needs a fixed of 16, not $size") }
+                if size != 16 { fail at_path(path, Error.Malformed { reason: "a uuid needs a fixed of 16, not $size" }) }
                 out.push_u64_be(value.hi)
                 out.push_u64_be(value.lo)
             }
             _ => put_bytes(mut out, std.bytes.of_str(value.text()))
         }
         (.Decimal { precision, scale }, .Decimal { unscaled, scale: from }) => {
-            let n = try { rescale(unscaled, from, scale)? } catch { e => fail at_path(path, e.reason) }
-            if digits(n) > precision { fail at_path(path, "${digits(n)} digits don't fit a precision of $precision") }
+            let n = try { rescale(unscaled, from, scale)? } catch { e => fail at_path(path, e) }
+            if digits(n) > precision { fail at_path(path, Error.OutOfRange { reason: "${digits(n)} digits don't fit a precision of $precision" }) }
             let b = twos_complement(n)
             match s.node(base) {
                 .Fixed { size, .. } => {
-                    if b.len() > size { fail at_path(path, "the decimal doesn't fit a fixed of $size") }
+                    if b.len() > size { fail at_path(path, Error.Malformed { reason: "the decimal doesn't fit a fixed of $size" }) }
                     let fill: u8 = if n < 0 { 0xff } else { 0 }
                     for _ in 0u64..size - b.len() { out.push_byte(fill) }
                     out.push_bytes(b)
@@ -495,27 +495,27 @@ priv fn write_logical(s: Schema, kind: Logical, base: u64, v: Value, mut out: st
                 _ => put_bytes(mut out, b)
             }
         }
-        _ => fail at_path(path, "expected $want, got ${v.kind()}")
+        _ => fail at_path(path, Error.Mismatch { want: "$want", got: v.kind() })
     }
 }
 
-priv fn read_logical(s: Schema, kind: Logical, base: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { AvroError } {
+priv fn read_logical(s: Schema, kind: Logical, base: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
     logical_value(kind, read_node(s, base, bytes, mut at, depth + 1)?)?
 }
 
 /// `raw`, a value of a logical type's base, as the logical type.
-priv fn logical_value(kind: Logical, raw: Value) -> Value fails { AvroError } {
+priv fn logical_value(kind: Logical, raw: Value) -> Value fails { Error } {
     match (kind, raw) {
         (.Date, .Int { value }) => .Date { days: value.to_i64() }
         (.Time { unit }, .Int { value }) => .Time { value: value.to_i64(), unit }
         (.Time { unit }, .Long { value }) => .Time { value, unit }
         (.Timestamp { unit, local }, .Long { value }) => .Timestamp { value, unit, local }
         (.Uuid, .String { value }) => {
-            let u = try { std.Uuid.parse(value)? } catch { std.Malformed { .. } => fail AvroError { reason: "$value isn't a uuid" } }
+            let u = try { std.Uuid.parse(value)? } catch { std.Malformed { .. } => fail Error.Malformed { reason: "$value isn't a uuid" } }
             .Uuid { value: u }
         }
         (.Uuid, .Fixed { value }) => {
-            if value.len() != 16 { fail AvroError { reason: "a uuid is 16 bytes, not ${value.len()}" } }
+            if value.len() != 16 { fail Error.Malformed { reason: "a uuid is 16 bytes, not ${value.len()}" } }
             .Uuid { value: std.Uuid { hi: std.bytes.load_u64_be(value, 0), lo: std.bytes.load_u64_be(value, 8) } }
         }
         (.Decimal { scale, .. }, .Bytes { value }) => .Decimal { unscaled: from_twos_complement(value)?, scale }

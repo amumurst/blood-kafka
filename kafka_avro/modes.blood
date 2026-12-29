@@ -58,7 +58,7 @@ pub fn writer_schema(subject: str, schema: avro.Schema, config: WriterConfig) ->
 
 priv fn latest_writer(subject: str, schema: avro.Schema) -> WriterSchema needs { Registry } fails { RegistryError } {
     let latest = Registry.latest(subject)?
-    let reason = try { avro.check_reads(latest.schema, schema)?; "" } catch { e => e.reason }
+    let reason = try { avro.check_reads(latest.schema, schema)?; "" } catch { e => e.show() }
     if reason != "" {
         fail RegistryError.Unusable { reason: "version ${latest.version} of $subject (id ${latest.id}) can't read what this type writes: $reason" }
     }

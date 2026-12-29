@@ -71,7 +71,7 @@ pub fn bench_avro_decode_order_resolving(mut b: std.perf.Bencher) -> u64 {
     n
 }
 
-priv fn resolving_read<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
+priv fn resolving_read<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { Error } {
     T.from_avro(read_as(T.avro_schema(), writer, bytes)?)?
 }
 

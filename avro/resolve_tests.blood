@@ -146,13 +146,13 @@ pub struct Renamed {
 test "resolution: without an alias, a renamed record or field doesn't read" {
     let w = Schema.parse(WRITER_SCHEMA)?
     let bytes = unhex(WRITER_JAVA)
-    let record = try { check_reads(Unaliased.avro_schema(), w)?; "" } catch { e => e.reason }
+    let record = try { check_reads(Unaliased.avro_schema(), w)?; "" } catch { e => e.show() }
     assert record == "the root: the writer's record shop.Order doesn't read as the reader's record shop.Purchase"
-    let decoded = try { let _ = decode<Unaliased>(w, bytes)?; "" } catch { e => e.reason }
+    let decoded = try { let _ = decode<Unaliased>(w, bytes)?; "" } catch { e => e.show() }
     assert decoded == "the writer's record shop.Order doesn't read as the reader's record shop.Purchase"
-    let field = try { check_reads(Renamed.avro_schema(), w)?; "" } catch { e => e.reason }
+    let field = try { check_reads(Renamed.avro_schema(), w)?; "" } catch { e => e.show() }
     assert field == "customer: the writer doesn't have it and it has no default"
-    let missing = try { let _ = decode<Renamed>(w, bytes)?; "" } catch { e => e.reason }
+    let missing = try { let _ = decode<Renamed>(w, bytes)?; "" } catch { e => e.show() }
     assert missing == "customer: missing, and it has no default"
     // Another namespace is the same name.
     check_reads(Schema.parse("{\"type\":\"record\",\"name\":\"x.Order\",\"fields\":[]}")?, w)?
@@ -160,14 +160,14 @@ test "resolution: without an alias, a renamed record or field doesn't read" {
 
 test "resolution: an enum without a default can't read a symbol it lacks" {
     let w = Schema.parse(WRITER_SCHEMA)?
-    let lost = try { let _ = decode<Order>(w, unhex(WRITER_JAVA))?; "" } catch { e => e.reason }
+    let lost = try { let _ = decode<Order>(w, unhex(WRITER_JAVA))?; "" } catch { e => e.show() }
     assert lost == "status: Lost is not a symbol of avro.Status, and it has no default"
-    let compat = try { check_reads(Order.avro_schema(), w)?; "" } catch { e => e.reason }
+    let compat = try { check_reads(Order.avro_schema(), w)?; "" } catch { e => e.show() }
     assert compat == "status: the reader's avro.Status has no symbol Lost and no default"
 }
 
 priv fn parse_error(json: str) -> str {
-    try { let _ = Schema.parse(json)?; "" } catch { e => e.reason }
+    try { let _ = Schema.parse(json)?; "" } catch { e => e.show() }
 }
 
 priv fn record_with(field_type: str, default: str) -> str {
@@ -192,10 +192,10 @@ test "parse: a default must fit its field, as Java checks it" {
 test "resolution: a default that Java parses but can't be used fails when it's needed" {
     let w = Schema.parse("{\"type\":\"record\",\"name\":\"R\",\"fields\":[]}")?
     let bad_enum = Schema.parse(record_with("{\"type\":\"enum\",\"name\":\"E\",\"symbols\":[\"A\"]}", "\"B\""))?
-    let e = try { let _ = read_as(bad_enum, w, [])?; "" } catch { e => e.reason }
+    let e = try { let _ = read_as(bad_enum, w, [])?; "" } catch { e => e.show() }
     assert e == "f: the default doesn't fit its type: B is not a symbol of E"
     let bad_fixed = Schema.parse(record_with("{\"type\":\"fixed\",\"name\":\"F\",\"size\":2}", "\"abc\""))?
-    let f = try { let _ = read_as(bad_fixed, w, [])?; "" } catch { e => e.reason }
+    let f = try { let _ = read_as(bad_fixed, w, [])?; "" } catch { e => e.show() }
     assert f == "f: the default doesn't fit its type: F is 2 bytes, not 3"
     let later = Schema.parse(record_with("[\"null\",\"string\"]", "\"x\""))?
     assert read_as(later, w, [])?.field("f") == .Some(.String { value: "x" })

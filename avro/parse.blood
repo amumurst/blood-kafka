@@ -14,29 +14,29 @@ priv struct Parser {
 /// inside themselves. Field defaults must fit their field's type, as Java checks them: a default
 /// that only goes wrong once it's used (an enum symbol the enum doesn't have, a fixed of the wrong
 /// size) fails when a reader needs it instead.
-pub fn Schema.parse(json: str) -> Schema fails { AvroError } {
+pub fn Schema.parse(json: str) -> Schema fails { Error } {
     parse_in(json, Parser {})?
 }
 
 /// The schema in `json`, which may also refer by name to the named types of `known`, such as the
 /// other `.avsc` files of a set. A type the JSON defines itself comes first.
-pub fn Schema.parse_with(json: str, known: Vec<Schema>) -> Schema fails { AvroError } {
+pub fn Schema.parse_with(json: str, known: Vec<Schema>) -> Schema fails { Error } {
     parse_in(json, Parser { known: known.clone() })?
 }
 
-priv fn parse_in(json: str, move p: Parser) -> Schema fails { AvroError } {
+priv fn parse_in(json: str, move p: Parser) -> Schema fails { Error } {
     let src: [u8] = json
     let root = try { parse_type(mut p, std.json.Cursor.new(src), "", 0)? } catch {
-        std.json.Bad { at, field, expected, found } => fail AvroError { reason: "schema JSON: ${std.json.Bad { at, field, expected, found }.format_in(src)}" }
-        AvroError { reason } => fail AvroError { reason: "schema: $reason" }
+        std.json.Bad { at, field, expected, found } => fail Error.BadSchema { reason: "schema JSON: ${std.json.Bad { at, field, expected, found }.format_in(src)}" }
+        e => fail Error.At { path: "schema", error: Box.new(e) }
     }
     let s = Schema { nodes: p.nodes, root }
-    try { check_defaults(s, .Lenient)? } catch { AvroError { reason } => fail AvroError { reason: "schema: $reason" } }
+    try { check_defaults(s, .Lenient)? } catch { e => fail Error.At { path: "schema", error: Box.new(e) } }
     s
 }
 
 /// The aliases of a named type: full names, the short ones in the type's namespace `ns`.
-priv fn type_aliases(c: std.json.Cursor, ns: str, what: str) -> Vec<str> fails { AvroError, std.json.Bad } {
+priv fn type_aliases(c: std.json.Cursor, ns: str, what: str) -> Vec<str> fails { Error, std.json.Bad } {
     let out: Vec<str> = []
     for a in alias_list(c, what)? {
         out.push(full_name(a, ns))
@@ -45,7 +45,7 @@ priv fn type_aliases(c: std.json.Cursor, ns: str, what: str) -> Vec<str> fails {
 }
 
 /// The `aliases` of an object, each checked to be a name.
-priv fn alias_list(c: std.json.Cursor, what: str) -> Vec<str> fails { AvroError, std.json.Bad } {
+priv fn alias_list(c: std.json.Cursor, what: str) -> Vec<str> fails { Error, std.json.Bad } {
     let out: Vec<str> = []
     let .Some(list) = c.get_field("aliases")? else { return out }
     let items = list
@@ -53,7 +53,7 @@ priv fn alias_list(c: std.json.Cursor, what: str) -> Vec<str> fails { AvroError,
         let next = items.next_elem()?
         let .Some(a) = next else { break }
         let name = a.as_str()?
-        if !valid_name(name, true) { fail AvroError { reason: "$what has an alias `$name` that isn't a name" } }
+        if !valid_name(name, true) { fail Error.BadSchema { reason: "$what has an alias `$name` that isn't a name" } }
         out.push(name)
     }
     out
@@ -107,15 +107,15 @@ priv fn push(mut p: Parser, move n: Node) -> u64 {
     p.nodes.len() - 1
 }
 
-priv fn define(mut p: Parser, full: str, at: u64) fails { AvroError } {
+priv fn define(mut p: Parser, full: str, at: u64) fails { Error } {
     for n in p.names {
-        if n == full { fail AvroError { reason: "$full is defined twice" } }
+        if n == full { fail Error.BadSchema { reason: "$full is defined twice" } }
     }
     p.names.push(full.clone())
     p.named_at.push(at)
 }
 
-priv fn named(mut p: Parser, name: str, ns: str) -> u64 fails { AvroError } {
+priv fn named(mut p: Parser, name: str, ns: str) -> u64 fails { Error } {
     let full = full_name(name, ns)
     for i in 0u64..p.names.len() {
         if p.names[i] == full || p.names[i] == name { return p.named_at[i] }
@@ -135,7 +135,7 @@ priv fn named(mut p: Parser, name: str, ns: str) -> u64 fails { AvroError } {
             return at + offset
         }
     }
-    fail AvroError { reason: "unknown type $full" }
+    fail Error.BadSchema { reason: "unknown type $full" }
 }
 
 /// The node of `s` that the named type `full` is, if `s` has it: a fixed's logical type over it,
@@ -159,8 +159,8 @@ priv fn named_node(s: Schema, full: str) -> Option<u64> {
 
 priv const MAX_SCHEMA_DEPTH: u64 = 128
 
-priv fn parse_type(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { AvroError, std.json.Bad } {
-    if depth > MAX_SCHEMA_DEPTH { fail AvroError { reason: "nested deeper than $MAX_SCHEMA_DEPTH" } }
+priv fn parse_type(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { Error, std.json.Bad } {
+    if depth > MAX_SCHEMA_DEPTH { fail Error.BadSchema { reason: "nested deeper than $MAX_SCHEMA_DEPTH" } }
     match c.kind()? {
         .Str => {
             let name = c.as_str()?
@@ -180,19 +180,19 @@ priv fn parse_type(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u6
             push(mut p, .Union { branches })
         }
         .Object => parse_object(mut p, c, ns, depth)?
-        _ => fail AvroError { reason: "a type is a name, an object or a union, not ${c.raw()?.len()} bytes of something else" }
+        _ => fail Error.BadSchema { reason: "a type is a name, an object or a union, not ${c.raw()?.len()} bytes of something else" }
     }
 }
 
-priv fn required_str(c: std.json.Cursor, key: str, what: str) -> str fails { AvroError, std.json.Bad } {
+priv fn required_str(c: std.json.Cursor, key: str, what: str) -> str fails { Error, std.json.Bad } {
     match c.opt_str(key)? {
         .Some(s) => s
-        .None => fail AvroError { reason: "$what has no \"$key\"" }
+        .None => fail Error.BadSchema { reason: "$what has no \"$key\"" }
     }
 }
 
-priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { AvroError, std.json.Bad } {
-    let .Some(ty) = c.get_field("type")? else { fail AvroError { reason: "an object type has no \"type\"" } }
+priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> u64 fails { Error, std.json.Bad } {
+    let .Some(ty) = c.get_field("type")? else { fail Error.BadSchema { reason: "an object type has no \"type\"" } }
     if !(ty.kind()? is .Str) {
         return parse_type(mut p, ty, ns, depth + 1)?
     }
@@ -214,20 +214,20 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             let aliases = type_aliases(c, inner, "record $full")?
             let at = push(mut p, .Record { name: full.clone(), fields: [] })
             define(mut p, full, at)?
-            let .Some(list) = c.get_field("fields")? else { fail AvroError { reason: "record $full has no \"fields\"" } }
+            let .Some(list) = c.get_field("fields")? else { fail Error.BadSchema { reason: "record $full has no \"fields\"" } }
             let fields: Vec<FieldDef> = []
             let items = list
             loop {
                 let next = items.next_elem()?
                 let .Some(f) = next else { break }
                 let fname = required_str(f, "name", "a field of $full")?
-                let .Some(fty) = f.get_field("type")? else { fail AvroError { reason: "field $full.$fname has no \"type\"" } }
+                let .Some(fty) = f.get_field("type")? else { fail Error.BadSchema { reason: "field $full.$fname has no \"type\"" } }
                 let node = parse_type(mut p, fty, inner, depth + 1)?
                 let default: Option<str> = match f.get_field("default")? {
                     .Some(d) => {
                         let raw = d.raw()?
                         let text = try { std.bytes.to_str(raw)? } catch {
-                            std.Malformed { .. } => fail AvroError { reason: "the default of $full.$fname isn't UTF-8" }
+                            std.Malformed { .. } => fail Error.BadSchema { reason: "the default of $full.$fname isn't UTF-8" }
                         }
                         .Some(compact_json(text))
                     }
@@ -243,7 +243,7 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             let name = required_str(c, "name", "an enum")?
             let full = full_name(name, c.str_or("namespace", ns)?)
             let symbols: Vec<str> = []
-            let .Some(list) = c.get_field("symbols")? else { fail AvroError { reason: "enum $full has no \"symbols\"" } }
+            let .Some(list) = c.get_field("symbols")? else { fail Error.BadSchema { reason: "enum $full has no \"symbols\"" } }
             let items = list
             loop {
                 let next = items.next_elem()?
@@ -252,7 +252,7 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             }
             let default = c.opt_str("default")?
             if default is .Some { value: d } {
-                if !symbols.contains(d) { fail AvroError { reason: "the default of enum $full, $d, isn't one of its symbols" } }
+                if !symbols.contains(d) { fail Error.BadSchema { reason: "the default of enum $full, $d, isn't one of its symbols" } }
             }
             let aliases = type_aliases(c, namespace_of(full), "enum $full")?
             let at = push(mut p, .Enum { name: full.clone(), symbols, default, aliases })

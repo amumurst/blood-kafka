@@ -40,9 +40,9 @@ priv const EVENT_JAVA_CANONICAL: str = "{\"name\":\"shop.Event\",\"type\":\"reco
 /// The Java bytes; the derived `Event` writes all but the last field, `fprice` (4 bytes).
 priv const EVENT_JAVA: str = "c0b802f6a1abfef96280898182838985068089818283898506aab2992ba898b1bed1024830313930653961332d346234632d376432652d396631302d31323334353637383961626306fe1dc60001e23a"
 
-priv fn event() -> Event fails { AvroError } {
-    let id = try { std.Uuid.parse("0190e9a3-4b4c-7d2e-9f10-123456789abc")? } catch { std.Malformed { .. } => fail AvroError { reason: "uuid" } }
-    let day = try { std.time.date(2024, 10, 4)? } catch { std.Malformed { .. } => fail AvroError { reason: "date" } }
+priv fn event() -> Event fails { Error } {
+    let id = try { std.Uuid.parse("0190e9a3-4b4c-7d2e-9f10-123456789abc")? } catch { std.Malformed { .. } => fail Error.Malformed { reason: "uuid" } }
+    let day = try { std.time.date(2024, 10, 4)? } catch { std.Malformed { .. } => fail Error.Malformed { reason: "date" } }
     Event {
         day
         at: std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
@@ -116,9 +116,9 @@ test "logical: decimals rescale on writing, but never round or overflow the prec
     let s = Price.avro_schema()
     let tenth = decode<Price>(s, encode(Price { amount: Decimal { unscaled: 125, scale: 1 } })?)?
     assert tenth.amount == Decimal { unscaled: 1250, scale: 2 }
-    let rounded = try { let _ = encode(Price { amount: Decimal { unscaled: 1255, scale: 3 } })?; "" } catch { e => e.reason }
+    let rounded = try { let _ = encode(Price { amount: Decimal { unscaled: 1255, scale: 3 } })?; "" } catch { e => e.show() }
     assert rounded == "amount: a decimal at scale 3 would be rounded to fit scale 2"
-    let big = try { let _ = encode(Price { amount: Decimal { unscaled: 123456, scale: 2 } })?; "" } catch { e => e.reason }
+    let big = try { let _ = encode(Price { amount: Decimal { unscaled: 123456, scale: 2 } })?; "" } catch { e => e.show() }
     assert big == "amount: 6 digits don't fit a precision of 5"
     for n in [0i64, 1, -1, 127, 128, -128, -129, 32767, -32768, std.i64.MAX, std.i64.MIN] {
         let back = decode<Price>(Schema.parse("{\"type\":\"record\",\"name\":\"avro.Price\",\"fields\":[{\"name\":\"amount\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":38,\"scale\":2}}]}")?, write(Schema.parse("{\"type\":\"record\",\"name\":\"avro.Price\",\"fields\":[{\"name\":\"amount\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":38,\"scale\":2}}]}")?, Price.to_avro(Price { amount: Decimal { unscaled: n, scale: 2 } }))?)?
@@ -133,8 +133,8 @@ pub struct StampLong {
 }
 
 test "logical: a plain long and a timestamp don't read as each other" {
-    let r = try { check_reads(Stamp.avro_schema(), StampLong.avro_schema())?; "" } catch { e => e.reason }
+    let r = try { check_reads(Stamp.avro_schema(), StampLong.avro_schema())?; "" } catch { e => e.show() }
     assert r == "at: the writer's long doesn't read as the reader's timestamp-millis"
-    let d = try { let _ = decode<Stamp>(StampLong.avro_schema(), encode(StampLong { at: 5 })?)?; "" } catch { e => e.reason }
+    let d = try { let _ = decode<Stamp>(StampLong.avro_schema(), encode(StampLong { at: 5 })?)?; "" } catch { e => e.show() }
     assert d == "at: expected timestamp, got long"
 }

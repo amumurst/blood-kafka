@@ -4,35 +4,35 @@
 /// which resolves it against the type's schema first.
 namespace avro
 
-priv fn get_bool(bytes: [u8], mut at: u64) -> bool fails { AvroError } {
+priv fn get_bool(bytes: [u8], mut at: u64) -> bool fails { Error } {
     if at >= bytes.len() { fail truncated("a boolean") }
     let b = bytes[at]
     at += 1
     match b {
         0 => false
         1 => true
-        _ => fail AvroError { reason: "a boolean is 0 or 1, not $b" }
+        _ => fail Error.Malformed { reason: "a boolean is 0 or 1, not $b" }
     }
 }
 
-priv fn get_float(bytes: [u8], mut at: u64) -> f32 fails { AvroError } {
+priv fn get_float(bytes: [u8], mut at: u64) -> f32 fails { Error } {
     if bytes.len() - at < 4 { fail truncated("a float") }
     let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
     at += 4
     v
 }
 
-priv fn get_double(bytes: [u8], mut at: u64) -> f64 fails { AvroError } {
+priv fn get_double(bytes: [u8], mut at: u64) -> f64 fails { Error } {
     if bytes.len() - at < 8 { fail truncated("a double") }
     let v = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
     at += 8
     v
 }
 
-priv fn get_str(bytes: [u8], mut at: u64) -> str fails { AvroError } {
+priv fn get_str(bytes: [u8], mut at: u64) -> str fails { Error } {
     let n = get_len(bytes, mut at)?
     let text = try { std.bytes.to_str(bytes[at..at + n])? } catch {
-        std.Malformed { .. } => fail AvroError { reason: "a string isn't UTF-8" }
+        std.Malformed { .. } => fail Error.Malformed { reason: "a string isn't UTF-8" }
     }
     at += n
     text
@@ -51,13 +51,13 @@ pub fn avro.internal.field_opts(precision: i64, scale: i64, unit: i64, null_last
 }
 
 /// Field `name`, `x`, of a record being written; a failure says which field.
-pub fn avro.internal.write_field<T: Avro>(name: str, x: T, opts: FieldOpts, mut out: std.bytes.Bytes) fails { AvroError } {
-    try { T.write_avro(x, opts, mut out)? } catch { e => fail AvroError { reason: "$name: ${e.reason}" } }
+pub fn avro.internal.write_field<T: Avro>(name: str, x: T, opts: FieldOpts, mut out: std.bytes.Bytes) fails { Error } {
+    try { T.write_avro(x, opts, mut out)? } catch { e => fail Error.At { path: name.clone(), error: Box.new(e) } }
 }
 
 /// Field `name` of a record being read; a failure says which field.
-pub fn avro.internal.read_field<T: Avro>(name: str, opts: FieldOpts, bytes: [u8], mut at: u64) -> T fails { AvroError } {
-    try { T.read_avro(opts, bytes, mut at)? } catch { e => fail AvroError { reason: "$name: ${e.reason}" } }
+pub fn avro.internal.read_field<T: Avro>(name: str, opts: FieldOpts, bytes: [u8], mut at: u64) -> T fails { Error } {
+    try { T.read_avro(opts, bytes, mut at)? } catch { e => fail Error.At { path: name.clone(), error: Box.new(e) } }
 }
 
 /// An enum's symbol index.
@@ -66,10 +66,10 @@ pub fn avro.internal.put_index(i: u64, mut out: std.bytes.Bytes) {
 }
 
 /// An enum's symbol index, which must be below `count`.
-pub fn avro.internal.get_index(name: str, count: u64, bytes: [u8], mut at: u64) -> u64 fails { AvroError } {
+pub fn avro.internal.get_index(name: str, count: u64, bytes: [u8], mut at: u64) -> u64 fails { Error } {
     let i = get_long(bytes, mut at)?
     if i < 0 || i.to_u64() >= count {
-        fail AvroError { reason: "$i is not a symbol index of $name" }
+        fail Error.Malformed { reason: "$i is not a symbol index of $name" }
     }
     i.to_u64()
 }

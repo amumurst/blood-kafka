@@ -2,18 +2,44 @@
 /// names with a `namespace` where it changes, and keys in Java's order.
 namespace avro.avsc
 
-/// What went wrong writing, checking or generating from `.avsc` files.
-pub struct AvscError {
-    pub reason: str
+/// What went wrong writing, checking or generating from `.avsc` files. `show()` says it in a
+/// sentence.
+pub enum Error {
+    /// A file or directory that couldn't be read or written: `path`, and why.
+    Io { path: str, reason: str }
+    /// A schema without a name to give its file: only records, enums and fixed have one.
+    Unnamed
+    /// Two different schemas with the same full name, so the same `file`.
+    Clash { file: str }
+    /// `.avsc` files in `dir` that have drifted from their types: each problem, one per file.
+    OutOfDate { dir: str, problems: Vec<str> }
+    /// A field default that isn't JSON.
+    BadDefault { record: str, field: str }
+    /// An `.avsc` file at `path` that doesn't parse as a schema.
+    Unparsed { path: str, error: avro.Error }
+    /// Input that can't be generated from: a namespace that isn't one, a file without a record or
+    /// enum, or a type defined two ways.
+    Invalid { reason: str }
+    /// A schema with no Blood type yet, or whose names can't become Blood types.
+    Unsupported { reason: str }
 }
 
-pub fn AvscError.show(e: AvscError) -> str {
-    e.reason.clone()
+/// The error in a sentence.
+pub fn Error.show(e: Error) -> str {
+    match e {
+        .Io { path, reason } => "$path: $reason"
+        .Unnamed => "only a record, an enum or a fixed has a name to give its file"
+        .Clash { file } => "two different schemas both go in $file"
+        .OutOfDate { dir, problems } => "the .avsc files in $dir don't match the types (write them again with $WRITE_VAR=1):\n  ${std.text.join(problems, "\n  ")}"
+        .BadDefault { record, field } => "the default of $record.$field isn't JSON"
+        .Unparsed { path, error } => "$path: ${error.show()}"
+        .Invalid { reason } | .Unsupported { reason } => reason.clone()
+    }
 }
 
 /// `s` as pretty JSON, laid out as Java's `Schema.toString(true)` lays it out, without a final
 /// newline. Fails if a field's default isn't JSON.
-pub fn pretty(s: avro.Schema) -> str fails { AvscError } {
+pub fn pretty(s: avro.Schema) -> str fails { Error } {
     let named: Vec<str> = []
     let v = to_value(s, s.root(), "", mut named)?
     let out = std.text.Builder.new()
@@ -22,7 +48,7 @@ pub fn pretty(s: avro.Schema) -> str fails { AvscError } {
 }
 
 /// The contents of `s`'s `.avsc` file: `pretty(s)` and a newline.
-pub fn avsc_text(s: avro.Schema) -> str fails { AvscError } {
+pub fn avsc_text(s: avro.Schema) -> str fails { Error } {
     "${pretty(s)?}\n"
 }
 
@@ -81,13 +107,13 @@ priv fn push_logical(mut o: std.json.ObjectBuilder, kind: avro.Logical) {
     }
 }
 
-priv fn default_value(d: str, record: str, field: str) -> std.json.Value fails { AvscError } {
+priv fn default_value(d: str, record: str, field: str) -> std.json.Value fails { Error } {
     try { std.json.Value.parse(d)? } catch {
-        std.json.Bad { .. } => fail AvscError { reason: "the default of $record.$field isn't JSON" }
+        std.json.Bad { .. } => fail Error.BadDefault { record: record.clone(), field: field.clone() }
     }
 }
 
-priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> std.json.Value fails { AvscError } {
+priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> std.json.Value fails { Error } {
     match s.node(at) {
         .Null => text("null")
         .Boolean => text("boolean")

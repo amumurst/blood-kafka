@@ -6,14 +6,14 @@ namespace avro.avsc
 pub const WRITE_VAR: str = "AVRO_AVSC_WRITE"
 
 /// The file `s` goes in: `<full name>.avsc`, such as `shop.Order.avsc`.
-pub fn file_name(s: avro.Schema) -> str fails { AvscError } {
+pub fn file_name(s: avro.Schema) -> str fails { Error } {
     match s.node(s.root()) {
         .Record { name, .. } | .Enum { name, .. } | .Fixed { name, .. } => "$name.avsc"
         .Logical { base, .. } => match s.node(base) {
             .Fixed { name, .. } => "$name.avsc"
-            _ => fail AvscError { reason: "only a record, an enum or a fixed has a name to give its file" }
+            _ => fail Error.Unnamed
         }
-        _ => fail AvscError { reason: "only a record, an enum or a fixed has a name to give its file" }
+        _ => fail Error.Unnamed
     }
 }
 
@@ -24,7 +24,7 @@ priv struct Planned {
 
 /// One file per schema. The same schema listed twice is one file; two different schemas with
 /// the same name fail.
-priv fn plan_files(schemas: Vec<avro.Schema>) -> Vec<Planned> fails { AvscError } {
+priv fn plan_files(schemas: Vec<avro.Schema>) -> Vec<Planned> fails { Error } {
     let out: Vec<Planned> = []
     for s in schemas {
         let name = file_name(s)?
@@ -34,15 +34,15 @@ priv fn plan_files(schemas: Vec<avro.Schema>) -> Vec<Planned> fails { AvscError 
         } else { .None }
         match same {
             .Some(true) => {}
-            .Some(false) => fail AvscError { reason: "two different schemas both go in $name" }
+            .Some(false) => fail Error.Clash { file: name.clone() }
             .None => out.push(Planned { name, text })
         }
     }
     out
 }
 
-priv fn io(e: std.sys.IoError) -> AvscError {
-    AvscError { reason: "${e.path}: ${e.kind.message()}" }
+priv fn io(e: std.sys.IoError) -> Error {
+    Error.Io { path: e.path.clone(), reason: e.kind.message() }
 }
 
 /// The `.avsc` files in `dir`, or none if it doesn't exist.
@@ -65,7 +65,7 @@ priv fn planned_has(files: Vec<Planned>, name: str) -> bool {
 
 /// Writes each schema to `dir/<full name>.avsc` (see `pretty`), leaving files that already match
 /// untouched, and removes other `.avsc` files from `dir`: the directory belongs to these schemas.
-pub fn write(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { AvscError } {
+pub fn write(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { Error } {
     let files = plan_files(schemas)?
     try {
         std.sys.Fs.make_dir_all(dir)?
@@ -84,7 +84,7 @@ pub fn write(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { A
 
 /// Fails, listing every difference, unless `dir` holds exactly the files `write` would write:
 /// a file per schema with the same bytes, and no other `.avsc` files.
-pub fn check(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { AvscError } {
+pub fn check(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { Error } {
     let files = plan_files(schemas)?
     let problems: Vec<str> = []
     try {
@@ -106,16 +106,13 @@ pub fn check(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { A
     } catch {
         std.sys.IoError { kind, path } => fail io(std.sys.IoError { kind, path })
     }
-    if problems.len() > 0 {
-        let list = std.text.join(problems, "\n  ")
-        fail AvscError { reason: "the .avsc files in $dir don't match the types (write them again with $WRITE_VAR=1):\n  $list" }
-    }
+    if problems.len() > 0 { fail Error.OutOfDate { dir: dir.clone(), problems } }
 }
 
 /// `write` if the environment variable `AVRO_AVSC_WRITE` is set to anything but `""` or `0`,
 /// otherwise `check`. Called from a test, `blood test` checks the files and
 /// `AVRO_AVSC_WRITE=1 blood test` rewrites them.
-pub fn sync(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs, std.sys.Env } fails { AvscError } {
+pub fn sync(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let flag = std.sys.Env.var(WRITE_VAR) ?? ""
     if flag != "" && flag != "0" {
         write(dir, schemas)?
@@ -132,7 +129,7 @@ priv fn difference(want: str, found: str) -> str {
         let b = avro.Schema.parse(found)?
         if a.canonical() == b.canonical() { "has the same canonical form, but defaults, logical types or layout differ" } else { "describes another schema (its canonical form differs)" }
     } catch {
-        avro.AvroError { reason } => "doesn't parse ($reason)"
+        e => "doesn't parse (${e.show()})"
     }
     "$kind; ${first_difference(want, found)}"
 }
@@ -154,6 +151,6 @@ pub fn first_difference(want: str, found: str) -> str {
 /// message saying which file and how.
 pub fn assert_synced(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs, std.sys.Env, std.r#test.Asserts } {
     try { sync(dir, schemas)? } catch {
-        AvscError { reason } => std.r#test.fail_msg(reason)
+        e => std.r#test.fail_msg(e.show())
     }
 }

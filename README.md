@@ -467,6 +467,24 @@ Everything after setting up the writer is shared: the `Writer` frames each part 
 `Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, `avro.Value`
 for data without a Blood type, and `avro.read_as(reader, writer, bytes)` to resolve such data against another schema.
 
+Everything fails with `avro.Error`, a closed enum, so a caller can act on the kind: `Truncated { what }` (the bytes
+were cut short), `Mismatch { want, got }`, `MissingField { name }`, `NoValue { name }`, `UnknownSymbol { symbol }`,
+`Incompatible` (the writer's schema doesn't read as the reader's), `BadSchema`, `BadDefault`, `OutOfRange`,
+`Malformed`, and `At { path, error }` for any of them inside a field, item or map value. `show()` gives the sentence
+(`lines: [0]: sku: expected string, got int`), and `innermost()` the error without its paths:
+
+```blood
+let r = try avro.decode<Order>(writer, bytes)
+match r {
+    .Ok(order) => handle(order)
+    .Err(e) => match e.innermost() {
+        avro.Error.Truncated { .. } => wait_for_more()
+        avro.Error.Incompatible { .. } | avro.Error.MissingField { .. } => park(e.show())
+        _ => reject(e.show())
+    }
+}
+```
+
 ### Speed: the direct path
 
 `encode` writes a derived type's bytes straight into the output (`Avro.write_avro`), and `decode` reads them
@@ -494,8 +512,8 @@ path.
 (`inconsistent check input`). A hand-written impl that has no faster way can go through `to_avro` and `from_avro`:
 
 ```blood
-fn write_avro(x: Money, opts: avro.FieldOpts, mut out: std.bytes.Bytes) fails { avro.AvroError } { avro.write_via_value(x, opts, mut out)? }
-fn read_avro(opts: avro.FieldOpts, bytes: [u8], mut at: u64) -> Money fails { avro.AvroError } { avro.read_via_value(opts, bytes, mut at)? }
+fn write_avro(x: Money, opts: avro.FieldOpts, mut out: std.bytes.Bytes) fails { avro.Error } { avro.write_via_value(x, opts, mut out)? }
+fn read_avro(opts: avro.FieldOpts, bytes: [u8], mut at: u64) -> Money fails { avro.Error } { avro.read_via_value(opts, bytes, mut at)? }
 ```
 
 ### `.avsc` files
@@ -523,7 +541,9 @@ AVRO_AVSC_WRITE=1 blood test -k schemas/     # write the files again
 ```
 
 `assert_synced` is `avro.avsc.sync` as a test assertion: it checks, or writes when `AVRO_AVSC_WRITE` is set. Test
-paths are relative to the workspace root. The package depends on `avro.avsc` (a test dependency is enough).
+paths are relative to the workspace root. The library fails with `avro.avsc.Error`: `OutOfDate { dir, problems }`
+(one line per drifted file), `Clash`, `Unnamed`, `Io`, `BadDefault`, `Unparsed`, and for `generate`, `Invalid` input or
+`Unsupported` schemas. The package depends on `avro.avsc` (a test dependency is enough).
 
 **In, from `.avsc` to Blood.** From the workspace root:
 
@@ -534,7 +554,8 @@ blood run avsc.main -- pretty some.avsc      # print a schema in the layout `wri
 ```
 
 `gen` writes the Blood source (to stdout without `--out`), and `check` exits 1 when the file isn't what `gen` would
-write, for CI. Each record becomes a `@derive(avro.Avro)` struct and each enum a payload-free enum, both with
+write, for CI. The arguments are parsed by Blood's `cli` package (`@derive(cli.Command)`), so `--help` (also after a
+command), `--version` and usage errors (exit 2, with the usage line) come from there. Each record becomes a `@derive(avro.Avro)` struct and each enum a payload-free enum, both with
 `@avro.Avro(name: "<full name>")`. Types come in the order the schemas first define them, and a named type shared
 by several files must be the same in each. A file may refer by name to a type another of the files defines, in any
 order: each is parsed once the files it refers to are (`avro.Schema.parse_with(json, known)`). The output depends

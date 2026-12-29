@@ -55,7 +55,7 @@ impl<T: avro.Avro> kafka.format.Wire for Avro<T> {
 
 /// `x` in Avro binary: straight from the value with `T`'s own schema, or resolved into `shape`, the
 /// JSON of the registry's latest version, when the writer writes in that.
-priv fn write_avro<T: avro.Avro>(x: T, shape: str, mut out: std.bytes.Bytes) fails { avro.AvroError } {
+priv fn write_avro<T: avro.Avro>(x: T, shape: str, mut out: std.bytes.Bytes) fails { avro.Error } {
     if shape == "" { return T.write_avro(x, avro.FieldOpts {}, mut out)? }
     let s = avro.Schema.parse(shape)?
     let resolved = avro.read_as(s, T.avro_schema(), avro.encode(x)?)?

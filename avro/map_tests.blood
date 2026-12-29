@@ -24,6 +24,6 @@ test "map: a std.Map<str, V> is an Avro map, and round trips in order" {
 
 test "map: a value that doesn't fit names its key" {
     let s = Schema.parse("{\"type\":\"map\",\"values\":\"string\"}")?
-    let bad = try { let _ = decode<std.Map<str, i64>>(s, write(s, .Map { entries: [MapEntry { key: "k", value: .String { value: "v" } }] })?)?; "" } catch { e => e.reason }
+    let bad = try { let _ = decode<std.Map<str, i64>>(s, write(s, .Map { entries: [MapEntry { key: "k", value: .String { value: "v" } }] })?)?; "" } catch { e => e.show() }
     assert bad == "[k]: the writer's string doesn't read as the reader's long"
 }

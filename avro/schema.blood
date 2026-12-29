@@ -160,10 +160,10 @@ pub fn Schema.with_aliases(s: Schema, aliases: Vec<str>) -> Schema {
 
 /// `s`, an enum, with `symbol` as its default: what a symbol it doesn't have reads as. Fails if
 /// `s` isn't an enum or `symbol` isn't one of its symbols.
-pub fn Schema.with_default_symbol(s: Schema, symbol: str) -> Schema fails { AvroError } {
+pub fn Schema.with_default_symbol(s: Schema, symbol: str) -> Schema fails { Error } {
     let nodes = s.nodes.clone()
-    let .Enum { name, symbols, aliases, .. } = nodes[s.root].clone() else { fail AvroError { reason: "only an enum has a default symbol" } }
-    if !symbols.contains(symbol) { fail AvroError { reason: "$symbol is not a symbol of $name" } }
+    let .Enum { name, symbols, aliases, .. } = nodes[s.root].clone() else { fail Error.BadSchema { reason: "only an enum has a default symbol" } }
+    if !symbols.contains(symbol) { fail Error.BadSchema { reason: "$symbol is not a symbol of $name" } }
     nodes[s.root] = .Enum { name, symbols, default: .Some(symbol.clone()), aliases }
     Schema { nodes, root: s.root }
 }

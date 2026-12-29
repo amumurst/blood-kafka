@@ -5,7 +5,7 @@ namespace avro
 /// Fails, saying where, unless everything written with `writer` reads with `reader` under Avro's
 /// resolution rules. Named types match by name without namespace or by one of the reader's aliases,
 /// and fields by name or alias, as Java's `SchemaCompatibility` matches them.
-pub fn check_reads(reader: Schema, writer: Schema) fails { AvroError } {
+pub fn check_reads(reader: Schema, writer: Schema) fails { Error } {
     let seen: Vec<(u64, u64)> = []
     reads(reader, reader.root(), writer, writer.root(), mut seen, "")?
 }
@@ -43,7 +43,7 @@ priv fn kind_of(n: Node) -> str {
     }
 }
 
-priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>, path: str) fails { AvroError } {
+priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>, path: str) fails { Error } {
     // A pair already being checked further up is a recursive type: assume it reads.
     for p in seen {
         if p.0 == ra && p.1 == wa { return }
@@ -59,21 +59,24 @@ priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>,
     }
     if rn is .Union { branches } {
         for b in branches {
-            let ok = try { reads(r, b, w, wa, mut seen, path)?; true } catch { AvroError { .. } => false }
+            let ok = try { reads(r, b, w, wa, mut seen, path)?; true } catch {
+                Error.Incompatible { .. } => false
+                _ => ?
+            }
             if ok { return }
         }
-        fail AvroError { reason: "${where_(path)}: no branch of the reader's union reads the writer's ${kind_of(wn)}" }
+        fail Error.Incompatible { reason: "${where_(path)}: no branch of the reader's union reads the writer's ${kind_of(wn)}" }
     }
     match (rn, wn) {
         (.Logical { kind: rk, .. }, .Logical { kind: wk, .. }) => {
-            if !same_logical(rk, wk) { fail AvroError { reason: "${where_(path)}: the writer's ${wk.name()} doesn't read as the reader's ${rk.name()}" } }
+            if !same_logical(rk, wk) { fail Error.Incompatible { reason: "${where_(path)}: the writer's ${wk.name()} doesn't read as the reader's ${rk.name()}" } }
             // Units, scales and bases (int or long, string or fixed) may differ: reading converts.
         }
-        (.Logical { kind, .. }, other) => fail AvroError { reason: "${where_(path)}: the writer's ${kind_of(other)} doesn't read as the reader's ${kind.name()}" }
-        (other, .Logical { kind, .. }) => fail AvroError { reason: "${where_(path)}: the writer's ${kind.name()} doesn't read as the reader's ${kind_of(other)}" }
+        (.Logical { kind, .. }, other) => fail Error.Incompatible { reason: "${where_(path)}: the writer's ${kind_of(other)} doesn't read as the reader's ${kind.name()}" }
+        (other, .Logical { kind, .. }) => fail Error.Incompatible { reason: "${where_(path)}: the writer's ${kind.name()} doesn't read as the reader's ${kind_of(other)}" }
         (.Record { name, fields: rf, aliases }, .Record { name: wname, fields: wf, .. }) => {
             if !names_match(name, aliases, wname) {
-                fail AvroError { reason: "${where_(path)}: the writer's record $wname doesn't read as the reader's record $name" }
+                fail Error.Incompatible { reason: "${where_(path)}: the writer's record $wname doesn't read as the reader's record $name" }
             }
             for f in rf {
                 let inner = field_path(path, f.name)
@@ -89,33 +92,33 @@ priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>,
                 match writer_field {
                     .Some(n) => reads(r, f.node, w, n, mut seen, inner)?
                     .None => if f.default == .None {
-                        fail AvroError { reason: "$inner: the writer doesn't have it and it has no default" }
+                        fail Error.Incompatible { reason: "$inner: the writer doesn't have it and it has no default" }
                     }
                 }
             }
         }
         (.Enum { name, symbols: rs, default, aliases }, .Enum { symbols: ws, name: wname, .. }) => {
             if !names_match(name, aliases, wname) {
-                fail AvroError { reason: "${where_(path)}: the writer's enum $wname doesn't read as the reader's enum $name" }
+                fail Error.Incompatible { reason: "${where_(path)}: the writer's enum $wname doesn't read as the reader's enum $name" }
             }
             if default is .None {
                 for s in ws {
                     if !rs.contains(s) {
-                        fail AvroError { reason: "${where_(path)}: the reader's $name has no symbol $s and no default" }
+                        fail Error.Incompatible { reason: "${where_(path)}: the reader's $name has no symbol $s and no default" }
                     }
                 }
             }
         }
         (.Fixed { name, size: rs, aliases }, .Fixed { name: wname, size: ws, .. }) => {
             if !names_match(name, aliases, wname) {
-                fail AvroError { reason: "${where_(path)}: the writer's fixed $wname doesn't read as the reader's fixed $name" }
+                fail Error.Incompatible { reason: "${where_(path)}: the writer's fixed $wname doesn't read as the reader's fixed $name" }
             }
-            if rs != ws { fail AvroError { reason: "${where_(path)}: a fixed of $ws bytes doesn't read as $rs" } }
+            if rs != ws { fail Error.Incompatible { reason: "${where_(path)}: a fixed of $ws bytes doesn't read as $rs" } }
         }
         (.Array { items: ri }, .Array { items: wi }) => reads(r, ri, w, wi, mut seen, "$path[]")?
         (.Map { values: rv }, .Map { values: wv }) => reads(r, rv, w, wv, mut seen, "$path[]")?
         (a, b) => if !promotes(a, b) {
-            fail AvroError { reason: "${where_(path)}: the writer's ${kind_of(b)} doesn't read as the reader's ${kind_of(a)}" }
+            fail Error.Incompatible { reason: "${where_(path)}: the writer's ${kind_of(b)} doesn't read as the reader's ${kind_of(a)}" }
         }
     }
 }

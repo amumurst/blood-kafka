@@ -1,10 +1,44 @@
 /// The `.avsc` command line: `blood run avsc.main -- <command> ...` from the workspace root.
 namespace avsc
 
-priv const USAGE: str = "usage: blood run avsc.main -- <command> ...
-  gen --namespace NS [--out FILE] FILE.avsc...     Blood types from .avsc files (to stdout without --out)
-  check --namespace NS --out FILE FILE.avsc...     fail if FILE isn't what gen would write
-  pretty FILE.avsc...                              the schemas in the layout of Java's toString(true)"
+/// The version `--version` prints: the package's.
+priv const VERSION: str = "0.1.0"
+
+/// The exit code of a command that ran and failed, or found its output out of date. Bad usage
+/// exits with `cli.Usage`'s code, 2.
+priv const FAILED: u8 = 1
+
+/// The commands, parsed by `cli`, which also gives `--help`, `--version` and usage errors.
+@derive(cli.Command)
+@cli.Command(about: "Blood types from .avsc files, and .avsc files in the layout Java writes them in.")
+pub enum Command {
+    /// Blood types from `.avsc` files.
+    @cli.Command(help: "Blood types from .avsc files (to stdout without --out)")
+    Gen {
+        @cli.Command(long: "namespace", value_name: "NS", help: "The Blood namespace of the generated types")
+        ns: str,
+        @cli.Command(value_name: "FILE", help: "Where to write them")
+        out: Option<str>,
+        @cli.Command(positional: true, value_name: "FILE.avsc", help: "The .avsc files; one may refer to types another defines")
+        files: Vec<str>,
+    },
+    /// Fails if a generated file isn't what `gen` would write.
+    @cli.Command(help: "Fail if FILE isn't what gen would write")
+    Check {
+        @cli.Command(long: "namespace", value_name: "NS", help: "The Blood namespace of the generated types")
+        ns: str,
+        @cli.Command(value_name: "FILE", help: "The generated file to compare")
+        out: str,
+        @cli.Command(positional: true, value_name: "FILE.avsc", help: "The .avsc files it was generated from")
+        files: Vec<str>,
+    },
+    /// The schemas in the layout of Java's `Schema.toString(true)`.
+    @cli.Command(help: "The schemas in the layout of Java's toString(true)")
+    Pretty {
+        @cli.Command(positional: true, value_name: "FILE.avsc", help: "The .avsc files")
+        files: Vec<str>,
+    },
+}
 
 /// What a command printed and its exit code: 0 done, 1 failed or out of date, 2 bad usage.
 pub struct Outcome {
@@ -13,49 +47,26 @@ pub struct Outcome {
     pub stderr: str = ""
 }
 
-priv fn usage(reason: str) -> Outcome {
-    Outcome { code: 2, stderr: "$reason\n$USAGE" }
-}
-
 priv fn failed(reason: str) -> Outcome {
-    Outcome { code: 1, stderr: reason.clone() }
+    Outcome { code: FAILED, stderr: reason.clone() }
 }
 
-priv struct Args {
-    ns: str = ""
-    out: str = ""
-    files: Vec<str> = []
+/// Help and the version go to stdout and exit 0; usage errors to stderr, with their code.
+priv fn usage(move u: cli.Usage) -> Outcome {
+    if u.code == 0 { return Outcome { code: 0, stdout: u.message.clone() } }
+    Outcome { code: u.code, stderr: cli.show(move u) }
 }
 
-priv fn parse_args(args: Vec<str>) -> Args fails { avro.avsc.AvscError } {
-    let a = Args {}
-    let i: u64 = 1
-    while i < args.len() {
-        let arg = args[i].clone()
-        if arg == "--namespace" || arg == "--out" {
-            if i + 1 >= args.len() { fail avro.avsc.AvscError { reason: "$arg needs a value" } }
-            if arg == "--namespace" { a.ns = args[i + 1].clone() } else { a.out = args[i + 1].clone() }
-            i += 2
-            continue
-        }
-        if arg.starts_with("-") { fail avro.avsc.AvscError { reason: "unknown option $arg" } }
-        a.files.push(arg)
-        i += 1
-    }
-    if a.files.len() == 0 { fail avro.avsc.AvscError { reason: "no .avsc files given" } }
-    a
-}
-
-priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { avro.avsc.AvscError } {
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { avro.avsc.Error } {
     try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { kind, .. } => fail avro.avsc.AvscError { reason: "$path: ${kind.message()}" }
-        std.Malformed { .. } => fail avro.avsc.AvscError { reason: "$path isn't UTF-8" }
+        std.sys.IoError { kind, .. } => fail avro.avsc.Error.Io { path: path.clone(), reason: kind.message() }
+        std.Malformed { .. } => fail avro.avsc.Error.Io { path: path.clone(), reason: "not UTF-8" }
     }
 }
 
 /// The files in `paths` as sources, in that order. A file may refer by name to a type another of
 /// the files defines: each is parsed once the files it refers to are, whatever their order.
-priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.Fs } fails { avro.avsc.AvscError } {
+priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.Fs } fails { avro.avsc.Error } {
     let texts: Vec<str> = []
     for p in paths { texts.push(read_text(p)?) }
     let parsed: Vec<Option<avro.Schema>> = []
@@ -64,10 +75,10 @@ priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.F
     let left = paths.len()
     while left > 0 {
         let progress = false
-        let last_error = ""
+        let last_error: Option<avro.avsc.Error> = .None
         for i in 0u64..paths.len() {
             if parsed[i] is .Some { continue }
-            let r: Result<avro.Schema, avro.AvroError> = try avro.Schema.parse_with(texts[i], known)
+            let r: Result<avro.Schema, avro.Error> = try avro.Schema.parse_with(texts[i], known)
             match r {
                 .Ok(s) => {
                     known.push(s.clone())
@@ -75,10 +86,10 @@ priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.F
                     left -= 1
                     progress = true
                 }
-                .Err(e) => last_error = "${paths[i]}: ${e.reason}"
+                .Err(e) => last_error = .Some(avro.avsc.Error.Unparsed { path: paths[i].clone(), error: e })
             }
         }
-        if !progress { fail avro.avsc.AvscError { reason: last_error } }
+        if !progress && last_error is .Some(e) { fail e }
     }
     let out: Vec<avro.avsc.Source> = []
     for i in 0u64..paths.len() {
@@ -88,46 +99,47 @@ priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.F
     out
 }
 
-priv fn generated(a: Args) -> str needs { std.sys.Fs } fails { avro.avsc.AvscError } {
-    if a.ns == "" { fail avro.avsc.AvscError { reason: "--namespace is required" } }
-    avro.avsc.generate(a.ns, read_sources(a.files)?)?
+priv fn generated(ns: str, files: Vec<str>) -> str needs { std.sys.Fs } fails { avro.avsc.Error } {
+    avro.avsc.generate(ns, read_sources(files)?)?
 }
 
 /// Runs one command; `args[0]` is the command.
 pub fn run(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
-    if args.len() == 0 { return usage("missing command") }
-    let cmd = args[0].clone()
-    if cmd == "-h" || cmd == "--help" || cmd == "help" { return Outcome { code: 0, stdout: "$USAGE\n" } }
-    let a = try { parse_args(args)? } catch { avro.avsc.AvscError { reason } => return usage(reason) }
-    try {
-        match cmd {
-            "gen" => {
-                let text = generated(a)?
-                if a.out == "" { return Outcome { code: 0, stdout: text } }
-                try { std.sys.write_text(a.out, text)? } catch {
-                    std.sys.IoError { kind, path } => fail avro.avsc.AvscError { reason: "$path: ${kind.message()}" }
-                }
-                Outcome { code: 0 }
+    let command = try { cli.parse_versioned<Command>("avsc", VERSION, args)? } catch { u => return usage(move u) }
+    if command.files().len() == 0 { return usage(cli.refuse("no .avsc files given")) }
+    try { execute(command)? } catch { e => failed(e.show()) }
+}
+
+priv fn Command.files(c: Command) -> Vec<str> {
+    match c {
+        .Gen { files, .. } | .Check { files, .. } | .Pretty { files } => files.clone()
+    }
+}
+
+priv fn execute(command: Command) -> Outcome needs { std.sys.Fs } fails { avro.avsc.Error } {
+    match command {
+        .Gen { ns, out, files } => {
+            let text = generated(ns, files)?
+            let .Some(path) = out else { return Outcome { code: 0, stdout: text } }
+            try { std.sys.write_text(path, text)? } catch {
+                std.sys.IoError { kind, path } => fail avro.avsc.Error.Io { path, reason: kind.message() }
             }
-            "check" => {
-                if a.out == "" { return usage("check needs --out, the generated file to compare") }
-                let want = generated(a)?
-                let found = try { std.sys.Fs.read_text(a.out)? } catch {
-                    std.sys.IoError { kind, .. } => return failed("${a.out}: ${kind.message()}; generate it with gen")
-                    std.Malformed { .. } => return failed("${a.out} isn't UTF-8; generate it again with gen")
-                }
-                if found == want { return Outcome { code: 0 } }
-                failed("${a.out} is out of date with its .avsc files; generate it again with gen: ${avro.avsc.first_difference(want, found)}")
-            }
-            "pretty" => {
-                let out = std.text.Builder.new()
-                for src in read_sources(a.files)? { out.push_str(avro.avsc.avsc_text(src.schema)?) }
-                Outcome { code: 0, stdout: out.to_str() }
-            }
-            other => usage("unknown command $other")
+            Outcome { code: 0 }
         }
-    } catch {
-        avro.avsc.AvscError { reason } => failed(reason)
+        .Check { ns, out, files } => {
+            let want = generated(ns, files)?
+            let found = try { std.sys.Fs.read_text(out)? } catch {
+                std.sys.IoError { kind, .. } => return failed("$out: ${kind.message()}; generate it with gen")
+                std.Malformed { .. } => return failed("$out isn't UTF-8; generate it again with gen")
+            }
+            if found == want { return Outcome { code: 0 } }
+            failed("$out is out of date with its .avsc files; generate it again with gen: ${avro.avsc.first_difference(want, found)}")
+        }
+        .Pretty { files } => {
+            let text = std.text.Builder.new()
+            for src in read_sources(files)? { text.push_str(avro.avsc.avsc_text(src.schema)?) }
+            Outcome { code: 0, stdout: text.to_str() }
+        }
     }
 }
 

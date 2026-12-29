@@ -91,7 +91,7 @@ test "resolution: an older writer's data reads as the newer type" {
 
 test "resolution: a field the writer lacked and the reader can't default is an error naming it" {
     let bytes = encode(Line { sku: "x", quantity: 1 })?
-    let got = try { let _ = decode<NeedsNote>(Line.avro_schema(), bytes)?; "" } catch { e => e.reason }
+    let got = try { let _ = decode<NeedsNote>(Line.avro_schema(), bytes)?; "" } catch { e => e.show() }
     assert got == "note: missing, and it has no default"
 }
 
@@ -99,30 +99,45 @@ test "binary: truncated, oversized and trailing input fail without panicking" {
     let good = unhex(ORDER2_JAVA)
     let s = Order.avro_schema()
     for n in 0u64..good.len() {
-        let r = try { read(s, good[0..n])? ; "" } catch { e => e.reason }
+        let r = try { read(s, good[0..n])? ; "" } catch { e => e.show() }
         assert r != ""
     }
     let extra = good.clone()
     extra.push(0)
-    let r = try { read(s, extra)? ; "" } catch { e => e.reason }
+    let r = try { read(s, extra)? ; "" } catch { e => e.show() }
     assert r == "1 bytes left over after the value"
     // A string length far past the end.
-    let r2 = try { read(Schema.string(), [0xfe, 0xff, 0xff, 0x0f])? ; "" } catch { e => e.reason }
+    let r2 = try { read(Schema.string(), [0xfe, 0xff, 0xff, 0x0f])? ; "" } catch { e => e.show() }
     assert r2 != ""
 }
 
 test "binary: a value that doesn't fit the schema names where" {
     let v: Value = .Record { name: "avro.Line", fields: [FieldValue { name: "sku", value: .Int { value: 1 } }] }
-    let r = try { write(Line.avro_schema(), v)? ; "" } catch { e => e.reason }
+    let r = try { write(Line.avro_schema(), v)? ; "" } catch { e => e.show() }
     assert r == "sku: expected string, got int"
 }
 
 test "compatibility: adding an optional field reads old data; dropping a default or narrowing a type doesn't" {
     check_reads(Order.avro_schema(), OrderV1.avro_schema())?
-    let back = try { check_reads(OrderV1.avro_schema(), Order.avro_schema())?; "" } catch { e => e.reason }
+    let back = try { check_reads(OrderV1.avro_schema(), Order.avro_schema())?; "" } catch { e => e.show() }
     assert back == "id: the writer's long doesn't read as the reader's int"
-    let note = try { check_reads(NeedsNote.avro_schema(), Line.avro_schema())?; "" } catch { e => e.reason }
+    let note = try { check_reads(NeedsNote.avro_schema(), Line.avro_schema())?; "" } catch { e => e.show() }
     assert note == "note: the writer doesn't have it and it has no default"
     let recursive = Schema.parse(MESSY)?
     check_reads(recursive, recursive)?
+}
+
+test "errors: callers can tell cut-short bytes, a wrong kind, a missing field and an incompatible schema apart" {
+    let cut = try read(Schema.long(), [0x80])
+    assert cut is .Err(Error.Truncated { .. })
+    let v: Value = .Record { name: "avro.Line", fields: [FieldValue { name: "sku", value: .Int { value: 1 } }] }
+    let wrong = try write(Line.avro_schema(), v)
+    assert wrong is .Err(Error.At { path, .. }) && path == "sku"
+    assert wrong is .Err(e) && e.innermost() is Error.Mismatch { want, got } && want == "string" && got == "int"
+    let missing = try decode<NeedsNote>(Line.avro_schema(), encode(Line { sku: "x", quantity: 1 })?)
+    assert missing is .Err(Error.MissingField { name }) && name == "note"
+    let narrowed = try check_reads(OrderV1.avro_schema(), Order.avro_schema())
+    assert narrowed is .Err(Error.Incompatible { .. })
+    let schema = try Schema.parse("{\"type\":\"record\"}")
+    assert schema is .Err(e) && e.innermost() is Error.BadSchema { .. }
 }

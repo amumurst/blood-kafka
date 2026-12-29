@@ -39,7 +39,7 @@ priv struct FieldTy {
 
 /// Blood source for the records and enums in `sources`, in `namespace ns`. Types come in the order
 /// they are first defined; a type defined in several sources must be the same in each.
-pub fn generate(ns: str, sources: Vec<Source>) -> str fails { AvscError } {
+pub fn generate(ns: str, sources: Vec<Source>) -> str fails { Error } {
     check_namespace(ns)?
     let defs: Vec<TypeDef> = []
     for src in sources {
@@ -47,14 +47,14 @@ pub fn generate(ns: str, sources: Vec<Source>) -> str fails { AvscError } {
         let stack: Vec<str> = []
         collect(src.schema, src.schema.root(), src.path, mut defs, stack, src.path)?
         if defs.len() == before && !defined_in(src.schema, defs) {
-            fail AvscError { reason: "${src.path} defines no record or enum" }
+            fail Error.Invalid { reason: "${src.path} defines no record or enum" }
         }
     }
     check_type_names(defs)?
     let docs: Vec<Doc> = []
     for src in sources {
         if src.json != "" {
-            let v = try { std.json.Value.parse(src.json)? } catch { std.json.Bad { .. } => fail AvscError { reason: "${src.path} isn't JSON" } }
+            let v = try { std.json.Value.parse(src.json)? } catch { std.json.Bad { .. } => fail Error.Invalid { reason: "${src.path} isn't JSON" } }
             collect_docs(v, "", mut docs)
         }
     }
@@ -83,11 +83,11 @@ priv fn defined_in(s: avro.Schema, defs: Vec<TypeDef>) -> bool {
     }
 }
 
-priv fn check_namespace(ns: str) fails { AvscError } {
-    if ns == "" { fail AvscError { reason: "the namespace is empty" } }
+priv fn check_namespace(ns: str) fails { Error } {
+    if ns == "" { fail Error.Invalid { reason: "the namespace is empty" } }
     for part in ns.split(".") {
         if !is_identifier(part) || is_keyword(part) {
-            fail AvscError { reason: "`$ns` isn't a Blood namespace: `$part` can't be part of one" }
+            fail Error.Invalid { reason: "`$ns` isn't a Blood namespace: `$part` can't be part of one" }
         }
     }
 }
@@ -203,11 +203,11 @@ priv fn find(defs: Vec<TypeDef>, full: str) -> Option<TypeDef> {
 
 /// Adds the named types under node `at` to `defs`, depth first, so a record comes before the
 /// types its fields bring in. `stack` holds the records being walked, to find recursion.
-priv fn collect(s: avro.Schema, at: u64, path: str, mut defs: Vec<TypeDef>, stack: Vec<str>, here: str) fails { AvscError } {
+priv fn collect(s: avro.Schema, at: u64, path: str, mut defs: Vec<TypeDef>, stack: Vec<str>, here: str) fails { Error } {
     match s.node(at) {
         .Record { name, fields } => {
             if stack.contains(name) {
-                fail AvscError { reason: "$here: $name contains itself, and the derive can't make a type that contains itself" }
+                fail Error.Unsupported { reason: "$here: $name contains itself, and the derive can't make a type that contains itself" }
             }
             if known(s, at, path, defs, name)? { return }
             defs.push(TypeDef { full: name.clone(), blood: pascal_case(avro.avsc.short_name(name)), schema: s.clone(), at, path: path.clone() })
@@ -232,23 +232,23 @@ priv fn collect(s: avro.Schema, at: u64, path: str, mut defs: Vec<TypeDef>, stac
 }
 
 /// Whether `name` is already among `defs`; fails if it was defined differently there.
-priv fn known(s: avro.Schema, at: u64, path: str, defs: Vec<TypeDef>, name: str) -> bool fails { AvscError } {
+priv fn known(s: avro.Schema, at: u64, path: str, defs: Vec<TypeDef>, name: str) -> bool fails { Error } {
     let .Some(d) = find(defs, name) else { return false }
     if d.schema.at(d.at).json() != s.at(at).json() {
-        fail AvscError { reason: "$name is defined one way in ${d.path} and another in $path" }
+        fail Error.Invalid { reason: "$name is defined one way in ${d.path} and another in $path" }
     }
     true
 }
 
-priv fn check_type_names(defs: Vec<TypeDef>) fails { AvscError } {
+priv fn check_type_names(defs: Vec<TypeDef>) fails { Error } {
     for i in 0u64..defs.len() {
         let d = defs[i].clone()
         if is_reserved_type(d.blood) || is_keyword(d.blood) || !is_identifier(d.blood) {
-            fail AvscError { reason: "${d.full} would become the Blood type `${d.blood}`, which can't be used; rename it in the schema" }
+            fail Error.Unsupported { reason: "${d.full} would become the Blood type `${d.blood}`, which can't be used; rename it in the schema" }
         }
         for j in 0u64..i {
             if defs[j].blood == d.blood {
-                fail AvscError { reason: "${defs[j].full} and ${d.full} would both become the Blood type `${d.blood}`; rename one in the schema" }
+                fail Error.Unsupported { reason: "${defs[j].full} and ${d.full} would both become the Blood type `${d.blood}`; rename one in the schema" }
             }
         }
     }
@@ -290,9 +290,9 @@ priv fn unit_attr(u: avro.Unit) -> str {
 
 /// The Blood type for node `at` of a field; `here` names the field in messages. `default` is the
 /// field's default when `at` is the field's own type, which decides how a union with null maps.
-priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default: Option<str>) -> FieldTy fails { AvscError } {
+priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default: Option<str>) -> FieldTy fails { Error } {
     match s.node(at) {
-        .Null => fail AvscError { reason: "$here: null on its own has no Blood type" }
+        .Null => fail Error.Unsupported { reason: "$here: null on its own has no Blood type" }
         .Boolean => FieldTy { text: "bool" }
         .Int => FieldTy { text: "i32" }
         .Long => FieldTy { text: "i64" }
@@ -301,7 +301,7 @@ priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default
         .Bytes => FieldTy { text: "avro.Bytes" }
         .String => FieldTy { text: "str" }
         .Record { name, .. } | .Enum { name, .. } => FieldTy { text: blood_name(defs, name) }
-        .Fixed { name, .. } => fail AvscError { reason: "$here: the fixed $name has no Blood type yet" }
+        .Fixed { name, .. } => fail Error.Unsupported { reason: "$here: the fixed $name has no Blood type yet" }
         .Array { items } => {
             let inner = field_ty(s, items, defs, here, .None)?
             FieldTy { text: "Vec<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
@@ -320,19 +320,19 @@ priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default
             }
             if branches.len() == 2 && s.node(branches[0]) is .Null && !(s.node(branches[1]) is .Null) {
                 if non_null {
-                    fail AvscError { reason: "$here: the union [$listed] has a default other than null, but an Option field with one writes [${names[1]}, null], which reads other bytes; put null second" }
+                    fail Error.Unsupported { reason: "$here: the union [$listed] has a default other than null, but an Option field with one writes [${names[1]}, null], which reads other bytes; put null second" }
                 }
                 let inner = field_ty(s, branches[1], defs, here, .None)?
                 return FieldTy { text: "Option<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
             }
             if branches.len() == 2 && s.node(branches[1]) is .Null && !(s.node(branches[0]) is .Null) {
                 if !non_null {
-                    fail AvscError { reason: "$here: the union [$listed] has null second but no default other than null, and an Option field without one writes [null, ${names[0]}], which reads other bytes; put null first" }
+                    fail Error.Unsupported { reason: "$here: the union [$listed] has null second but no default other than null, and an Option field without one writes [null, ${names[0]}], which reads other bytes; put null first" }
                 }
                 let inner = field_ty(s, branches[0], defs, here, .None)?
                 return FieldTy { text: "Option<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
             }
-            fail AvscError { reason: "$here: the union [$listed] has no Blood type yet; only a union of null and one other type has (an Option)" }
+            fail Error.Unsupported { reason: "$here: the union [$listed] has no Blood type yet; only a union of null and one other type has (an Option)" }
         }
         .Logical { kind, base } => match kind {
             .Date => FieldTy { text: "std.time.Date" }
@@ -340,16 +340,16 @@ priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default
             .Timestamp { unit, local } => FieldTy { text: if local { "std.time.DateTime" } else { "std.time.Timestamp" }, unit: unit_attr(unit) }
             .Uuid => {
                 if !(s.node(base) is .String) {
-                    fail AvscError { reason: "$here: a uuid on a fixed has no Blood type; std.Uuid is a uuid on a string" }
+                    fail Error.Unsupported { reason: "$here: a uuid on a fixed has no Blood type; std.Uuid is a uuid on a string" }
                 }
                 FieldTy { text: "std.Uuid" }
             }
             .Decimal { precision, scale } => {
                 if !(s.node(base) is .Bytes) {
-                    fail AvscError { reason: "$here: a decimal on a fixed has no Blood type; avro.Decimal is a decimal on bytes" }
+                    fail Error.Unsupported { reason: "$here: a decimal on a fixed has no Blood type; avro.Decimal is a decimal on bytes" }
                 }
                 if precision > 38 {
-                    fail AvscError { reason: "$here: a decimal of precision $precision has no Blood type; avro.Decimal goes up to 38" }
+                    fail Error.Unsupported { reason: "$here: a decimal of precision $precision has no Blood type; avro.Decimal goes up to 38" }
                 }
                 FieldTy { text: "avro.Decimal", precision, scale }
             }
@@ -437,7 +437,7 @@ priv fn json_str(v: std.json.Value, key: str) -> str {
     }
 }
 
-priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: Vec<avro.FieldDef>, aliases: Vec<str>, defs: Vec<TypeDef>, docs: Vec<Doc>) fails { AvscError } {
+priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: Vec<avro.FieldDef>, aliases: Vec<str>, defs: Vec<TypeDef>, docs: Vec<Doc>) fails { Error } {
     push_doc(mut out, "", docs, name, "The Avro record `$name`.")
     out.push_line("@derive(avro.Avro)")
     let type_attrs: Vec<str> = ["name: \"$name\""]
@@ -450,7 +450,7 @@ priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: V
         let ty = field_ty(d.schema, f.node, defs, here, f.default)?
         let blood = snake_case(f.name)
         if taken.contains(blood) {
-            fail AvscError { reason: "$here: two fields of $name would both be the Blood field `$blood`" }
+            fail Error.Unsupported { reason: "$here: two fields of $name would both be the Blood field `$blood`" }
         }
         taken.push(blood.clone())
         let optional = ty.text.starts_with("Option<")
@@ -472,7 +472,7 @@ priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: V
     out.push_line("}")
 }
 
-priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Vec<str>, default: Option<str>, aliases: Vec<str>, docs: Vec<Doc>) fails { AvscError } {
+priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Vec<str>, default: Option<str>, aliases: Vec<str>, docs: Vec<Doc>) fails { Error } {
     push_doc(mut out, "", docs, name, "The Avro enum `$name`.")
     out.push_line("@derive(avro.Avro, Copy, Eq)")
     let type_attrs: Vec<str> = ["name: \"$name\""]
@@ -483,7 +483,7 @@ priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Ve
     for sym in symbols {
         let variant = pascal_case(sym)
         if taken.contains(variant) || !is_identifier(variant) {
-            fail AvscError { reason: "$name: the symbol $sym would be the variant `$variant`, which another symbol already is or which can't be a name" }
+            fail Error.Unsupported { reason: "$name: the symbol $sym would be the variant `$variant`, which another symbol already is or which can't be a name" }
         }
         taken.push(variant.clone())
         let attrs: Vec<str> = []

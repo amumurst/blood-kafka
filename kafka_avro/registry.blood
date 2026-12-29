@@ -305,7 +305,7 @@ priv fn reply_schema(reply: [u8], what: str, known: Vec<avro.Schema>) -> avro.Sc
         _ => fail .Unreachable { reason: "the registry's answer has no schema" }
     }
     try { avro.Schema.parse_with(text, known)? } catch {
-        e => fail .Rejected { status: 200, code: 0, message: "$what doesn't parse: ${e.reason}" }
+        e => fail .Rejected { status: 200, code: 0, message: "$what doesn't parse: ${e.show()}" }
     }
 }
 
@@ -474,7 +474,7 @@ priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Sche
     // BACKWARD, a registry's default: the new version must read what the latest one wrote.
     if latest is .Some { value: v } {
         let previous = r.schemas[(v.id - 1).to_u64()].clone()
-        let ok = try { avro.check_reads(schema, previous)?; "" } catch { e => e.reason }
+        let ok = try { avro.check_reads(schema, previous)?; "" } catch { e => e.show() }
         if ok != "" {
             fail .Rejected { status: 409, code: 409, message: "not backward compatible with the latest version of $subject: $ok" }
         }

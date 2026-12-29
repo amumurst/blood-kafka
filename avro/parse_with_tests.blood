@@ -7,7 +7,7 @@ test "parse_with: a schema may refer to the named types of known schemas; its ow
     let own = Schema.parse_with("{\"type\":\"record\",\"name\":\"shop.A\",\"fields\":[{\"name\":\"c\",\"type\":{\"type\":\"enum\",\"name\":\"Cur\",\"symbols\":[\"SEK\"]}},{\"name\":\"d\",\"type\":\"Cur\"}]}", [common.clone()])?
     assert own.canonical().contains("SEK")
     assert !own.canonical().contains("NOK")
-    let unknown = try { let _ = Schema.parse_with("{\"type\":\"record\",\"name\":\"B\",\"fields\":[{\"name\":\"x\",\"type\":\"Nope\"}]}", [common.clone()])?; "" } catch { e => e.reason }
+    let unknown = try { let _ = Schema.parse_with("{\"type\":\"record\",\"name\":\"B\",\"fields\":[{\"name\":\"x\",\"type\":\"Nope\"}]}", [common.clone()])?; "" } catch { e => e.show() }
     assert unknown == "schema: unknown type Nope"
 }
 
