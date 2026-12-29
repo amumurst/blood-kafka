@@ -31,16 +31,20 @@ pub struct PartitionOffset {
     pub offset: i64
 }
 
+/// Settings for a `TransactionalProducer`.
 pub struct TxnConfig {
+    /// `transactional.id`: must not be empty. A newer producer with the same id fences older ones.
     pub transactional_id: str
-    /// The coordinator aborts a transaction left open longer than this.
-    pub transaction_timeout_ms: i32 = 60_000
-    /// Transactions are always `Delivery.Idempotent`, so there is no delivery to choose here.
+    /// `transaction.timeout.ms`: the coordinator aborts a transaction left open longer than this.
+    pub transaction_timeout: std.time.Duration = std.time.seconds(60)
+    /// `compression.type`. Transactions are always `Delivery.Idempotent`, so there is no delivery to
+    /// choose here.
     pub compression: kafka.records.Compression = .None
-    pub request_timeout_ms: i32 = 30_000
-    /// How long a send keeps retrying a batch before the transaction fails (Java's `delivery.timeout.ms`).
+    /// As `ProducerConfig.ack_timeout`: shorter than the client's `request_timeout`.
+    pub ack_timeout: std.time.Duration = std.time.seconds(25)
+    /// `delivery.timeout.ms`: how long a send keeps retrying a batch before the transaction fails.
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
-    /// How long a send waits for the metadata of a topic the cluster doesn't list yet (Java's `max.block.ms`).
+    /// `max.block.ms`: how long a send waits for the metadata of a topic the cluster doesn't list yet.
     pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
@@ -60,7 +64,7 @@ pub linear struct TransactionalProducer {
     priv config: ProducerConfig
     priv transactional_id: str
     /// The coordinator aborts a transaction left open longer than this.
-    priv transaction_timeout_ms: i32
+    priv transaction_timeout: std.time.Duration
     priv identity: ProducerIdentity = ProducerIdentity { producer_id: -1, epoch: -1 }
     priv sequences: Map<str, i32> = Map.new()
     priv coordinator: i32 = -1
@@ -76,11 +80,14 @@ pub linear struct TransactionalProducer {
 }
 
 /// Registers `transactional_id` with its coordinator and gets the producer id and epoch. This fences
-/// any older producer with the same id and aborts a transaction it left open.
+/// any older producer with the same id and aborts a transaction it left open. Fails at once for an
+/// empty `transactional_id`, or an `ack_timeout` not shorter than the client's `request_timeout`.
 pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let TxnConfig { transactional_id, transaction_timeout_ms, compression, request_timeout_ms, delivery_timeout, max_block } = config
-    let producer = ProducerConfig { delivery: .Idempotent, compression, request_timeout_ms, delivery_timeout, max_block }
-    let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout_ms }
+    require_id(config.transactional_id, "TxnConfig.transactional_id")?
+    check_ack_timeout(c, config.ack_timeout)?
+    let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block } = config
+    let producer = ProducerConfig { delivery: .Idempotent, compression, ack_timeout, delivery_timeout, max_block }
+    let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout }
     let r = try p.init_producer_id(mut c)
     if r is .Err(e) {
         p.discard()
@@ -191,7 +198,7 @@ pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, mut c: Cl
 }
 
 /// Aborts a failed or open transaction, best effort, and releases the producer. Returns the error if
-/// that abort failed; the coordinator then aborts the transaction after `transaction_timeout_ms`.
+/// that abort failed; the coordinator then aborts the transaction after `transaction_timeout`.
 pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
     let aborted: Option<ClientError> = if p.state == .MustAbort || p.state == .InTransaction { (try p.abort_failed(mut c)).err() } else { .None }
     p.discard()
@@ -199,8 +206,8 @@ pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client)
 }
 
 fn TransactionalProducer.discard(move p: TransactionalProducer) {
-    let TransactionalProducer { config, transactional_id, transaction_timeout_ms, identity, sequences, coordinator, state, serial, partitions, started, fatal } = p
-    let _ = (config, transactional_id, transaction_timeout_ms, identity, sequences, coordinator, state, serial, partitions, started, fatal)
+    let TransactionalProducer { config, transactional_id, transaction_timeout, identity, sequences, coordinator, state, serial, partitions, started, fatal } = p
+    let _ = (config, transactional_id, transaction_timeout, identity, sequences, coordinator, state, serial, partitions, started, fatal)
 }
 
 fn TransactionalProducer.owns(p: TransactionalProducer, t: Txn) -> bool {
@@ -262,7 +269,7 @@ fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: C
     let attempt: u32 = 0
     loop {
         let tid: Option<str> = .Some(p.transactional_id.clone())
-        let timeout = p.transaction_timeout_ms
+        let timeout = wire_ms(p.transaction_timeout)
         let identity = p.identity
         let got = p.request(mut c) { h => kafka.protocol.encode_init_producer_id_request(h, tid, timeout, identity.producer_id, identity.epoch) }?
         let r = match move got {
@@ -509,7 +516,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error: err, message: .None }
         }
         tries += 1
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * tries.to_i64()))
+        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * tries.to_u64()))
     }
 }
 
@@ -572,5 +579,5 @@ fn TransactionalProducer.check(mut p: TransactionalProducer, c: Client, code: i1
     if attempt >= c.config.retries {
         fail failed
     }
-    std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * (attempt.to_i64() + 1)))
+    std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * (attempt.to_u64() + 1)))
 }

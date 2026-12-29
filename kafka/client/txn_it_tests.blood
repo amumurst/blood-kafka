@@ -17,7 +17,7 @@ fn memory_txn_client() -> Client needs { Network, std.sys.Random } fails { Clien
 
 /// Creates `TXN_TOPIC` unless it exists. Closes the client if that fails.
 fn with_txn_topic(move c: Client) -> Client needs { Network, std.sys.Random } fails { ClientError } {
-    let made = try c.create_topics([NewTopic { name: TXN_TOPIC, partitions: 2 }], 10_000, true)
+    let made = try c.create_topics([NewTopic { name: TXN_TOPIC, partitions: .Count(2) }], std.time.seconds(10), .CreateIfMissing)
     if made is .Err(e) {
         c.close()
         fail e
@@ -30,8 +30,8 @@ fn txn_record(partition: i32, value: str) -> ProducerRecord {
 }
 
 /// Every value on both partitions that starts with `marker`, in partition then offset order.
-fn txn_values(mut c: Client, isolation_level: i8, marker: str) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
+fn txn_values(mut c: Client, isolation: Isolation, marker: str) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100), isolation })
     cons.assign(mut c, TXN_TOPIC, .Some([0, 1]), .Earliest)?
     let found: Vec<str> = []
     let idle: u64 = 0
@@ -103,7 +103,7 @@ fn scenario_committed_records_become_visible_together_aborted(mut c: Client) nee
         check(sent[0].partition == 0, "c1 on partition 0")?
         check(sent[1].partition == 1, "c2 on partition 1")?
         // Not committed yet: a read_committed consumer can't see them.
-        check(txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty(), "records of an open transaction hidden from read_committed")?
+        check(txn_values(mut c, Isolation.ReadCommitted, m)?.is_empty(), "records of an open transaction hidden from read_committed")?
     }?
     // ...and aborts when it fails.
     check(failing_transaction(mut p, mut c, [txn_record(0, "${m}a1")])?, "a failing scoped transaction aborts")?
@@ -115,10 +115,10 @@ fn scenario_committed_records_become_visible_together_aborted(mut c: Client) nee
     p.commit(mut c, t)?
     check(sent.is_ok(), "a send with a begun Txn succeeds")?
 
-    let committed = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+    let committed = txn_values(mut c, Isolation.ReadCommitted, m)?
     let want: Vec<str> = ["${m}c1", "${m}c2", "${m}c3"]
     check(committed == want, "read_committed sees the committed records only")?
-    let all = txn_values(mut c, kafka.protocol.READ_UNCOMMITTED, m)?
+    let all = txn_values(mut c, Isolation.ReadUncommitted, m)?
     check(all.len() == 4, "read_uncommitted sees all four records")?
     check(all.contains("${m}a1"), "read_uncommitted sees the aborted record")?
 }
@@ -171,7 +171,7 @@ fn scenario_a_second_producer_with_the_same(mut c: Client) needs { Network, std.
     second.transaction(mut c) { p, c, t =>
         let _ = p.send(mut c, t, [txn_record(0, "${m}live")])?
     }?
-    let seen = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+    let seen = txn_values(mut c, Isolation.ReadCommitted, m)?
     let want: Vec<str> = ["${m}live"]
     check(seen == want, "read_committed sees only the new producer's record")?
 }
@@ -287,7 +287,7 @@ fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) need
     let group = "it-txn-ctp-$m"
     let input: Vec<ProducerRecord> = [ProducerRecord { topic: TXN_TOPIC, partition: .Some(0), key: bytes(m), value: bytes("$m-in") }]
     let meta = c.produce(ProduceConfig {}, input)?
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 100, isolation_level: kafka.protocol.READ_COMMITTED }, [TXN_TOPIC])
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait: std.time.millis(100), isolation: .ReadCommitted }, [TXN_TOPIC])?
     defer g.close(mut c)
     let p = txn_producer(mut c, "blood-it-$m")?
     defer p.close(mut c)
@@ -327,7 +327,7 @@ fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) need
         std.sys.Clock.sleep(std.time.millis(100))
     }
     check(committed > meta[0].offset, "the committed transaction committed the input's offset")?
-    let out = txn_values(mut c, kafka.protocol.READ_COMMITTED, "$m-out")?
+    let out = txn_values(mut c, Isolation.ReadCommitted, "$m-out")?
     let want: Vec<str> = ["$m-out-2"]
     check(out == want, "read_committed sees only the committed output")?
 }

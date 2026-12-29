@@ -4,8 +4,8 @@ namespace kafka
 // idempotent sequence checks, and leaders and coordinators moving between nodes.
 
 /// Every value in `topic`'s partitions 0 and 1, read with `isolation_level`, in partition then offset order.
-fn values_in(mut c: Client, topic: str, isolation_level: i8) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, isolation_level })
+fn values_in(mut c: Client, topic: str, isolation: Isolation) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), isolation })
     cons.assign(mut c, topic, .Some([0, 1]), .Earliest)?
     let found: Vec<str> = []
     let idle: u64 = 0
@@ -46,7 +46,7 @@ test "memory faults: an idempotent produce whose reply is lost is retried and wr
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         MemoryControl.drop_reply_next(kafka.protocol.PRODUCE.key)
         let meta = p.send(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
@@ -55,7 +55,7 @@ test "memory faults: an idempotent produce whose reply is lost is retried and wr
         assert meta[0].offset == 0
         assert meta[1].offset == 1
         let want: Vec<str> = ["a", "b"]
-        assert values_in(mut c, "t", kafka.protocol.READ_UNCOMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadUncommitted)? == want
     }
 }
 
@@ -132,10 +132,9 @@ test "memory faults: a slow reply within the request timeout arrives late on the
 test "memory faults: a reply slower than the request timeout times out; the idempotent retry writes once" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let bootstrap: Vec<BrokerAddress> = [BrokerAddress { host: MEMORY_HOST, port: MEMORY_PORT }]
-        let c = Client.connect(ClientConfig { bootstrap, client_id: "memory-test", request_timeout_ms: 1_000 })?
+        let c = Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test", request_timeout: std.time.seconds(1) })?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig { ack_timeout: std.time.millis(500) })?
         let before = std.sys.Clock.Test.reading()
         MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(5))
         let meta = p.send(mut c, [memory_record(0, "a")])?
@@ -152,8 +151,7 @@ test "memory faults: a reply slower than the request timeout times out; the idem
 test "memory faults: a slow reply past the timeout fails a produce whose delivery deadline has passed" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let bootstrap: Vec<BrokerAddress> = [BrokerAddress { host: MEMORY_HOST, port: MEMORY_PORT }]
-        let c = Client.connect(ClientConfig { bootstrap, client_id: "memory-test", request_timeout_ms: 1_000, retries: 0 })?
+        let c = Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test", request_timeout: std.time.seconds(1), retries: 0 })?
         defer c.close()
         MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(2))
         let r = try c.produce(ProduceConfig { delivery_timeout: std.time.seconds(1) }, [memory_record(0, "a")])
@@ -208,9 +206,9 @@ test "memory faults: added nodes show up in metadata with the leaders and coordi
         assert c.find_coordinator("g")? == two.to_i32()
         assert MemoryControl.coordinator_of("g") == two
         // Two replicas fit now; four don't.
-        let fits = try c.create_topics([NewTopic { name: "r2", partitions: 1, replication_factor: 2 }], 1_000, false)
+        let fits = try c.create_topics([NewTopic { name: "r2", partitions: .Count(1), replication: .Factor(2) }], std.time.seconds(1))
         assert fits is .Ok(_)
-        let refused = try c.create_topics([NewTopic { name: "r4", partitions: 1, replication_factor: 4 }], 1_000, false)
+        let refused = try c.create_topics([NewTopic { name: "r4", partitions: .Count(1), replication: .Factor(4) }], std.time.seconds(1))
         assert refused is .Err(_)
     }
 }
@@ -221,7 +219,7 @@ test "memory faults: a produce to a moved leader is refused, and the client refr
         let two = MemoryControl.add_node()
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         let _ = p.send(mut c, [memory_record(0, "a"), memory_record(1, "x")])?
         MemoryControl.move_leader("t", 0, two)
         let meta = p.send(mut c, [memory_record(0, "b"), memory_record(1, "y")])?
@@ -230,7 +228,7 @@ test "memory faults: a produce to a moved leader is refused, and the client refr
         assert c.leader("t", 0)? == two.to_i32()
         assert MemoryControl.batch_count("t", 0) == 2
         let want: Vec<str> = ["a", "b", "x", "y"]
-        assert values_in(mut c, "t", kafka.protocol.READ_UNCOMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadUncommitted)? == want
     }
 }
 
@@ -244,7 +242,7 @@ test "memory faults: a consumer follows a moved leader" {
         MemoryControl.move_leader("t", 0, two)
         MemoryControl.move_leader("t", 1, two)
         let want: Vec<str> = ["a", "x"]
-        assert values_in(mut c, "t", kafka.protocol.READ_UNCOMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadUncommitted)? == want
     }
 }
 
@@ -266,7 +264,7 @@ test "memory faults: a partition leader moving in the middle of a transaction" {
         assert committed is .Ok(_)
         assert !MemoryControl.transaction_open("moving-leader")
         let want: Vec<str> = ["a", "b", "x"]
-        assert values_in(mut c, "t", kafka.protocol.READ_COMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadCommitted)? == want
     }
 }
 
@@ -287,7 +285,7 @@ test "memory faults: the transaction coordinator moving before EndTxn" {
         assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
         assert !MemoryControl.transaction_open("moving-coordinator")
         let want: Vec<str> = ["a", "x"]
-        assert values_in(mut c, "t", kafka.protocol.READ_COMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadCommitted)? == want
     }
 }
 
@@ -334,7 +332,7 @@ test "memory faults: a lost EndTxn reply is retried, and the transaction commits
         // One record and one commit marker.
         assert MemoryControl.batch_count("t", 0) == 2
         let want: Vec<str> = ["a"]
-        assert values_in(mut c, "t", kafka.protocol.READ_COMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadCommitted)? == want
     }
 }
 
@@ -373,6 +371,6 @@ test "memory faults: a transactional produce whose reply is lost is written once
         // One record batch and one commit marker.
         assert MemoryControl.batch_count("t", 0) == 2
         let want: Vec<str> = ["a", "b"]
-        assert values_in(mut c, "t", kafka.protocol.READ_COMMITTED)? == want
+        assert values_in(mut c, "t", Isolation.ReadCommitted)? == want
     }
 }

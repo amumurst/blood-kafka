@@ -36,13 +36,17 @@ pub fn Acks.code(a: Acks) -> i16 {
 /// retry after a lost response can write a batch twice; use a `Producer` to avoid that.
 @derive(Copy)
 pub struct ProduceConfig {
+    /// `acks`.
     pub acks: Acks = .AllReplicas
+    /// `compression.type`.
     pub compression: kafka.records.Compression = .None
-    pub request_timeout_ms: i32 = 30_000
-    /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
+    /// How long the broker waits for the replicas `acks` asks for before it answers (the Produce
+    /// request's timeout; Java derives it from `request.timeout.ms`).
+    pub ack_timeout: std.time.Duration = std.time.seconds(25)
+    /// `delivery.timeout.ms`: how long a send keeps retrying a batch before giving up on it.
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
-    /// How long a send waits for the metadata of a topic the cluster doesn't list yet, such as one being
-    /// created (Java's `max.block.ms`).
+    /// `max.block.ms`: how long a send waits for the metadata of a topic the cluster doesn't list yet,
+    /// such as one being created.
     pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
@@ -75,13 +79,18 @@ pub fn Delivery.acks(d: Delivery) -> Acks {
 /// Settings for a `Producer`.
 @derive(Copy)
 pub struct ProducerConfig {
+    /// `acks` and `enable.idempotence` in one choice.
     pub delivery: Delivery = .Idempotent
+    /// `compression.type`.
     pub compression: kafka.records.Compression = .None
-    pub request_timeout_ms: i32 = 30_000
-    /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
+    /// How long the broker waits for the replicas `delivery` asks for before it answers (the Produce
+    /// request's timeout; Java derives it from `request.timeout.ms`). It must be shorter than the
+    /// client's `request_timeout`, or the client gives up on a reply the broker is still allowed to send.
+    pub ack_timeout: std.time.Duration = std.time.seconds(25)
+    /// `delivery.timeout.ms`: how long a send keeps retrying a batch before giving up on it.
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
-    /// How long a send waits for the metadata of a topic the cluster doesn't list yet, such as one being
-    /// created (Java's `max.block.ms`).
+    /// `max.block.ms`: how long a send waits for the metadata of a topic the cluster doesn't list yet,
+    /// such as one being created.
     pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
@@ -90,7 +99,7 @@ fn ProducerConfig.request(config: ProducerConfig) -> ProduceConfig {
     ProduceConfig {
         acks: config.delivery.acks(),
         compression: config.compression,
-        request_timeout_ms: config.request_timeout_ms,
+        ack_timeout: config.ack_timeout,
         delivery_timeout: config.delivery_timeout,
         max_block: config.max_block,
     }
@@ -249,17 +258,13 @@ fn instant_after(start: u64, d: std.time.Duration) -> u64 {
     if std.u64.MAX - start < ns { std.u64.MAX } else { start + ns }
 }
 
-/// `d` in nanoseconds, 0 if negative.
-fn duration_ns(d: std.time.Duration) -> u64 {
-    if d.ns <= 0 { 0 } else { d.ns.to_u64() }
-}
-
-/// How long to wait before retry number `attempt` (from 1): `retry_backoff_ms`, doubled for each retry
+/// How long to wait before retry number `attempt` (from 1): `retry_backoff`, doubled for each retry
 /// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
 /// don't retry in step. The same formula as the Java client (KIP-580).
 fn Client.retry_backoff_ns(c: Client, attempt: u32) -> u64 needs { std.sys.Random } {
     let cap = duration_ns(c.config.retry_backoff_max)
-    let base = if c.config.retry_backoff_ms > cap / 1_000_000 { cap } else { c.config.retry_backoff_ms * 1_000_000 }
+    let first = duration_ns(c.config.retry_backoff)
+    let base = if first > cap { cap } else { first }
     let term = base
     for _ in 1..attempt.to_u64() {
         if term >= cap / 2 {
@@ -592,7 +597,7 @@ fn Client.produce_to(
     if mine.is_empty() {
         return
     }
-    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: config.request_timeout_ms, topics }
+    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: config.acks.code(), timeout_ms: wire_ms(config.ack_timeout), topics }
     if config.acks == .FireAndForget {
         let sent = try c.send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }
         match move sent {
@@ -730,7 +735,10 @@ pub struct Producer {
     priv sequences: Map<str, i32>
 }
 
-pub fn Producer.new(config: ProducerConfig) -> Producer {
+/// A producer for the cluster `c` talks to. Fails if `config.ack_timeout` isn't shorter than the
+/// client's `request_timeout`: the client would give up on replies the broker may still send.
+pub fn Producer.new(c: Client, config: ProducerConfig) -> Producer fails { ClientError } {
+    check_ack_timeout(c, config.ack_timeout)?
     Producer { config, identity: ProducerIdentity { producer_id: -1, epoch: -1 }, sequences: Map.new() }
 }
 
@@ -841,6 +849,13 @@ fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, s
             fail ClientError.Broker { context: "init producer id", error: err, message: .None }
         }
         attempt += 1
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
+    }
+}
+
+/// Fails unless `ack_timeout` is shorter than the client's `request_timeout`.
+priv fn check_ack_timeout(c: Client, ack_timeout: std.time.Duration) fails { ClientError } {
+    if !shorter(ack_timeout, c.config.request_timeout) {
+        fail config_error("The producer's ack_timeout (${show_duration(ack_timeout)}) must be shorter than the client's request_timeout (${show_duration(c.config.request_timeout)}), or the client gives up on replies the broker may still send.")
     }
 }

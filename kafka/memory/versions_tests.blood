@@ -36,7 +36,7 @@ test "memory: a Kafka 2.1 broker gets ApiVersions again in v2, then the oldest v
         assert meta.len() == 3
         assert meta[1].offset == 1
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
         defer g.close(mut c)
         let l = g.poll(mut c)?
         let n = l.len()
@@ -110,7 +110,7 @@ test "memory: an API the broker doesn't offer fails where it is first needed" {
         let c = memory_client()?
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
-        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
         defer g.close(mut c)
         let polled = try g.poll(mut c)
         let message = match move polled {
@@ -133,7 +133,7 @@ test "memory: a static member needs a broker that knows group instance ids" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let g = GroupConsumer.new(GroupConfig { group_id: "g", group_instance_id: .Some("i-1") }, ConsumerConfig {}, ["t"])
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "i-1" } }, ConsumerConfig {}, ["t"])?
         defer g.close(mut c)
         let polled = try g.poll(mut c)
         let message = match move polled {
@@ -154,10 +154,10 @@ test "memory: admin against a Kafka 2.1 broker, where only broker defaults need 
         let c = memory_client()?
         defer c.close()
         // validate_only is in CreateTopics v3 already: nothing is created, so creating it next still works.
-        c.validate_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
-        c.create_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
+        c.create_topics([NewTopic { name: "v", partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10), .Validate)?
+        c.create_topics([NewTopic { name: "v", partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
         assert MemoryControl.version_used(kafka.protocol.CREATE_TOPICS.key) == 3
-        let defaults = try c.create_topics([NewTopic { name: "d" }], 10_000)
+        let defaults = try c.create_topics([NewTopic { name: "d" }], std.time.seconds(10))
         let message = match move defaults {
             .Ok(_) => ""
             .Err(e) => unsupported_message(e)
@@ -165,7 +165,7 @@ test "memory: admin against a Kafka 2.1 broker, where only broker defaults need 
         assert message == "creating a topic with the broker's default partitions or replication factor needs CreateTopics versions 4 to 7, but the broker offers 0 to 3"
         assert MemoryControl.requests(kafka.protocol.CREATE_TOPICS.key) == 2
         let names: Vec<str> = ["v"]
-        c.delete_topics(names, 10_000)?
+        c.delete_topics(names, std.time.seconds(10))?
         assert MemoryControl.version_used(kafka.protocol.DELETE_TOPICS.key) == 3
     }
 }
@@ -205,16 +205,16 @@ fn not_newest(ranges: [kafka.protocol.ApiVersionRange], required: [kafka.protoco
 fn scenario_everyday_client_work(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "b")])?
     check(meta.len() == 2, "one result per produced record")?
-    let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+    let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
     defer g.close(mut c)
     let l = g.poll(mut c)?
     let n = l.len()
     check(g.commit(mut c, l.done())? == .Committed, "the group committed what it read")?
     check(n == 2, "the group read both records")?
     scenario_committed_records_become_visible_together_aborted(mut c)?
-    c.create_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
+    c.create_topics([NewTopic { name: "v", partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
     let names: Vec<str> = ["v"]
-    c.delete_topics(names, 10_000)?
+    c.delete_topics(names, std.time.seconds(10))?
 }
 
 /// The APIs `scenario_everyday_client_work` must have used.

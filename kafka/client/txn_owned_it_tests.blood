@@ -110,7 +110,7 @@ fn scenario_owned_transactions_hand_the_producer_back(mut c: Client) needs { Net
     let seen = owned_loop(mut c, p, m)
     let want: Vec<str> = ["committed", "aborted", "committed"]
     check(seen == want, "the loop saw commit, abort, commit")?
-    let visible = txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?
+    let visible = txn_values(mut c, Isolation.ReadCommitted, m)?
     let committed: Vec<str> = ["$m-0", "$m-2"]
     check(visible == committed, "read_committed sees the committed transactions only")?
 }
@@ -137,5 +137,5 @@ fn scenario_a_fenced_owned_transaction_takes_the(mut c: Client) needs { Network,
     let m = "owned-fence-${std.sys.Clock.now()}"
     let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "blood-it-$m" })?
     check(fenced_outcome(mut c, p, m) == "fenced", "the owned transaction ended fenced")?
-    check(txn_values(mut c, kafka.protocol.READ_COMMITTED, m)?.is_empty(), "nothing of the fenced transaction visible")?
+    check(txn_values(mut c, Isolation.ReadCommitted, m)?.is_empty(), "nothing of the fenced transaction visible")?
 }

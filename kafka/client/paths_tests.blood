@@ -34,7 +34,7 @@ test "paths: a produce refused with NOT_LEADER_OR_FOLLOWER refreshes metadata an
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         let lookups = MemoryControl.requests(kafka.protocol.METADATA.key)
         MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
         let meta = p.send(mut c, [memory_record(0, "a")])?
@@ -51,7 +51,7 @@ test "paths: REQUEST_TIMED_OUT on produce is retried, and the idempotent retry k
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         MemoryControl.error_next(kafka.protocol.PRODUCE.key, .RequestTimedOut)
         let first = p.send(mut c, [memory_record(0, "a")])?
         // A later send carries on from the retried batch's sequence: a gap would be refused.
@@ -68,7 +68,7 @@ test "paths: DUPLICATE_SEQUENCE_NUMBER on produce counts as written, with the of
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         MemoryControl.error_next(kafka.protocol.PRODUCE.key, .DuplicateSequenceNumber)
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == -1
@@ -98,7 +98,7 @@ test "paths: CONCURRENT_TRANSACTIONS on the idempotent InitProducerId is retried
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         MemoryControl.error_next(kafka.protocol.INIT_PRODUCER_ID.key, .ConcurrentTransactions)
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == 0
@@ -226,7 +226,7 @@ test "paths: a position past the end is OFFSET_OUT_OF_RANGE and resets to the ea
         let c = memory_client()?
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
-        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Earliest })
+        let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Earliest })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         let reset = cons.poll(mut c)?
         assert reset.is_empty()
@@ -243,7 +243,7 @@ test "paths: OFFSET_OUT_OF_RANGE with reset Latest skips to the end" {
         let c = memory_client()?
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
-        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Latest })
+        let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Latest })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         // The first poll finds the position out of range, the second resolves the end.
         assert cons.poll(mut c)?.is_empty()
@@ -261,7 +261,7 @@ test "paths: OFFSET_OUT_OF_RANGE with reset Fail fails the poll, naming the posi
         let c = memory_client()?
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
-        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Fail })
+        let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Fail })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         let r = try cons.poll(mut c)
         let refused = r is .Err(ClientError.Broker { error, message: .Some(m), .. }) && error.code == kafka.protocol.OFFSET_OUT_OF_RANGE && m.contains("100")
@@ -276,7 +276,7 @@ test "paths: a paused partition keeps its position and isn't fetched until resum
         let c = memory_client()?
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "x")])?
-        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0 })
+        let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0) })
         cons.assign(mut c, "t", .None, .Earliest)?
         cons.pause("t", 1)
         let only_first: Vec<str> = ["a"]
@@ -299,7 +299,7 @@ test "paths: GroupConsumer.tick heartbeats only when one is due and reports a re
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let fresh = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        let fresh = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
         let before_join = try fresh.tick(mut c)
         let _ = fresh.close(mut c)
         assert before_join is .Ok(Membership.Rebalancing)

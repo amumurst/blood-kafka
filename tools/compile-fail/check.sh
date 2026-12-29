@@ -1,35 +1,47 @@
 #!/bin/sh
-# A compile-fail test. `sealed/` writes fields that `kafka` seals; `blood check` must refuse each of its
-# functions with `sealed_field_write`. Blood path dependencies must be workspace members, and these
-# can't sit in the real workspace without breaking it, so this builds a throwaway workspace from a copy.
+# Compile-fail tests. Each folder holds code that must not compile, one `pub fn` per case, and the
+# refusal `blood check` must give for it:
+#   sealed/   writes fields that `kafka` seals                 -> sealed_field_write
+#   refined/  writes counts that `kafka` refines to be positive -> contract_violation_static
+# Blood path dependencies must be workspace members, and these can't sit in the real workspace without
+# breaking it, so each case builds a throwaway workspace from a copy.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here="$root/tools/compile-fail"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cp -R "$root/kafka" "$work/kafka"
-cp -R "$here/sealed" "$work/sealed"
-cat > "$work/workspace.blood" <<'WS'
+fail=0
+run_case() {
+    name=$1
+    code=$2
+    work=$(mktemp -d)
+    cp -R "$root/kafka" "$work/kafka"
+    cp -R "$here/$name" "$work/$name"
+    cat > "$work/workspace.blood" <<WS
 Workspace {
-    members: ["kafka", "sealed"]
+    members: ["kafka", "$name"]
     grants: [Grant { via: ["tls.io", "tls"], caps: [.Fs] }]
 }
 WS
-(cd "$work" && blood pkg lock >/dev/null)
-if out=$(cd "$work" && blood check 2>&1); then
-    echo "compile-fail: blood check accepted code that writes sealed fields" >&2
-    exit 1
-fi
-expected=$(grep -c '^pub fn ' "$here/sealed/sealed.blood")
-missing=0
-for f in $(sed -n 's/^pub fn \([a-z_]*\).*/\1/p' "$here/sealed/sealed.blood"); do
-    if ! printf '%s\n' "$out" | grep -q "rejected sealed_field_write: .*(sealed\.$f)"; then
-        echo "compile-fail: sealed.$f was not refused with sealed_field_write" >&2
-        missing=1
+    (cd "$work" && blood pkg lock >/dev/null)
+    if out=$(cd "$work" && blood check 2>&1); then
+        echo "compile-fail: blood check accepted $name/" >&2
+        rm -rf "$work"
+        return 1
     fi
-done
-if [ "$missing" -ne 0 ]; then
-    printf '%s\n' "$out" >&2
-    exit 1
-fi
-echo "compile-fail: all $expected sealed-field writes refused"
+    rm -rf "$work"
+    expected=$(grep -c '^pub fn ' "$here/$name/$name.blood")
+    missing=0
+    for f in $(sed -n 's/^pub fn \([a-z_]*\).*/\1/p' "$here/$name/$name.blood"); do
+        if ! printf '%s\n' "$out" | grep -q "rejected $code.*($name\.$f)"; then
+            echo "compile-fail: $name.$f was not refused with $code" >&2
+            missing=1
+        fi
+    done
+    if [ "$missing" -ne 0 ]; then
+        printf '%s\n' "$out" >&2
+        return 1
+    fi
+    echo "compile-fail: all $expected $name cases refused with $code"
+}
+run_case sealed sealed_field_write || fail=1
+run_case refined contract_violation_static || fail=1
+exit $fail

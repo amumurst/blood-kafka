@@ -1,0 +1,23 @@
+/// Code that must not compile: each function writes a count `kafka` refines to be positive.
+/// `tools/compile-fail/check.sh` expects `blood check` to refuse every one of them.
+namespace refined
+
+/// A topic with no partitions can't hold a record.
+pub fn zero_partitions() -> kafka.NewTopic {
+    kafka.NewTopic { name: "t", partitions: .Count(0) }
+}
+
+/// A partition with no replicas has nowhere to live.
+pub fn zero_replicas() -> kafka.NewTopic {
+    kafka.NewTopic { name: "t", replication: .Factor(0) }
+}
+
+/// A lease that may hold no records would never make progress.
+pub fn zero_poll_records() -> kafka.GroupConfig {
+    kafka.GroupConfig { group_id: "g", max_poll_records: 0 }
+}
+
+/// A fetch that may return no bytes returns nothing.
+pub fn zero_fetch_bytes() -> kafka.ConsumerConfig {
+    kafka.ConsumerConfig { max_bytes: 0 }
+}

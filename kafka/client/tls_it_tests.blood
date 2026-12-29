@@ -4,7 +4,7 @@ namespace kafka
 // KAFKA_IT_TLS_CA=<dir>/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test --tag tls
 
 struct TlsTarget {
-    bootstrap: Vec<BrokerAddress>
+    bootstrap: str
     ca: Vec<u8>
 }
 
@@ -16,11 +16,11 @@ fn tls_target(port: u16) -> TlsTarget needs { std.sys.Env, std.sys.Fs } fails { 
     if first.is_empty() || ca.is_empty() {
         fail ClientError.Config { error: ConfigError { reason: "KAFKA_IT_TLS_BOOTSTRAP or the CA at $ca_path is unusable" } }
     }
-    TlsTarget { bootstrap: [BrokerAddress { host: first[0].host.clone(), port }], ca }
+    TlsTarget { bootstrap: "${first[0].host}:$port", ca }
 }
 
-fn tls_connect(move bootstrap: Vec<BrokerAddress>, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { Network, std.sys.Random } {
-    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", connect_timeout_ms: 5000, tls: .Some(TlsConfig { roots }), sasl })
+fn tls_connect(move bootstrap: str, move roots: tls.TrustStore, move sasl: Option<Sasl>) -> Result<Client, ClientError> needs { Network, std.sys.Random } {
+    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5), tls: .Some(TlsConfig { roots }), sasl })
 }
 
 /// The error a refused connection failed with; `.None` (after closing it) if it connected.
@@ -60,7 +60,7 @@ test "tls broker: produces and consumes over TLS" {
         let c = tls_connect(t.bootstrap, trust_from_pem(t.ca)?, .None)?
         defer c.close()
         let topic = "it-tls-${std.sys.Clock.now()}"
-        c.create_topics([NewTopic { name: topic.clone(), partitions: 1 }], 10_000, true)?
+        c.create_topics([NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
         // A large value spans several TLS records (16 KiB each).
         let big: Vec<u8> = Vec.filled(100_000, 0x61u8)
         let sent = c.produce(ProduceConfig {}, [ProducerRecord { topic: topic.clone(), value: .Some(big.clone()) }])?
@@ -88,7 +88,7 @@ test "tls broker: a certificate for another host name is refused" {
     provide { std.sys.Host, Network.Live } {
         let t = tls_target(9094)?
         // The certificate names `localhost`, not the address.
-        let e = refusal(tls_connect([BrokerAddress { host: "127.0.0.1", port: 9094 }], trust_from_pem(t.ca)?, .None))
+        let e = refusal(tls_connect("127.0.0.1:9094", trust_from_pem(t.ca)?, .None))
         std.test.assert_msg(e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
     }
 }
@@ -97,11 +97,11 @@ test "tls broker: a certificate for another host name is refused" {
 test "tls broker: SASL/PLAIN over TLS" {
     provide { std.sys.Host, Network.Live } {
         let t = tls_target(9095)?
-        let sasl: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: "alice-secret" })
+        let sasl: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: std.Redacted.new("alice-secret") })
         let c = tls_connect(t.bootstrap.clone(), trust_from_pem(t.ca)?, sasl)?
         defer c.close()
         assert c.broker_ids().len() >= 1
-        let wrong: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: "nope" })
+        let wrong: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: std.Redacted.new("nope") })
         let e = refusal(tls_connect(t.bootstrap, trust_from_pem(t.ca)?, wrong))
         std.test.assert_msg(e is .Some(ClientError.Auth { .. }), "an authentication error, not ${refused_with(e)}")
     }

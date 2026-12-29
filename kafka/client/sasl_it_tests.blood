@@ -5,9 +5,8 @@ namespace kafka
 
 fn sasl_client(password: str, use_sasl: bool) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
-    let bootstrap = parse_bootstrap(servers) ?? []
-    let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: password.clone() }) } else { .None }
-    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 })
+    let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: std.Redacted.new(password.clone()) }) } else { .None }
+    try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })
 }
 
 @tag("it", "sasl")
@@ -53,9 +52,8 @@ test "sasl broker: connecting without SASL is refused" {
 
 fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, ClientError> needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
-    let bootstrap = parse_bootstrap(servers) ?? []
-    let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: password.clone() })
-    try Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it", sasl, connect_timeout_ms: 3000 })
+    let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: std.Redacted.new(password.clone()) })
+    try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })
 }
 
 /// "connected" if the connection came up and lists the broker (closing it), else what went wrong.

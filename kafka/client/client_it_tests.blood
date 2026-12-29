@@ -31,8 +31,7 @@ fn it_txn_topic() -> str needs { std.sys.Env } {
 
 fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
     let servers = it_env("KAFKA_IT_BOOTSTRAP")?
-    let bootstrap = try { parse_bootstrap(servers)? } catch { e => fail ClientError.Config { error: e } }
-    let c = Client.connect(ClientConfig { bootstrap, client_id: "blood-kafka-it" })?
+    let c = Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" })?
     let made = try it_topics(mut c, it_names())
     if made is .Err(e) {
         c.close()
@@ -43,7 +42,7 @@ fn it_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { 
 
 /// Creates the topics in `t` unless they exist.
 fn it_topics(mut c: Client, t: ItTopics) needs { Network, std.sys.Random } fails { ClientError } {
-    c.create_topics([NewTopic { name: t.produce.clone(), partitions: 3 }, NewTopic { name: t.offsets.clone(), partitions: 1 }], 10_000, true)?
+    c.create_topics([NewTopic { name: t.produce.clone(), partitions: .Count(3) }, NewTopic { name: t.offsets.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
 }
 
 /// A memory broker client with the topics `it_client` makes, under their plain names.
@@ -130,7 +129,7 @@ fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) n
     ]
     let meta = c.produce(ProduceConfig { compression: .Zstd }, records)?
     let partition = meta[0].partition
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 200 })
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(200) })
     let parts: Vec<i32> = [partition]
     cons.assign(mut c, t.produce, .Some(parts), .Offset { offset: meta[0].offset })?
     let seen: Vec<str> = []
@@ -169,7 +168,7 @@ test "memory: Latest starts after existing records, Earliest at the log start" {
 fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let seed: Vec<ProducerRecord> = [ProducerRecord { topic: t.offsets.clone(), value: bytes("seed") }]
     let _ = c.produce(ProduceConfig {}, seed)?
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100 })
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, t.offsets, .Some(parts.clone()), .Latest)?
     let none = cons.poll(mut c)?
@@ -186,8 +185,8 @@ fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std
 
 /// The values in partition 0 of `topic`: polls until `want` arrived or 30 s passed, then once more so
 /// extra records show up too.
-fn read_all_values(mut c: Client, topic: str, isolation_level: i8, want: u64) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100, isolation_level })
+fn read_all_values(mut c: Client, topic: str, isolation: Isolation, want: u64) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100), isolation })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, topic, .Some(parts), .Earliest)?
     let values: Vec<str> = []
@@ -209,10 +208,10 @@ test "broker: read_committed hides aborted transactions, read_uncommitted shows 
         let c = it_client()?
         defer c.close()
         let topic = it_txn_topic()
-        let committed = read_all_values(mut c, topic, kafka.protocol.READ_COMMITTED, 3)?
+        let committed = read_all_values(mut c, topic, Isolation.ReadCommitted, 3)?
         let want: Vec<str> = ["c1", "c2", "c3"]
         assert committed == want
-        let all = read_all_values(mut c, topic, kafka.protocol.READ_UNCOMMITTED, 4)?
+        let all = read_all_values(mut c, topic, Isolation.ReadUncommitted, 4)?
         let want_all: Vec<str> = ["c1", "c2", "a1", "c3"]
         assert all == want_all
     }
@@ -239,7 +238,7 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
     let group = "it-group-${std.sys.Clock.now()}"
     let marker = "group-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics.clone())
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics.clone())?
     defer g.close(mut c)
     let first = g.poll(mut c)?
     let joined = first.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty() && !r.lost
@@ -300,7 +299,7 @@ fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { N
     let group = "it-lease-${std.sys.Clock.now()}"
     let marker = "lease-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1 }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics)?
     defer g.close(mut c)
     let joined = g.poll(mut c)?
     let _ = g.commit(mut c, joined.release())?
@@ -354,7 +353,7 @@ test "broker: shares a group with a Java consumer" {
         defer c.close()
         let t = it_names()
         let topics: Vec<str> = [t.produce.clone()]
-        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval_ms: 1000 }, ConsumerConfig { max_wait_ms: 200, reset: .Latest }, topics)
+        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1) }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics)?
         defer g.close(mut c)
         let start = std.sys.Clock.now()
         let last: str = ""
@@ -398,7 +397,7 @@ test "broker: an idempotent producer numbers its batches per partition" {
         let c = it_client()?
         defer c.close()
         let t = it_names()
-        let p = Producer.new(ProducerConfig {})
+        let p = Producer.new(c, ProducerConfig {})?
         let first = p.send(mut c, [
             ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i1") },
             ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i2") },
@@ -453,7 +452,7 @@ fn topic_config(name: str, value: str) -> kafka.protocol.TopicConfig {
 
 /// Every record in partition 0 of `topic`, from the start.
 fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Network, std.sys.Random } fails { ClientError } {
-    let cons = Consumer.new(ConsumerConfig { max_wait_ms: 100 })
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
     cons.assign(mut c, topic, .Some([0]), .Earliest)?
     let all: Vec<ConsumerRecord> = []
     let idle: u64 = 0
@@ -482,12 +481,12 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
             topic_config("min.compaction.lag.ms", "0"),
             topic_config("delete.retention.ms", "3600000"),
         ]
-        c.create_topics([NewTopic { name: topic.clone(), partitions: 1, configs }], 10_000, true)?
+        c.create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), configs }], std.time.seconds(10), .CreateIfMissing)?
         let names: Topic<str, str> = Topic { name: topic.clone() }
         let w = names.writer()
         // Separate batches, so compaction empties some of them and thins out another. The first is an
         // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
-        let idempotent = Producer.new(ProducerConfig {})
+        let idempotent = Producer.new(c, ProducerConfig {})?
         let _ = idempotent.send(mut c, [w.record("k1", "a")?])?
         let _ = c.produce(ProduceConfig {}, [w.record("k2", "b")?])?
         let _ = c.produce(ProduceConfig {}, [w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
@@ -502,7 +501,7 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
             if now.len() == 4 || std.sys.Clock.now() >= deadline {
                 break now
             }
-            std.sys.Clock.sleep(std.time.millis(1000))
+            std.sys.Clock.sleep(std.time.seconds(1))
         }
         let offsets: Vec<i64> = []
         for r in compacted {
@@ -515,7 +514,7 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
         assert batches.len() >= 1 && batches[0].base_offset == 0 && batches[0].records.is_empty()
 
         // A group reads the same, decodes the tombstone as a key without a value, and commits past the gaps.
-        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}" }, ConsumerConfig { max_wait_ms: 100 }, [topic.clone()])
+        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}" }, ConsumerConfig { max_wait: std.time.millis(100) }, [topic.clone()])?
         defer g.close(mut c)
         let seen: Vec<str> = []
         let group_deadline = deadline_in(30)

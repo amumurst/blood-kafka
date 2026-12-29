@@ -13,18 +13,61 @@
 ///   refused rather than committed over someone else's work.
 namespace kafka
 
+/// How a member is known to its group.
+pub enum GroupMembership {
+    /// The coordinator hands out a member id at each join; a restarted consumer is a new member, and
+    /// its partitions move when it leaves.
+    Dynamic
+    /// Static membership (`group.instance.id`): the member keeps its partitions across restarts within
+    /// the session timeout, and `close` doesn't leave the group. `instance_id` must not be empty, and
+    /// must be unique in the group. Needs Kafka 2.3 or newer; an older broker fails the join with
+    /// `ClientError.Unsupported`.
+    Static { instance_id: str }
+}
+
+/// The `group.instance.id` requests carry: the static instance id, or `.None` for a dynamic member.
+pub fn GroupMembership.instance_id(m: GroupMembership) -> Option<str> {
+    match m {
+        .Dynamic => .None
+        .Static { instance_id } => .Some(instance_id.clone())
+    }
+}
+
+/// Settings for a `GroupConsumer`. `GroupConsumer.new` checks them.
 pub struct GroupConfig {
+    /// `group.id`: must not be empty.
     pub group_id: str
-    /// Static membership (`group.instance.id`): the member keeps its partitions across restarts.
-    /// Needs Kafka 2.3 or newer; an older broker fails the join with `ClientError.Unsupported`.
-    pub group_instance_id: Option<str> = .None
-    pub session_timeout_ms: i32 = 45_000
-    /// How long the coordinator waits for members to rejoin, which bounds how long a lease can be held
-    /// once a rebalance starts.
-    pub rebalance_timeout_ms: i32 = 300_000
-    pub heartbeat_interval_ms: u64 = 3_000
-    /// The most records one lease holds; the rest wait in the consumer for the next `poll`.
-    pub max_poll_records: u64 = 500
+    /// `group.instance.id`, as a choice between a dynamic and a static member.
+    pub membership: GroupMembership = .Dynamic
+    /// `session.timeout.ms`: the coordinator removes a member it hasn't heard from for this long.
+    pub session_timeout: std.time.Duration = std.time.seconds(45)
+    /// `max.poll.interval.ms` (the JoinGroup rebalance timeout): how long the coordinator waits for
+    /// members to rejoin, which bounds how long a lease can be held once a rebalance starts.
+    pub rebalance_timeout: std.time.Duration = std.time.seconds(300)
+    /// `heartbeat.interval.ms`: how often the member heartbeats. Must be shorter than `session_timeout`
+    /// (Java recommends at most a third of it).
+    pub heartbeat_interval: std.time.Duration = std.time.seconds(3)
+    /// `max.poll.records`: the most records one lease holds; the rest wait in the consumer for the next
+    /// `poll`.
+    pub max_poll_records: RecordCount = MAX_POLL_RECORDS
+}
+
+/// Fails if `g` can't work: an empty group id or static instance id, or timings that contradict each
+/// other.
+priv fn check_group(g: GroupConfig) fails { ClientError } {
+    require_id(g.group_id, "GroupConfig.group_id")?
+    if g.membership is .Static { instance_id } {
+        require_id(instance_id, "The static member's instance_id")?
+    }
+    if g.heartbeat_interval.ns <= 0 {
+        fail config_error("GroupConfig.heartbeat_interval must be positive.")
+    }
+    if !shorter(g.heartbeat_interval, g.session_timeout) {
+        fail config_error("GroupConfig.heartbeat_interval (${show_duration(g.heartbeat_interval)}) must be shorter than session_timeout (${show_duration(g.session_timeout)}), or the coordinator removes the member between heartbeats.")
+    }
+    if g.rebalance_timeout.ns <= 0 {
+        fail config_error("GroupConfig.rebalance_timeout must be positive.")
+    }
 }
 
 /// What a heartbeat tells the caller about group membership.
@@ -127,8 +170,11 @@ pub linear struct GroupConsumer {
     priv uncommitted: bool = false
 }
 
-pub fn GroupConsumer.new(move group: GroupConfig, move config: ConsumerConfig, move topics: Vec<str>) -> GroupConsumer {
-    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.group_instance_id.clone(), interval_ns: group.heartbeat_interval_ms * 1_000_000 }
+/// A member of `group` for `topics`, not joined yet: the first `poll` joins. Fails if the group
+/// configuration can't work (see `GroupConfig`).
+pub fn GroupConsumer.new(move group: GroupConfig, move config: ConsumerConfig, move topics: Vec<str>) -> GroupConsumer fails { ClientError } {
+    check_group(group)?
+    let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval) }
     GroupConsumer { group, consumer: Consumer.new(config), topics, live }
 }
 
@@ -151,7 +197,7 @@ pub fn GroupConsumer.processed(g: GroupConsumer) -> Vec<PartitionOffset> {
 }
 
 /// Joins the group if needed, heartbeats when due, and lends out the next records. Returns an empty lease
-/// when nothing arrives within `max_wait_ms` (shortened to keep heartbeats on time). Call it more often
+/// when nothing arrives within `max_wait` (shortened to keep heartbeats on time). Call it more often
 /// than the session timeout, or keep the member alive with `tick` or `Lease.keep_alive`.
 pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Lease from { g } needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     g.settle()
@@ -314,7 +360,7 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
         group_id: g.group.group_id.clone(),
         generation_id: g.live.generation_id,
         member_id: g.live.member_id.clone(),
-        group_instance_id: g.group.group_instance_id.clone(),
+        group_instance_id: g.group.membership.instance_id(),
         topics,
     }
     let attempt: u32 = 0
@@ -349,7 +395,7 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
             fail ClientError.Broker { context: "commit offsets of ${g.group.group_id}", error: err, message: .None }
         }
         attempt += 1
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
     }
     g.uncommitted = false
     .Committed
@@ -430,7 +476,7 @@ fn Lease.finish(move l: Lease, count: u64) -> Processed {
 
 /// Heartbeats if one is due while the lease is out, so long processing doesn't cost the membership.
 /// Returns `.Rebalancing` once a rebalance has started: finish up and commit soon, within
-/// `rebalance_timeout_ms`. On failure the lease is still yours to finish.
+/// `rebalance_timeout`. On failure the lease is still yours to finish.
 pub fn Lease.keep_alive(mut l: Lease, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     l.live.beat(mut c)?
 }
@@ -525,7 +571,7 @@ fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {
 fn GroupConsumer.fetch_wait_ms(g: GroupConsumer) -> i32 needs { std.sys.Clock } {
     let since = std.sys.Clock.now() - g.live.last_heartbeat_ns
     let left_ms = if since >= g.live.interval_ns { 0 } else { (g.live.interval_ns - since) / 1_000_000 }
-    let configured = g.consumer.config.max_wait_ms.to_u64()
+    let configured = duration_ms(g.consumer.config.max_wait)
     std.num.min(configured, left_ms).to_i32()
 }
 
@@ -611,7 +657,7 @@ fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool
 
 /// LeaveGroup, unless this is a static member: those keep their partitions through restarts.
 fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if g.live.generation_id < 0 || g.group.group_instance_id.is_some() {
+    if g.live.generation_id < 0 || g.group.membership is .Static { .. } {
         return
     }
     let group_id = g.group.group_id.clone()
@@ -673,10 +719,10 @@ fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsume
         g.live.coordinator = c.find_coordinator(g.group.group_id)?
     }
     let api = A.api()
-    let feature: Option<kafka.protocol.Feature<A>> = if g.group.group_instance_id.is_some() { kafka.protocol.static_membership<A>() } else { .None }
+    let feature: Option<kafka.protocol.Feature<A>> = if g.group.membership is .Static { .. } { kafka.protocol.static_membership<A>() } else { .None }
     // The coordinator holds JoinGroup until every member has joined, up to the rebalance timeout.
-    let timeout_ms = if api.key == kafka.protocol.JOIN_GROUP.key { g.group.rebalance_timeout_ms.to_u64() + 5000 } else { c.config.request_timeout_ms }
-    let r = try c.call_from(g.live.coordinator, kafka.protocol.CallOptions { feature, timeout: .Some(std.time.millis(timeout_ms.to_i64())) }, encode)
+    let timeout = if api.key == kafka.protocol.JOIN_GROUP.key { std.time.nanos(duration_ns(g.group.rebalance_timeout) + 5_000_000_000) } else { c.config.request_timeout }
+    let r = try c.call_from(g.live.coordinator, kafka.protocol.CallOptions { feature, timeout: .Some(timeout) }, encode)
     match move r {
         .Ok(reply) => reply
         .Err(e) => {
@@ -704,7 +750,7 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
         }
         if join.error.is_some() {
             if g.retry_join(kafka.protocol.ErrorCode.encode(join.error)) {
-                std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64()))
+                std.sys.Clock.sleep(c.config.retry_backoff)
                 continue
             }
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(join.error) }, message: .None }
@@ -739,10 +785,10 @@ fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protoco
     let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
     let req = kafka.protocol.JoinGroupRequest {
         group_id: g.group.group_id.clone(),
-        session_timeout_ms: g.group.session_timeout_ms,
-        rebalance_timeout_ms: g.group.rebalance_timeout_ms,
+        session_timeout_ms: wire_ms(g.group.session_timeout),
+        rebalance_timeout_ms: wire_ms(g.group.rebalance_timeout),
         member_id: g.live.member_id.clone(),
-        group_instance_id: g.group.group_instance_id.clone(),
+        group_instance_id: g.group.membership.instance_id(),
         protocols,
     }
     let reply = g.call_coordinator(mut c) { h => kafka.protocol.encode_join_group_request(h, req) }?
@@ -756,7 +802,7 @@ fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments
         group_id: g.group.group_id.clone(),
         generation_id: g.live.generation_id,
         member_id: g.live.member_id.clone(),
-        group_instance_id: g.group.group_instance_id.clone(),
+        group_instance_id: g.group.membership.instance_id(),
         protocol_type: .Some("consumer"),
         protocol_name: .Some(RANGE),
         assignments,
@@ -852,7 +898,7 @@ fn GroupConsumer.fetch_committed(mut g: GroupConsumer, mut c: Client, fetch: [ka
             fail ClientError.Broker { context: "fetch committed offsets of ${g.group.group_id}", error: err, message: .None }
         }
         attempt += 1
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64() * attempt.to_i64()))
+        std.sys.Clock.sleep(std.time.nanos(duration_ns(c.config.retry_backoff) * attempt.to_u64()))
     }
 }
 
@@ -898,7 +944,7 @@ fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 need
         if !err.is_retriable() || attempt == 19 {
             fail ClientError.Broker { context: "find coordinator for $key", error: err, message: r.error_message.clone() }
         }
-        std.sys.Clock.sleep(std.time.millis(c.config.retry_backoff_ms.to_i64()))
+        std.sys.Clock.sleep(c.config.retry_backoff)
     }
     -1
 }

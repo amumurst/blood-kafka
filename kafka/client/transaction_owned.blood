@@ -39,7 +39,7 @@ pub linear enum TxnOutcome {
     /// Aborted: on request (`error` is `.None`), or because the commit failed (`error` says why).
     Aborted { producer: TransactionalProducer, error: Option<ClientError> }
     /// The transaction failed and the abort didn't get through either. The next `open` aborts it (or
-    /// the coordinator does, after `transaction_timeout_ms`).
+    /// the coordinator does, after `transaction_timeout`).
     Unfinished { producer: TransactionalProducer, error: ClientError }
     /// Another producer took over the transactional id. This one is gone; the coordinator has aborted
     /// the transaction.

@@ -37,7 +37,7 @@ fn deadline_in(seconds: u64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + seconds * 1_000_000_000
 }
 
-/// Waits a little after a poll that returned nothing. A broker already waits `max_wait_ms` for data;
+/// Waits a little after a poll that returned nothing. A broker already waits `max_wait` for data;
 /// the memory broker answers at once, and this sleep moves its test clock towards the deadline.
 fn pause_if_idle(got_nothing: bool) needs { std.sys.Clock } {
     if got_nothing {
@@ -60,8 +60,12 @@ fn text(v: Option<Vec<u8>>) -> str {
 
 /// A client of the memory broker (provide `Network.Memory`).
 fn memory_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
-    let bootstrap: Vec<BrokerAddress> = [BrokerAddress { host: MEMORY_HOST, port: MEMORY_PORT }]
-    Client.connect(ClientConfig { bootstrap, client_id: "memory-test" })?
+    Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test" })?
+}
+
+/// The memory broker's first node as a bootstrap list.
+fn memory_bootstrap() -> str {
+    "$MEMORY_HOST:$MEMORY_PORT"
 }
 
 /// A record for partition `partition` of topic `t`.
@@ -71,7 +75,7 @@ fn memory_record(partition: i32, value: str) -> ProducerRecord {
 
 /// A group consumer of topic `t` that has joined (generation 1) and handed back its first, empty lease.
 fn joined_consumer(mut c: Client, group_id: str) -> GroupConsumer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone() }, ConsumerConfig {}, ["t"])
+    let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone() }, ConsumerConfig {}, ["t"])?
     let first = try g.poll(mut c)
     match move first {
         .Ok(l) => {

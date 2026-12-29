@@ -32,13 +32,35 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 
 Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
 
+## Configuration
+
+Every setting is a typed field that names its Java equivalent in its doc comment. Durations are
+`std.time.Duration` (`std.time.seconds(30)`, not `30_000`), counts that must be positive are refined types
+(`max_poll_records: 0` doesn't compile), and choices are enums instead of sentinels (`Partitions.BrokerDefault`
+instead of `-1`, `Isolation.ReadCommitted` instead of `1`, `GroupMembership.Static { instance_id }` instead of an
+optional string). SASL passwords are `std.Redacted<str>`, so showing a configuration never prints them.
+
+```blood
+let c = Client.connect(ClientConfig { bootstrap: "h1:9092,h2:9092", client_id: "orders" })?
+// or, from KAFKA_BOOTSTRAP_SERVERS, KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_USERNAME, ...:
+let c = Client.connect(try { ClientConfig.from_env("KAFKA")? } catch { e => fail ClientError.Config { error: e } })?
+```
+
+`connect` parses the bootstrap list, and a bad one fails with `ClientError.Config`. Settings that contradict each
+other fail when the object is made, with a sentence saying why: a producer whose `ack_timeout` isn't shorter than
+the client's `request_timeout`, a group whose `heartbeat_interval` isn't shorter than its `session_timeout`, an
+empty `group_id`, `transactional_id` or static `instance_id`.
+
+`ConsumerConfig.reset` defaults to `.Earliest`, unlike Java's `latest`: a new group then reads what was written
+before it started instead of silently skipping it. Set `.Latest` for Java's behaviour.
+
 ## Producing
 
 `Producer.send` takes the records by value and returns where each landed, in order. When it can't write them all,
 the `SendError` hands back the ones it didn't write, so retrying them can't write anything twice:
 
 ```blood
-let p = Producer.new(ProducerConfig {})        // idempotent by default
+let p = Producer.new(c, ProducerConfig {})?    // idempotent by default
 let sent = try p.send(mut c, records)
 match move sent {
     .Ok(metadata) => log_offsets(metadata)
@@ -51,7 +73,7 @@ match move sent {
 ```
 
 Retriable failures (leader moves, timeouts, lost connections) are retried after a metadata refresh, waiting
-`retry_backoff_ms`, doubled after each retry up to `retry_backoff_max` and moved up or down by as much as a fifth at
+`retry_backoff`, doubled after each retry up to `retry_backoff_max` and moved up or down by as much as a fifth at
 random, as the Java client does. A batch is given up on once `delivery_timeout` has passed since the send began.
 A partition without a leader (an election) is waited for the same way, and a topic the cluster doesn't list yet
 for up to `max_block`. Records for other partitions go out meanwhile.
@@ -66,7 +88,8 @@ for up to `max_block`. Records for other partitions go out meanwhile.
 |---|---|---|
 | `ProducerConfig.delivery_timeout` | 120 s | `delivery.timeout.ms` |
 | `ProducerConfig.max_block` | 60 s | `max.block.ms` (the wait for metadata) |
-| `ClientConfig.retry_backoff_ms` | 100 ms | `retry.backoff.ms` |
+| `ProducerConfig.ack_timeout` | 25 s | the Produce request's timeout (Java uses `request.timeout.ms`); must be shorter than `ClientConfig.request_timeout` |
+| `ClientConfig.retry_backoff` | 100 ms | `retry.backoff.ms` |
 | `ClientConfig.retry_backoff_max` | 1 s | `retry.backoff.max.ms` |
 
 `ProduceConfig` and `TxnConfig` have the same `delivery_timeout` and `max_block`. Producing doesn't count retries,
@@ -80,7 +103,7 @@ the abort hides whatever part of it was written from read_committed consumers.
 consumer's buffer without copying, and the compiler checks how you use it:
 
 ```blood
-let g = GroupConsumer.new(GroupConfig { group_id: "orders" }, ConsumerConfig {}, ["orders"])
+let g = GroupConsumer.new(GroupConfig { group_id: "orders" }, ConsumerConfig {}, ["orders"])?
 defer g.close(mut c)                        // linear too: commits accepted progress and leaves, or it won't compile
 loop {
     let lease = g.poll(mut c)?
@@ -114,7 +137,7 @@ Other things to know:
   g.close(mut c)` doesn't lose finished work.
   `retry` hands progress back as undone, and its records are fetched again. For transactions, see below.
 - **Long-running batches:** call `lease.keep_alive(mut c)` to heartbeat while processing. It returns `.Rebalancing`
-  once the group starts moving: finish up and commit before `rebalance_timeout_ms`.
+  once the group starts moving: finish up and commit before `rebalance_timeout`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
   client.
 
@@ -675,7 +698,7 @@ Retries stop after `ClientConfig.retries`, except for producing, which retries u
 "Producing"). A few requests handle a code their own way first: a fetch resets an
 `OFFSET_OUT_OF_RANGE` position (per `OffsetReset`) and fails on `CORRUPT_MESSAGE` (fetching again returns the
 same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already written, a join retries
-`MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(exists_ok: true)` accepts `TOPIC_ALREADY_EXISTS`.
+`MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(.., .CreateIfMissing)` accepts `TOPIC_ALREADY_EXISTS`.
 
 ## Protocol versions
 
@@ -749,7 +772,7 @@ Left out on purpose:
   for this client yet.
 
 On older brokers, some features are missing:
-- Static membership (`GroupConfig.group_instance_id`) needs Kafka 2.3. Older brokers get a clear error, not a
+- Static membership (`GroupConfig.membership: .Static { instance_id }`) needs Kafka 2.3. Older brokers get a clear error, not a
   silent dynamic member.
 - CreateTopics with -1 partitions or replication factor needs Kafka 2.4.
 - Before Kafka 2.5, TxnOffsetCommit carries no generation, so a zombie group member's transactional commit is
@@ -821,7 +844,7 @@ same producer id, epoch and sequence is answered with its first offset and not w
 epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), and CreateTopics and DeleteTopics. See
 `kafka/memory/broker_tests.blood` and `kafka/memory/faults_tests.blood`.
 
-Admin requests get real answers, so `create_topics`, `validate_topics` and `delete_topics` work in tests:
+Admin requests get real answers, so `create_topics` (also with `.Validate`) and `delete_topics` work in tests:
 `TOPIC_ALREADY_EXISTS`, `INVALID_PARTITIONS`, `INVALID_REPLICATION_FACTOR` (one replica per node at
 most), `INVALID_TOPIC_EXCEPTION` for bad names, and `-1` for the defaults (one partition, one replica).
 Validating checks the same without creating anything. Deleting drops the records and the groups' committed

@@ -16,14 +16,47 @@ pub enum OffsetReset {
     Fail
 }
 
+/// Which records a consumer sees (`isolation.level`).
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    /// `read_uncommitted`: every record, including those of open and aborted transactions.
+    ReadUncommitted
+    /// `read_committed`: records of committed transactions and non-transactional ones, up to the last
+    /// stable offset.
+    ReadCommitted
+}
+
+/// The code Fetch and ListOffsets carry.
+priv fn Isolation.code(i: Isolation) -> i8 {
+    match i {
+        .ReadUncommitted => kafka.protocol.READ_UNCOMMITTED
+        .ReadCommitted => kafka.protocol.READ_COMMITTED
+    }
+}
+
+/// The defaults of `fetch.min.bytes`, `fetch.max.bytes`, `max.partition.fetch.bytes` and
+/// `max.poll.records`.
+const FETCH_MIN_BYTES: ByteCount = 1
+const FETCH_MAX_BYTES: ByteCount = 52_428_800
+const PARTITION_MAX_BYTES: ByteCount = 1_048_576
+const MAX_POLL_RECORDS: RecordCount = 500
+
 @derive(Copy)
 pub struct ConsumerConfig {
-    pub max_wait_ms: i32 = 500
-    pub min_bytes: i32 = 1
-    pub max_bytes: i32 = 52_428_800
-    pub partition_max_bytes: i32 = 1_048_576
-    /// `kafka.protocol.READ_COMMITTED` hides records from aborted and open transactions.
-    pub isolation_level: i8 = kafka.protocol.READ_UNCOMMITTED
+    /// `fetch.max.wait.ms`: how long a broker may hold a fetch while it has less than `min_bytes`.
+    pub max_wait: std.time.Duration = std.time.millis(500)
+    /// `fetch.min.bytes`: how much data a broker waits for before answering a fetch.
+    pub min_bytes: ByteCount = FETCH_MIN_BYTES
+    /// `fetch.max.bytes`: the most data one fetch response holds.
+    pub max_bytes: ByteCount = FETCH_MAX_BYTES
+    /// `max.partition.fetch.bytes`: the most data per partition in one fetch response.
+    pub partition_max_bytes: ByteCount = PARTITION_MAX_BYTES
+    /// `isolation.level`.
+    pub isolation: Isolation = .ReadUncommitted
+    /// `auto.offset.reset`: where to start when a position is outside the log, or a group has no
+    /// committed offset. The default is `.Earliest`, unlike Java's `latest`: a new group or a fresh
+    /// assignment then reads what was written before it started instead of silently skipping it,
+    /// which is the safer surprise. Set `.Latest` for Java's behaviour.
     pub reset: OffsetReset = .Earliest
 }
 
@@ -125,10 +158,10 @@ fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: b
 }
 
 /// Fetches once from every leader of an assigned, unpaused partition and returns the records, in offset
-/// order per partition. Returns an empty list when nothing new arrives within `max_wait_ms`.
+/// order per partition. Returns an empty list when nothing new arrives within `max_wait`.
 pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { Network, std.sys.Random } fails { ClientError } {
     let out: Vec<ConsumerRecord> = []
-    let wait = cons.config.max_wait_ms
+    let wait = wire_ms(cons.config.max_wait)
     cons.poll_into(mut c, wait, mut out)?
     out
 }
@@ -183,7 +216,7 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
             continue
         }
         let .Some(offset) = p.offset else { continue }
-        let fp = kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes }
+        let fp = kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes.to_i32() }
         let placed = for t in mut topics {
             if t.topic == p.topic {
                 t.partitions.push(fp)
@@ -202,9 +235,9 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
     }
     let req = kafka.protocol.FetchRequest {
         max_wait_ms,
-        min_bytes: cons.config.min_bytes,
-        max_bytes: cons.config.max_bytes,
-        isolation_level: cons.config.isolation_level,
+        min_bytes: cons.config.min_bytes.to_i32(),
+        max_bytes: cons.config.max_bytes.to_i32(),
+        isolation_level: cons.config.isolation.code(),
         topics,
     }
     let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
@@ -261,7 +294,7 @@ fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails
 fn Consumer.take_records(mut cons: Consumer, topic: str, p: kafka.protocol.FetchPartitionResponse, mut out: Vec<ConsumerRecord>) fails { ClientError } {
     let .Some(position) = cons.position(topic, p.partition) else { return }
     let batches = try { kafka.records.decode_batches(p.records)? } catch { e => fail ClientError.Records { error: e } }
-    let committed_only = cons.config.isolation_level == kafka.protocol.READ_COMMITTED
+    let committed_only = cons.config.isolation == .ReadCommitted
     let aborted = p.aborted_transactions.clone()
     aborted.sort_by { a, b => a.first_offset.cmp(b.first_offset) }
     let next_aborted: u64 = 0
@@ -345,7 +378,7 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
                 topics.push(kafka.protocol.ListOffsetsTopic { topic: p.topic.clone(), partitions: [lp] })
             }
         }
-        let isolation = cons.config.isolation_level
+        let isolation = cons.config.isolation.code()
         let reply = c.call(node) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
         let resp = try { kafka.protocol.decode_list_offsets_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)

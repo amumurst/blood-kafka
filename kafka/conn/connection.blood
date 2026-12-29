@@ -50,11 +50,15 @@ pub fn trust_from_pem(pem: [u8]) -> tls.TrustStore fails { ConfigError } {
     roots
 }
 
+/// How `Connection.open` connects; `Client` fills it from its `ClientConfig`.
 pub struct ConnectOptions {
+    /// `client.id`, sent in every request header.
     pub client_id: str
-    pub connect_timeout_ms: u64 = 10_000
-    /// How long `send` and `receive` wait for the socket by default.
-    pub request_timeout_ms: u64 = 30_000
+    /// `socket.connection.setup.timeout.ms`: the TCP connect and the TLS handshake.
+    pub connect_timeout: std.time.Duration = std.time.seconds(10)
+    /// `request.timeout.ms`: how long `send` and `receive` wait for the socket by default.
+    pub request_timeout: std.time.Duration = std.time.seconds(30)
+    /// `security.protocol=SSL` with its trust roots.
     pub tls: Option<TlsConfig> = .None
 }
 
@@ -157,7 +161,7 @@ fn prepare_socket(fd: std.os.Fd, raw_fd: i32) -> std.sys.Poller needs { std.sys.
 /// Resolves `host`, connects to the first address that accepts and, with `options.tls`, runs the
 /// TLS handshake, checking the broker's certificate against the trusted roots and `host`.
 pub fn Connection.open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
-    let fd = connect_socket(host, port, options.connect_timeout_ms)?
+    let fd = connect_socket(host, port, duration_ms(options.connect_timeout))?
     let raw_fd = fd.borrow().raw_fd()
     let prepared = try prepare_socket(fd, raw_fd)
     let poll = match move prepared {
@@ -170,7 +174,7 @@ pub fn Connection.open(host: str, port: u16, node_id: i32, options: ConnectOptio
     let io: Transport = match options.tls {
         .None => Transport.Plain { wire: tls.io.Wire.new(move fd) }
         .Some(cfg) => {
-            let r = try tls_handshake(mut poll, raw_fd, move fd, host, cfg, options.connect_timeout_ms)
+            let r = try tls_handshake(mut poll, raw_fd, move fd, host, cfg, duration_ms(options.connect_timeout))
             match move r {
                 .Ok(stream) => Transport.Tls { stream }
                 .Err(e) => {
@@ -185,7 +189,7 @@ pub fn Connection.open(host: str, port: u16, node_id: i32, options: ConnectOptio
         poll,
         rx: std.bytes.Bytes.with_capacity(65_536),
         next_correlation_id: 1,
-        timeout_ms: options.request_timeout_ms,
+        timeout_ms: duration_ms(options.request_timeout),
         raw_fd,
         client_id: options.client_id.clone(),
         host: host.clone(),

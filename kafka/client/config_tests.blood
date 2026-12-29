@@ -1,0 +1,104 @@
+namespace kafka
+
+// Configuration checks: environment variables, bootstrap lists, and settings that contradict each other.
+
+/// The reason of a configuration error, or "" if `r` isn't one.
+fn config_reason<T>(r: Result<T, ClientError>) -> str {
+    match r {
+        .Err(ClientError.Config { error }) => error.reason.clone()
+        .Ok(_) | .Err(_) => ""
+    }
+}
+
+test "config: from_env reads the bootstrap list, client id, timeouts and SASL credentials" {
+    let env = std.sys.EnvMap.from([
+        ("APP_BOOTSTRAP_SERVERS", "h1:9092,h2:9093"),
+        ("APP_CLIENT_ID", "orders"),
+        ("APP_REQUEST_TIMEOUT_MS", "1500"),
+        ("APP_SECURITY_PROTOCOL", "SASL_PLAINTEXT"),
+        ("APP_SASL_MECHANISM", "SCRAM-SHA-512"),
+        ("APP_SASL_USERNAME", "alice"),
+        ("APP_SASL_PASSWORD", "secret"),
+    ])?
+    provide { std.sys.Env.Fixed(env), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let config = ClientConfig.from_env("APP")?
+        assert config.bootstrap == "h1:9092,h2:9093"
+        assert config.client_id == "orders"
+        assert config.request_timeout.ns == 1_500_000_000
+        assert config.tls.is_none()
+        assert config.sasl is .Some(Sasl.Scram { mechanism: .Sha512, username, password }) && username == "alice" && password.eq_str("secret")
+    }
+}
+
+test "config: from_env names the variable that is missing or wrong" {
+    let empty = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(empty), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let r = try ClientConfig.from_env("APP")
+        assert r is .Err(ConfigError { reason }) && reason == "APP_BOOTSTRAP_SERVERS is not set."
+    }
+    let no_password = std.sys.EnvMap.from([("APP_BOOTSTRAP_SERVERS", "h:9092"), ("APP_SECURITY_PROTOCOL", "SASL_PLAINTEXT"), ("APP_SASL_USERNAME", "a")])?
+    provide { std.sys.Env.Fixed(no_password), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let r = try ClientConfig.from_env("APP")
+        assert r is .Err(ConfigError { reason }) && reason == "APP_SASL_PASSWORD is not set."
+    }
+    let bad = std.sys.EnvMap.from([("APP_BOOTSTRAP_SERVERS", "h:9092"), ("APP_SECURITY_PROTOCOL", "TLS")])?
+    provide { std.sys.Env.Fixed(bad), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let r = try ClientConfig.from_env("APP")
+        assert r is .Err(ConfigError { reason }) && reason.starts_with("APP_SECURITY_PROTOCOL is `TLS`")
+    }
+}
+
+test "config: a bad bootstrap list fails connect with a configuration error" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let r = try Client.connect(ClientConfig { bootstrap: "memory" })
+        let reason = match move r {
+            .Ok(c) => {
+                c.close()
+                ""
+            }
+            .Err(ClientError.Config { error }) => error.reason.clone()
+            .Err(_) => ""
+        }
+        assert reason == "Bootstrap server `memory` is not host:port."
+    }
+}
+
+test "config: a producer whose ack timeout isn't shorter than the request timeout is refused" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let c = memory_client()?
+        defer c.close()
+        let r = try Producer.new(c, ProducerConfig { ack_timeout: std.time.seconds(30) })
+        assert config_reason(r).starts_with("The producer's ack_timeout (30000 ms) must be shorter than the client's request_timeout (30000 ms)")
+        let txn = try TransactionalProducer.init(mut c, TxnConfig { transactional_id: " " })
+        let reason = match move txn {
+            .Ok(p) => {
+                let _ = p.close(mut c)
+                ""
+            }
+            .Err(ClientError.Config { error }) => error.reason.clone()
+            .Err(_) => ""
+        }
+        assert reason == "TxnConfig.transactional_id must not be empty."
+    }
+}
+
+test "config: a group consumer refuses an empty group id and contradictory timings" {
+    let empty = try GroupConsumer.new(GroupConfig { group_id: "" }, ConsumerConfig {}, ["t"])
+    assert closed_reason(empty) == "GroupConfig.group_id must not be empty."
+    let static_empty = try GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "" } }, ConsumerConfig {}, ["t"])
+    assert closed_reason(static_empty) == "The static member's instance_id must not be empty."
+    let slow = try GroupConsumer.new(GroupConfig { group_id: "g", heartbeat_interval: std.time.seconds(45) }, ConsumerConfig {}, ["t"])
+    assert closed_reason(slow).starts_with("GroupConfig.heartbeat_interval (45000 ms) must be shorter than session_timeout (45000 ms)")
+}
+
+/// The configuration error of a refused group consumer; "" if it was made.
+fn closed_reason(move r: Result<GroupConsumer, ClientError>) -> str {
+    match move r {
+        .Ok(g) => {
+            let GroupConsumer { .. } = g
+            ""
+        }
+        .Err(ClientError.Config { error }) => error.reason.clone()
+        .Err(_) => ""
+    }
+}

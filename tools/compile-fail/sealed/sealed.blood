@@ -13,7 +13,7 @@ pub fn rename_transactional_id(mut p: kafka.TransactionalProducer) {
 }
 
 pub fn stretch_transaction_timeout(mut p: kafka.TransactionalProducer) {
-    p.transaction_timeout_ms = 1
+    p.transaction_timeout = std.time.millis(1)
 }
 
 /// Seeking the inner consumer would skip the group's lease and offset bookkeeping.

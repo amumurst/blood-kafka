@@ -108,7 +108,7 @@ test "memory: committed offsets are read again while the coordinator loads, not 
         assert commit_first_and_leave(mut c)?
 
         MemoryControl.error_next(kafka.protocol.OFFSET_FETCH.key, .CoordinatorLoadInProgress)
-        let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
         defer next.close(mut c)
         let l = next.poll(mut c)?
         let values: Vec<str> = []
@@ -185,8 +185,8 @@ test "memory: a transaction the coordinator says to abort is aborted, and the pr
         assert failed is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 120 }, .. })
         assert after != .Fenced
         let want: Vec<str> = ["second"]
-        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "second")? == want
-        assert txn_values(mut c, kafka.protocol.READ_COMMITTED, "first")?.is_empty()
+        assert txn_values(mut c, Isolation.ReadCommitted, "second")? == want
+        assert txn_values(mut c, Isolation.ReadCommitted, "first")?.is_empty()
     }
 }
 

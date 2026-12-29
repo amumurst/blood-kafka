@@ -60,6 +60,8 @@ pub struct TopicInfo {
 /// because changing it later would apply only to connections opened afterwards.
 pub linear struct Client {
     priv config: ClientConfig
+    /// `config.bootstrap`, parsed.
+    priv bootstrap: Vec<BrokerAddress>
     priv conns: Vec<Link>
     priv brokers: Map<i32, BrokerAddress>
     priv topics: Map<str, TopicInfo>
@@ -80,7 +82,8 @@ fn decode_error(context: str, move e: kafka.wire.Error) -> ClientError {
 
 /// Connects to the first reachable bootstrap server and loads the broker list.
 pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Random } fails { ClientError } {
-    let c = Client { config, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: -1 }
+    let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
+    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: -1 }
     let empty: Vec<str> = []
     try { c.refresh_metadata(empty)? } catch {
         e => {
@@ -150,7 +153,7 @@ fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, 
 ///
 /// A connection that fails is dropped, so the next request to that broker reconnects.
 pub fn Client.call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
-    c.request(node, .None, c.config.request_timeout_ms, encode)?
+    c.request(node, .None, duration_ms(c.config.request_timeout), encode)?
 }
 
 /// `call` waiting up to `timeout_ms` for the response, for requests a broker may hold on purpose.
@@ -161,10 +164,7 @@ pub fn Client.call_within<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, t
 /// `call` with `opts`: a feature only newer versions of `A` can express (a broker without one fails
 /// with `Unsupported`, naming the feature), and how long to wait for the response.
 pub fn Client.call_from<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
-    let timeout_ms = match opts.timeout {
-        .Some(d) => (d.ns / 1_000_000).to_u64()
-        .None => c.config.request_timeout_ms
-    }
+    let timeout_ms = duration_ms(opts.timeout ?? c.config.request_timeout)
     c.request(node, opts.feature, timeout_ms, encode)?
 }
 
@@ -233,7 +233,7 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
         }
     }
     // No known broker answered: fall back to the bootstrap list.
-    for i in 0..c.config.bootstrap.len() {
+    for i in 0..c.bootstrap.len() {
         let r = try c.call_bootstrap(i, encode)
         match move r {
             .Ok(reply) => return reply
@@ -247,7 +247,7 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
 }
 
 fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
-    let addr = c.config.bootstrap[index]
+    let addr = c.bootstrap[index]
     let conn = c.open(addr.host, addr.port, -1)?
     let picked = try version_on<A>(conn, .None)
     let version = match move picked {
@@ -257,7 +257,7 @@ fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, e
             fail e
         }
     }
-    let result = try c.exchange_on(mut conn, version, c.config.request_timeout_ms, encode)
+    let result = try c.exchange_on(mut conn, version, duration_ms(c.config.request_timeout), encode)
     Network.close(conn)
     match move result {
         .Ok(reply) => reply
@@ -367,8 +367,8 @@ fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std
 fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
-        connect_timeout_ms: c.config.connect_timeout_ms,
-        request_timeout_ms: c.config.request_timeout_ms,
+        connect_timeout: c.config.connect_timeout,
+        request_timeout: c.config.request_timeout,
         tls: c.config.tls.clone(),
     }
     let conn = try { Network.open(host, port, node, options)? } catch { e => fail conn_error(move e) }
@@ -409,7 +409,7 @@ fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Rand
 }
 
 fn Client.ask_versions(mut c: Client, mut conn: Link, v: kafka.protocol.Version<kafka.protocol.ApiVersionsApi>) -> kafka.protocol.ApiVersionsResponse needs { Network } fails { ClientError } {
-    let reply = try { c.exchange_on(mut conn, v, c.config.request_timeout_ms) { h => kafka.protocol.encode_api_versions_request(h, "blood-kafka", "0.1.0") }? } catch {
+    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_api_versions_request(h, "blood-kafka", "0.1.0") }? } catch {
         ConnectionError.Closed => fail ClientError.Connection {
             error: .Protocol { reason: "${conn.host}:${conn.port} closed the connection during the first request; does the listener require SASL or TLS?" },
         }
@@ -426,7 +426,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
         .Scram { mechanism, .. } => mechanism.name()
     }
     let v = version_on<kafka.protocol.SaslHandshakeApi>(conn, .None)?
-    let reply = try { c.exchange_on(mut conn, v, c.config.request_timeout_ms) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
+    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
     let hs = try { kafka.protocol.decode_sasl_handshake_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("sasl handshake response", move e)
     }
@@ -440,14 +440,14 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
             token.push_byte(0)
             token.push_str(username)
             token.push_byte(0)
-            token.push_str(password)
+            token.push_str(password.expose())
             let _ = c.sasl_step(mut conn, token.view_of())?
         }
         .Scram { mechanism, username, password } => {
             let random = try { std.sys.Random.bytes(24)? } catch {
                 e => fail ClientError.Auth { reason: "no randomness for the SCRAM nonce: ${std.text.show(e)}" }
             }
-            let scram = ScramClient { mechanism, username: username.clone(), password: password.clone(), nonce: std.enc.base64_str(random, .Standard) }
+            let scram = ScramClient { mechanism, username: username.clone(), password: password.expose().to_owned(), nonce: std.enc.base64_str(random, .Standard) }
             let server_first = c.sasl_text(mut conn, std.bytes.of_str(scram.first_message()))?
             let last = try { scram.final_message(server_first)? } catch { e => fail ClientError.Auth { reason: e.reason } }
             let server_final = c.sasl_text(mut conn, std.bytes.of_str(last))?
@@ -459,7 +459,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
 /// One SaslAuthenticate round trip; the broker's reply bytes.
 fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
     let v = version_on<kafka.protocol.SaslAuthenticateApi>(conn, .None)?
-    let reply = try { c.exchange_on(mut conn, v, c.config.request_timeout_ms) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
+    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
     let r = try { kafka.protocol.decode_sasl_authenticate_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("sasl authenticate response", move e)
     }

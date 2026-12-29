@@ -1,14 +1,48 @@
 /// Topic administration. Requests go to the controller and are retried when it has moved.
 namespace kafka
 
+/// How many partitions a new topic gets.
+@derive(Copy, Eq)
+pub enum Partitions {
+    /// The broker's `num.partitions` (Kafka 2.4 or newer).
+    BrokerDefault
+    Count(PartitionCount)
+}
+
+/// How many replicas each partition of a new topic gets.
+@derive(Copy, Eq)
+pub enum Replication {
+    /// The broker's `default.replication.factor` (Kafka 2.4 or newer).
+    BrokerDefault
+    Factor(ReplicaCount)
+}
+
+/// A topic for `create_topics` (Java's `NewTopic`).
 pub struct NewTopic {
+    /// The topic name.
     pub name: str
-    /// -1 takes the broker's `num.partitions` (Kafka 2.4 or newer).
-    pub partitions: i32 = -1
-    /// -1 takes the broker's `default.replication.factor` (Kafka 2.4 or newer).
-    pub replication_factor: i16 = -1
-    /// Topic configs such as `cleanup.policy` or `retention.ms`.
+    /// `numPartitions`.
+    pub partitions: Partitions = .BrokerDefault
+    /// `replicationFactor`.
+    pub replication: Replication = .BrokerDefault
+    /// `configs`: topic configs such as `cleanup.policy` or `retention.ms`.
     pub configs: Vec<kafka.protocol.TopicConfig> = []
+}
+
+/// The wire's partition count, -1 for the broker's default.
+priv fn Partitions.wire(p: Partitions) -> i32 {
+    match p {
+        .BrokerDefault => -1
+        .Count(n) => n.to_i32()
+    }
+}
+
+/// The wire's replication factor, -1 for the broker's default.
+priv fn Replication.wire(r: Replication) -> i16 {
+    match r {
+        .BrokerDefault => -1
+        .Factor(n) => n.to_i16()
+    }
 }
 
 /// The controller's node id, loading metadata if it isn't known.
@@ -23,39 +57,34 @@ fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Random 
     c.controller
 }
 
-/// Creates topics, failing with the first topic's error. A topic that exists already fails with
-/// `TOPIC_ALREADY_EXISTS` unless `exists_ok`. `timeout_ms` is how long the controller may take.
-pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, exists_ok: bool = false) needs { Network, std.sys.Random } fails { ClientError } {
-    c.send_create_topics(topics, timeout_ms, .Create { exists_ok })?
-}
-
-/// Checks that `create_topics` would succeed, without creating anything: the controller validates names,
-/// partitions, replication factors and configs, and answers as if it had created them.
-pub fn Client.validate_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64) needs { Network, std.sys.Random } fails { ClientError } {
-    c.send_create_topics(topics, timeout_ms, .Validate)?
-}
-
-/// What a CreateTopics request is for. Validating has no `exists_ok`: an existing topic is the answer.
-@derive(Copy, Eq)
-enum CreateMode {
-    Create { exists_ok: bool }
+/// What `create_topics` does about each topic.
+@derive(Copy, Eq, Show)
+pub enum CreateMode {
+    /// Create it; one that exists already fails with `TOPIC_ALREADY_EXISTS`.
+    Create
+    /// Create it unless it exists already, which counts as success.
+    CreateIfMissing
+    /// Create nothing: the controller validates names, partitions, replication factors and configs,
+    /// and answers as if it had created them (Java's `validateOnly`). An existing topic is an error.
     Validate
 }
 
-fn Client.send_create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, mode: CreateMode) needs { Network, std.sys.Random } fails { ClientError } {
+/// Creates topics as `mode` says, failing with the first topic's error. `timeout` is how long the
+/// controller may take (Java's `CreateTopicsOptions.timeoutMs`).
+pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time.Duration, mode: CreateMode = .Create) needs { Network, std.sys.Random } fails { ClientError } {
     let creatable: Vec<kafka.protocol.CreatableTopic> = []
     for t in topics {
-        creatable.push(kafka.protocol.CreatableTopic { name: t.name.clone(), partitions: t.partitions, replication_factor: t.replication_factor, configs: t.configs.clone() })
+        creatable.push(kafka.protocol.CreatableTopic { name: t.name.clone(), partitions: t.partitions.wire(), replication_factor: t.replication.wire(), configs: t.configs.clone() })
     }
-    let request = kafka.protocol.CreateTopicsRequest { topics: creatable, timeout_ms: timeout_ms.to_i32(), validate_only: mode == .Validate }
-    let exists_ok = mode == .Create { exists_ok: true }
+    let request = kafka.protocol.CreateTopicsRequest { topics: creatable, timeout_ms: wire_ms(timeout), validate_only: mode == .Validate }
+    let exists_ok = mode == .CreateIfMissing
     let defaults = request.uses_broker_defaults()
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?
-        let wait = timeout_ms + c.config.request_timeout_ms
+        let wait = std.time.nanos(duration_ns(timeout) + duration_ns(c.config.request_timeout))
         let feature: Option<kafka.protocol.Feature<kafka.protocol.CreateTopicsApi>> = if defaults { .Some(kafka.protocol.CREATE_TOPICS_DEFAULTS) } else { .None }
-        let reply = c.call_from(node, kafka.protocol.CallOptions { feature, timeout: .Some(std.time.millis(wait.to_i64())) }) { h => kafka.protocol.encode_create_topics_request(h, request) }?
+        let reply = c.call_from(node, kafka.protocol.CallOptions { feature, timeout: .Some(wait) }) { h => kafka.protocol.encode_create_topics_request(h, request) }?
         let results = try { kafka.protocol.decode_create_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("create topics response", move e)
         }
@@ -75,13 +104,14 @@ fn Client.send_create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64,
     }
 }
 
-/// Deletes topics by name, failing with the first topic's error.
-pub fn Client.delete_topics(mut c: Client, names: [str], timeout_ms: u64) needs { Network, std.sys.Random } fails { ClientError } {
+/// Deletes topics by name, failing with the first topic's error. `timeout` is how long the controller
+/// may take (Java's `DeleteTopicsOptions.timeoutMs`).
+pub fn Client.delete_topics(mut c: Client, names: [str], timeout: std.time.Duration) needs { Network, std.sys.Random } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?
-        let wait = timeout_ms + c.config.request_timeout_ms
-        let reply = c.call_within(node, wait) { h => kafka.protocol.encode_delete_topics_request(h, names, timeout_ms.to_i32()) }?
+        let wait = duration_ms(timeout) + duration_ms(c.config.request_timeout)
+        let reply = c.call_within(node, wait) { h => kafka.protocol.encode_delete_topics_request(h, names, wire_ms(timeout)) }?
         let results = try { kafka.protocol.decode_delete_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("delete topics response", move e)
         }
