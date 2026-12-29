@@ -35,6 +35,7 @@ priv fn advice(e: kafka.ClientError) -> str {
 | `Auth { reason }` | SASL failed: the broker refused the mechanism or the credentials, the SCRAM server signature didn't check out, or the OAUTHBEARER `TokenSource` had no usable token | Check the mechanism, the user and the password |
 | `TokenRejected { status, scope, openid_configuration }` | SASL/OAUTHBEARER: the broker refused the token, with the fields of its JSON error (RFC 7628): `status` such as `invalid_token` (expired, malformed, wrong signature) or `insufficient_scope`, the `scope` it requires, and where the provider's `openid-configuration` is | Check what the `TokenSource` hands out: its expiry, audience and scope |
 | `RecordTooLarge { size, limit }` | A record is bigger than `max_request_size` as a batch of one, so it is never sent | Raise `ProducerConfig.max_request_size` (and the broker's `message.max.bytes`), or send smaller records |
+| `NoOffset { partitions }` | A group consumer with `ConsumerConfig.reset: .Fail` owns `partitions`, and the group has no committed offset for them (Java's `NoOffsetForPartitionException`). Every poll fails with it until they have a position | Give each one with `GroupConsumer.seek` or `seek_to`, or pick `.Earliest` or `.Latest` |
 
 `ClientError.is_retriable()` says whether retrying (after a metadata refresh) may succeed: connection failures,
 retriable broker codes and unknown topics are; the rest aren't.

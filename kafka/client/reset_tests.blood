@@ -1,0 +1,91 @@
+namespace kafka
+
+// `OffsetReset.Fail` for a group with no committed offset: Java's auto.offset.reset=none, which throws
+// NoOffsetForPartitionException from poll until the partitions are given a position.
+
+/// A group consumer of topic `t` in `group` that starts nowhere without a committed offset.
+fn failing_member(group: str) -> GroupConsumer fails { ClientError } {
+    let topics: Vec<str> = ["t"]
+    GroupConsumer.new(GroupConfig { group_id: group.clone(), topics, consumer: ConsumerConfig { max_wait: std.time.millis(0), reset: .Fail } })?
+}
+
+/// The partitions of a `NoOffset`, as `topic-partition`; `["other: ..."]` for any other error.
+fn unset_of(e: ClientError) -> Vec<str> {
+    match e {
+        .NoOffset { partitions } => ["${p.topic}-${p.partition}" for p in partitions]
+        _ => ["other: ${e.show()}"]
+    }
+}
+
+/// Polls `g` and returns why the poll failed; a lease that came back is handed back untouched.
+fn poll_failure(mut g: GroupConsumer) -> Option<ClientError> needs { Kafka } {
+    let polled = try g.poll()
+    match move polled {
+        .Ok(l) => {
+            let _ = g.accept(l.release())
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "memory: reset Fail fails a group consumer's poll with NoOffset for partitions without a committed offset, until a seek" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, [memory_record(0, "a"), memory_record(1, "b")])?
+            let g = failing_member("none")?
+            defer g.close()
+            let .Some(e) = poll_failure(mut g) else {
+                assert false
+                return
+            }
+            assert unset_of(e) == ["t-0", "t-1"]
+            assert e.show() == "no committed offset for t-0,t-1 and reset is Fail: seek to a position first"
+            assert !e.is_retriable()
+            // The member joined: it owns both partitions, and fails again until each has a position.
+            assert g.assignment().len() == 2
+            g.seek_to("t", 0, .Earliest)
+            assert unset_of(poll_failure(mut g) ?? ClientError.Auth { reason: "polled" }) == ["t-1"]
+            g.seek("t", 1, 0)
+            let l = g.poll()?
+            assert l.len() == 2
+            assert g.commit(l.done())? == .Committed
+        }
+    }
+}
+
+test "memory: reset Fail leaves partitions with a committed offset alone" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, [memory_record(0, "a")])?
+            provide { Kafka.Live(memory_config()) } {
+                let topics: Vec<str> = ["t"]
+                let earlier = GroupConsumer.new(GroupConfig { group_id: "some", topics, consumer: ConsumerConfig { max_wait: std.time.millis(0) } })?
+                defer earlier.close()
+                let l = earlier.poll()?
+                assert l.len() == 1
+                assert earlier.commit(l.done())? == .Committed
+            }
+            assert MemoryControl.committed("some", "t", 0) == 1 && MemoryControl.committed("some", "t", 1) == -1
+            let g = failing_member("some")?
+            defer g.close()
+            assert unset_of(poll_failure(mut g) ?? ClientError.Auth { reason: "polled" }) == ["t-1"]
+            assert (g.assignment().any { p => p.partition == 0 && p.offset == .Some(1) })
+        }
+    }
+}
+
+test "memory: reset Fail still fails a fetch out of range with OFFSET_OUT_OF_RANGE" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, [memory_record(0, "a")])?
+            let c = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Fail })
+            c.assign("t", .None, .Offset { offset: 5 })?
+            let polled = try c.poll()
+            assert polled is .Err(ClientError.Broker { error: .OffsetOutOfRange, .. })
+        }
+    }
+}

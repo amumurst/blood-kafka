@@ -31,6 +31,10 @@ pub enum ClientError {
     /// A record that can never be sent: as a batch of one it is `size` bytes, more than `limit`, the
     /// producer's `max_request_size`.
     RecordTooLarge { size: u64, limit: u64 }
+    /// A group has no committed offset for `partitions` and `ConsumerConfig.reset` is `.Fail` (Java's
+    /// `NoOffsetForPartitionException` under `auto.offset.reset=none`). Polls fail with it until each
+    /// partition is given a position with `seek` or `seek_to`.
+    NoOffset { partitions: Vec<TopicPartition> }
 }
 
 /// The failure in one sentence, for logs and operators.
@@ -53,6 +57,7 @@ pub fn ClientError.show(e: ClientError) -> str {
             "the broker refused the OAUTHBEARER token: $status$needs$config"
         }
         .RecordTooLarge { size, limit } => "a record of $size bytes (as a batch of one) is larger than the producer's max_request_size of $limit bytes"
+        .NoOffset { partitions } => "no committed offset for ${show_partitions(partitions)} and reset is Fail: seek to a position first"
     }
 }
 
@@ -62,7 +67,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
         .Connection { .. } => true
         .Broker { error, .. } => error.is_retriable()
         .UnknownTopic { .. } => true
-        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } | .TokenRejected { .. } | .RecordTooLarge { .. } => false
+        .Decode { .. } | .Records { .. } | .Config { .. } | .Unsupported { .. } | .Auth { .. } | .TokenRejected { .. } | .RecordTooLarge { .. } | .NoOffset { .. } => false
     }
 }
 

@@ -1134,6 +1134,9 @@ priv fn GroupConsumer.start_partitions(mut g: GroupConsumer, partitions: [kafka.
             let start: StartFrom = if offset >= 0 { .Offset { offset } } else { reset }
             let one: Vec<i32> = [p]
             g.consumer.assign(tp.topic, .Some(one), start)?
+            if offset < 0 && g.consumer.config.reset == .Fail {
+                mark_unset(mut g.consumer, tp.topic, p)
+            }
         }
     }
 }

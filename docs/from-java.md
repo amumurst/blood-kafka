@@ -55,7 +55,7 @@ and choices are enums.
 | `fetch.min.bytes`, `fetch.max.bytes` | `ConsumerConfig.min_bytes`, `max_bytes` | 1 byte, 50 MiB |
 | `max.partition.fetch.bytes` | `ConsumerConfig.partition_max_bytes` | 1 MiB |
 | `isolation.level` | `ConsumerConfig.isolation` | `.ReadUncommitted` (default), `.ReadCommitted` |
-| `auto.offset.reset` | `ConsumerConfig.reset` | `.Earliest` (the default here; Java's is `latest`), `.Latest`, `.Fail` |
+| `auto.offset.reset` | `ConsumerConfig.reset` | `.Earliest` (the default here; Java's is `latest`), `.Latest`, `.Fail` (`none`: `ClientError.NoOffset` for `NoOffsetForPartitionException`) |
 | `client.rack` | `ConsumerConfig.rack` | |
 | `seekToBeginning`, `seekToEnd`, `seek`, `offsetsForTimes` + `seek` | `StartFrom.Earliest`, `.Latest`, `.Offset { offset }`, `.Timestamp { at }` | with `assign` or `seek_to` |
 | `commitSync(offsets)` | `g.commit(lease.done())` | only processed records can be committed |

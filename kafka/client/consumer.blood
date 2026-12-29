@@ -23,8 +23,9 @@ pub enum OffsetReset {
     Earliest
     /// Move to the end of the log: only records written from now on (Java's `latest`).
     Latest
-    /// Fail the poll with `OFFSET_OUT_OF_RANGE` (Java's `none`). A group with no committed offset still
-    /// starts from the log start.
+    /// Fail the poll with `OFFSET_OUT_OF_RANGE` (Java's `none`), and a group consumer's poll with
+    /// `ClientError.NoOffset` for partitions the group has no committed offset for, until they are given
+    /// a position with `seek` or `seek_to`.
     Fail
 }
 
@@ -67,7 +68,7 @@ pub struct ConsumerConfig {
     /// `isolation.level`.
     pub isolation: Isolation = .ReadUncommitted
     /// `auto.offset.reset`: where to start when a position is outside the log, or a group has no
-    /// committed offset. The default is `.Earliest`, unlike Java's `latest`: a new group or a fresh
+    /// committed offset (`.Fail` fails the poll then, with `ClientError.NoOffset`). The default is `.Earliest`, unlike Java's `latest`: a new group or a fresh
     /// assignment then reads what was written before it started instead of silently skipping it,
     /// which is the safer surprise. Set `.Latest` for Java's behaviour.
     pub reset: OffsetReset = .Earliest
@@ -101,6 +102,9 @@ pub struct Position {
     pub paused: bool = false
     /// The follower the leader named to fetch from (`ConsumerConfig.rack`), while it holds.
     priv read_replica: Option<ReadReplica> = .None
+    /// The group has no committed offset for it and `reset` is `.Fail`: polls fail with
+    /// `ClientError.NoOffset` until a `seek` or `seek_to` gives it a position.
+    priv unset: bool = false
 }
 
 /// A follower a partition is fetched from instead of its leader, until `until` (a `Kafka.now` reading).
@@ -148,6 +152,16 @@ pub fn Consumer.assign(mut cons: Consumer, topic: str, partitions: Option<Vec<i3
     }
 }
 
+/// Marks an assigned partition as having no position: the group has no committed offset for it and
+/// `reset` is `.Fail`. Polls fail with `ClientError.NoOffset` until a seek.
+priv fn mark_unset(mut cons: Consumer, topic: str, partition: i32) {
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.unset = true
+        }
+    }
+}
+
 /// Stops consuming a partition and forgets its position.
 pub fn Consumer.unassign(mut cons: Consumer, topic: str, partition: i32) {
     cons.positions.retain { p => !(p.topic == topic && p.partition == partition) }
@@ -168,6 +182,7 @@ pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64
     for p in mut cons.positions {
         if p.topic == topic && p.partition == partition {
             p.offset = .Some(offset)
+            p.unset = false
         }
     }
 }
@@ -182,6 +197,7 @@ pub fn Consumer.seek_to(mut cons: Consumer, topic: str, partition: i32, start: S
                 .Earliest | .Latest | .Timestamp { .. } => .None
             }
             p.start = start
+            p.unset = false
         }
     }
 }
@@ -215,6 +231,10 @@ pub fn Consumer.poll(mut cons: Consumer) -> Vec<ConsumerRecord> needs { Kafka } 
 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
 priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Kafka } fails { ClientError } {
+    let unset = [TopicPartition { topic: p.topic.clone(), partition: p.partition } for p in cons.positions if p.unset]
+    if !unset.is_empty() {
+        fail ClientError.NoOffset { partitions: unset }
+    }
     let stale = cons.resolve_positions()?
     let now = Kafka.now()
     let brokers = Kafka.broker_ids()

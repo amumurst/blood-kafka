@@ -241,7 +241,7 @@ arrives within `max_wait`.
 | `ConsumerConfig.max_bytes` | 50 MiB | `fetch.max.bytes` |
 | `ConsumerConfig.partition_max_bytes` | 1 MiB | `max.partition.fetch.bytes` |
 | `ConsumerConfig.isolation` | `.ReadUncommitted` | `isolation.level`; `.ReadCommitted` filters out aborted transactions and stops at the last stable offset |
-| `ConsumerConfig.reset` | `.Earliest` | `auto.offset.reset` (Java defaults to `latest`); `.Fail` fails instead of resetting |
+| `ConsumerConfig.reset` | `.Earliest` | `auto.offset.reset` (Java defaults to `latest`); `.Fail` fails instead of resetting, and a group consumer's poll fails with `ClientError.NoOffset` for partitions the group has no committed offset for (Java's `none`) |
 | `ConsumerConfig.rack` | `""` | `client.rack` |
 
 An out-of-range position is reset as `reset` says; a `CORRUPT_MESSAGE` fails the poll (fetching again returns the same
