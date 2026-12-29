@@ -143,7 +143,7 @@ Sizes and counts are refined types, so `MaxMessageSize(0)` doesn't compile; a va
 (such as `retention.ms` of `-2`) comes back as `Other`. A `ConfigChange` is `.Set(config)`, `.Reset { name }` (the next
 level's value applies again), or `.Append(config)` / `.Subtract(config)` for list configs such as `cleanup.policy`
 (topics only). Each resource's changes go in one request and are made together or not at all; `alter_configs` fails
-with the first resource's error, such as `INVALID_CONFIG`. It needs Kafka 2.3 or newer; on an older broker it fails
+with the first resource's error, such as `INVALID_CONFIG` (Kafka 2.x says `INVALID_REQUEST` for a bad value). It needs Kafka 2.3 or newer; on an older broker it fails
 with `Unsupported`, naming the feature. `NewTopic.configs` still takes Kafka names and text.
 
 ## Adding partitions

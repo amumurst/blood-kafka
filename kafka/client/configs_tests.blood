@@ -102,10 +102,13 @@ fn scenario_topic_configs(topic: str) needs { Kafka, std.sys.Clock } fails { Cli
     check(topic_config_entry(topic, "retention.ms")?.source != .DynamicTopic, "a validated change changes nothing")?
     let bad: Vec<ConfigChange> = [.Set(Config.Other { name: "cleanup.policy", value: "shred" })]
     let refused = try alter_configs([ConfigChanges { resource: resource.clone(), changes: bad }])
-    if admin_code(refused) != .Some(kafka.protocol.ErrorCode.InvalidConfig) {
+    // Kafka 2.x answers INVALID_REQUEST (with the same message); 3.0 and later INVALID_CONFIG.
+    let code = admin_code(refused)
+    let invalid = code == .Some(kafka.protocol.ErrorCode.InvalidConfig) || code == .Some(kafka.protocol.ErrorCode.InvalidRequest)
+    if !invalid {
         if refused is .Err(e) { test_log("cleanup.policy=shred: ${e.show()}") } else { test_log("cleanup.policy=shred was accepted") }
     }
-    check(admin_code(refused) == .Some(kafka.protocol.ErrorCode.InvalidConfig), "an unknown cleanup policy is INVALID_CONFIG")?
+    check(invalid, "an unknown cleanup policy is INVALID_CONFIG (INVALID_REQUEST before Kafka 3)")?
     let names: Vec<str> = [topic.clone()]
     delete_topics(names, std.time.seconds(10))?
 }
