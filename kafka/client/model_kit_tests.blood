@@ -1,0 +1,20 @@
+namespace kafka
+
+// Helpers shared by the model tests (group_model_tests.blood, txn_model_tests.blood,
+// idempotent_model_tests.blood, two_members_tests.blood).
+
+/// Whether the trial passed; if not, shows why and the steps that ran, for the shrunk report.
+fn report_trial(mut t: std.Tape, move violation: Option<str>, log: [str]) -> bool {
+    let .Some(why) = violation else { return true }
+    t.show("violation", why)
+    t.show("steps", std.text.join(log.to_vec(), " | "))
+    false
+}
+
+/// On a failure, prints the whole report (the assertion message is cut short) and fails the test.
+fn check_model(proof: verify.Proof<()>) needs { std.test.Asserts } {
+    if proof is .Violated { detail, .. } {
+        test_log(detail)
+    }
+    proof.assert_ok()
+}

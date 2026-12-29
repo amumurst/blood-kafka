@@ -1,0 +1,430 @@
+namespace kafka
+
+// A model-based test of consume-transform-produce through `transaction_with`: each step polls the
+// input, maps a prefix of the lease to the output in a transaction that also commits the group's
+// offsets, and may abort on purpose, be fenced (the coordinator expiring the transaction, or a second
+// producer with the same transactional id), lose AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit
+// or EndTxn requests or their replies, get error codes on them, or hand over progress a later poll
+// superseded. After every step the group's committed offsets must have moved exactly when the
+// transaction committed; at the end, after a drain, a read_committed read of the output must hold
+// every input mapped exactly once.
+//
+// Each seed runs TXN_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: exactly"` runs longer.
+
+const TXN_MODEL_TRIALS: u64 = 40
+const TXN_MODEL_STEPS: u64 = 12
+const TXN_MODEL_PARTITIONS: i32 = 2
+const TXN_ID: str = "eos"
+/// Whether the model may reach the client bugs pinned in model_regressions_tests.blood. Set it once
+/// they are fixed.
+const TXN_MODEL_KNOWN_BUGS: bool = false
+
+@derive(Copy)
+struct TxnStep {
+    /// A fault scripted before the transaction (0: none).
+    fault: u64
+    /// What the body does: map and commit, abort on purpose, or get fenced while open.
+    body: u64
+    /// How much of the lease is processed: all, a prefix, or none.
+    finish: u64
+    k: u64
+    /// Input records produced before polling.
+    produce: u64
+    /// Hand over progress a second poll superseded.
+    stale: bool
+}
+
+fn draw_txn_step(mut t: std.Tape) -> TxnStep {
+    TxnStep { fault: t.pick(16), body: t.pick(8), finish: t.pick(4), k: t.pick(4), produce: t.pick(4), stale: t.pick(6) == 0 }
+}
+
+struct TxnModel {
+    /// The input values, by partition and offset.
+    inputs: Vec<Vec<str>>
+    /// The input offset the group must have committed, per partition.
+    committed: Vec<i64>
+    /// How many times each input was committed as processed: must end at exactly one.
+    times: Vec<Vec<u64>>
+    next_value: u64 = 0
+    /// Producers made so far (a fenced one is replaced).
+    producers: u64 = 1
+    /// EndTxn faults scripted and not fired yet, and the EndTxn requests counted when last updated.
+    end_txn_queue: u64 = 0
+    end_txn_seen: u64 = 0
+    log: Vec<str> = []
+    violation: Option<str> = .None
+}
+
+fn TxnModel.new() -> TxnModel {
+    let inputs: Vec<Vec<str>> = []
+    let committed: Vec<i64> = []
+    let times: Vec<Vec<u64>> = []
+    for _ in 0..TXN_MODEL_PARTITIONS.to_u64() {
+        inputs.push([])
+        committed.push(-1)
+        times.push([])
+    }
+    TxnModel { inputs, committed, times }
+}
+
+fn TxnModel.note(mut m: TxnModel, move line: str) {
+    m.log.push(line)
+}
+
+fn TxnModel.violate(mut m: TxnModel, move why: str) {
+    if m.violation.is_none() {
+        m.violation = .Some(why)
+    }
+}
+
+/// Produces `count` input records round-robin over the partitions, plain (not transactional).
+fn TxnModel.produce(mut m: TxnModel, count: u64) needs { Kafka } {
+    for _ in 0..count {
+        let p = (m.next_value % TXN_MODEL_PARTITIONS.to_u64()).to_i32()
+        let v = "in${m.next_value}"
+        m.next_value += 1
+        // Idempotent, so a lost Produce reply scripted for the transaction can't duplicate an input.
+        let sent = try send_records(ProducerConfig {}, [ProducerRecord { topic: "in", partition: .Some(p), value: bytes(v) }])
+        match move sent {
+            .Ok(meta) => {
+                let at = m.inputs[p.to_u64()].len().to_i64()
+                if meta[0].offset != at {
+                    m.violate("input $v landed at offset ${meta[0].offset}, expected $at")
+                }
+                m.inputs[p.to_u64()].push(v)
+                m.times[p.to_u64()].push(0)
+            }
+            .Err(e) => m.violate("producing input failed: ${e.show()}")
+        }
+    }
+}
+
+/// The output record for an input record: the same partition, its value prefixed.
+fn mapped(r: ConsumerRecord) -> ProducerRecord {
+    ProducerRecord { topic: "out", partition: .Some(r.partition), key: r.value.clone(), value: bytes("out-${text(r.value)}") }
+}
+
+/// Scripts the fault of a step on a transaction API.
+fn TxnModel.fault(mut m: TxnModel, f: u64) needs { MemoryControl } {
+    let add_partitions = kafka.protocol.ADD_PARTITIONS_TO_TXN.key
+    let add_offsets = kafka.protocol.ADD_OFFSETS_TO_TXN.key
+    let offsets = kafka.protocol.TXN_OFFSET_COMMIT.key
+    let end = kafka.protocol.END_TXN.key
+    // Each EndTxn request fires the first fault queued for it.
+    let fired = MemoryControl.requests(end) - m.end_txn_seen
+    m.end_txn_queue = if fired >= m.end_txn_queue { 0 } else { m.end_txn_queue - fired }
+    m.end_txn_seen = MemoryControl.requests(end)
+    let on_end_txn = f == 2 || f == 3 || f == 7 || f == 8
+    if on_end_txn && m.end_txn_queue > 0 && !TXN_MODEL_KNOWN_BUGS {
+        // A lost EndTxn reply may be queued ahead: a refused or unreachable retry of the commit
+        // reaches the known bug "a commit whose EndTxn reply was lost isn't reported aborted"
+        // (model_regressions_tests.blood). One EndTxn fault at a time stays clear of it.
+        return
+    }
+    if on_end_txn {
+        m.end_txn_queue += 1
+    }
+    match f {
+        1 => MemoryControl.drop_next(add_partitions)
+        2 => MemoryControl.drop_next(end)
+        3 => MemoryControl.drop_reply_next(end)
+        4 => MemoryControl.drop_next(offsets)
+        5 => MemoryControl.drop_reply_next(offsets)
+        6 => MemoryControl.drop_next(add_offsets)
+        7 => MemoryControl.error_next(end, .ConcurrentTransactions)
+        8 => MemoryControl.error_next(end, .InvalidTxnState)
+        9 => MemoryControl.error_next(offsets, .CoordinatorLoadInProgress)
+        10 => MemoryControl.error_next(offsets, .UnknownMemberId)
+        11 => MemoryControl.drop_reply_next(kafka.protocol.PRODUCE.key)
+        12 => MemoryControl.expire_transaction(TXN_ID)
+        _ => return
+    }
+    let names: Vec<str> = ["", "drop AddPartitions", "drop EndTxn", "drop EndTxn reply", "drop TxnOffsetCommit", "drop TxnOffsetCommit reply", "drop AddOffsets", "EndTxn CONCURRENT_TRANSACTIONS", "EndTxn INVALID_TXN_STATE", "TxnOffsetCommit COORDINATOR_LOAD_IN_PROGRESS", "TxnOffsetCommit UNKNOWN_MEMBER_ID", "drop Produce reply", "expire_transaction"]
+    m.note(names[f].clone())
+}
+
+/// The group's committed input offsets, as the broker holds them.
+fn committed_inputs() -> Vec<i64> needs { MemoryControl } {
+    let out: Vec<i64> = []
+    for p in 0..TXN_MODEL_PARTITIONS {
+        out.push(MemoryControl.committed(TXN_ID, "in", p))
+    }
+    out
+}
+
+/// One step: poll, map a prefix of the lease in a transaction with its offsets, check the outcome.
+fn TxnModel.step(mut m: TxnModel, mut p: TransactionalProducer, mut g: GroupConsumer, s: TxnStep) -> bool needs { Kafka, MemoryControl } {
+    m.produce(s.produce)
+    m.fault(s.fault)
+    let polled = try g.poll()
+    let lease = match move polled {
+        .Ok(l) => l
+        .Err(e) => {
+            m.note("poll failed: ${e.show()}")
+            return false
+        }
+    }
+    let n = lease.len()
+    let count = match s.finish {
+        0 | 1 => n
+        2 => if n == 0 { 0 } else { s.k % n + 1 }
+        _ => 0
+    }
+    let outs: Vec<ProducerRecord> = []
+    let processed: Vec<TopicPartition> = []
+    let offsets: Vec<i64> = []
+    for i in 0..count {
+        let r = lease.records[i]
+        outs.push(mapped(r))
+        processed.push(TopicPartition { topic: r.topic.clone(), partition: r.partition })
+        offsets.push(r.offset)
+    }
+    let done = if count == n { lease.done() } else if count == 0 { lease.release() } else { lease.done_through(count - 1) }
+    let before = committed_inputs()
+    let stale_lease: u64 = if s.stale { m.supersede(mut g) } else { 0 }
+    let behaviour = s.body % 4
+    let outcome = p.transaction_with(mut g, done) { p, t => try {
+        if behaviour == 1 {
+            let half: Vec<ProducerRecord> = []
+            for i in 0..(outs.len() / 2) {
+                half.push(outs[i].clone())
+            }
+            let _ = p.send(t, half)?
+            fail ClientError.Config { error: ConfigError { reason: "the body gave up" } }
+        }
+        let _ = p.send(t, outs)?
+        if behaviour == 2 {
+            MemoryControl.expire_transaction(TXN_ID)
+        }
+        if behaviour == 3 {
+            // A second instance with the same transactional id starts: it fences this one.
+            let other = TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })?
+            let _ = other.close()
+        }
+    } }
+    let committed = outcome is .Committed
+    let fenced = outcome is .Fenced { .. }
+    let shown = match outcome {
+        .Committed => "Committed"
+        .Aborted { reason } => "Aborted (${reason.show()})"
+        .Fenced { error } => "Fenced (${error.show()})"
+    }
+    let bodies: Vec<str> = ["map", "map half, then fail", "map, then expire_transaction", "map, then a second producer inits"]
+    let stale_note = if s.stale { ", superseded by a poll of $stale_lease" } else { "" }
+    m.note("poll $n, process $count$stale_note, ${bodies[behaviour]} -> $shown")
+    if s.stale && committed && count > 0 {
+        m.violate("a transaction with superseded progress committed")
+    }
+    if committed && behaviour == 1 {
+        m.violate("a transaction whose body failed committed")
+    }
+    // A transaction that wrote nothing has nothing for a fence to abort, so it may still commit.
+    if committed && behaviour > 1 && count > 0 {
+        m.violate("a transaction fenced while open committed")
+    }
+    let after = committed_inputs()
+    if committed {
+        for i in 0..processed.len() {
+            let part = processed[i].partition.to_u64()
+            let o = offsets[i]
+            if o + 1 > m.committed[part] {
+                m.committed[part] = o + 1
+            }
+            m.times[part][o.to_u64()] += 1
+            if m.times[part][o.to_u64()] > 1 {
+                m.violate("input p$part@$o (${m.inputs[part][o.to_u64()]}) was committed as processed twice")
+            }
+        }
+    } else if after != before {
+        m.violate("the transaction ended $shown, yet the group's offsets moved from $before to $after")
+    }
+    if after != m.committed {
+        m.violate("the group's offsets are $after, the model says ${m.committed}")
+    }
+    fenced
+}
+
+/// Polls again while `p` is out, so the progress is stale; hands the new lease back undone. Returns
+/// how many records the second lease held.
+fn TxnModel.supersede(mut m: TxnModel, mut g: GroupConsumer) -> u64 needs { Kafka } {
+    let again = try g.poll()
+    match move again {
+        .Ok(l2) => {
+            let n2 = l2.len()
+            let _ = g.retry(l2.release())
+            n2
+        }
+        .Err(e) => {
+            m.note("second poll failed: ${e.show()}")
+            0
+        }
+    }
+}
+
+/// Polls and maps everything until the group has committed all the input, replacing a fenced
+/// producer. Closes the producer.
+fn TxnModel.drain(mut m: TxnModel, move producer: TransactionalProducer, mut g: GroupConsumer) needs { Kafka, MemoryControl } {
+    loop (p: TransactionalProducer = producer, round: u64 = 0) {
+        if round > 0 && m.all_committed() {
+            m.note("drain: done after $round rounds")
+            let _ = p.close()
+            break
+        }
+        if round == 30 {
+            m.violate("drain: the input wasn't all committed after $round rounds: ${committed_inputs()}")
+            let _ = p.close()
+            break
+        }
+        let s = TxnStep { fault: 0, body: 0, finish: 0, k: 0, produce: 0, stale: false }
+        let fenced = m.step(mut p, mut g, s)
+        if !fenced {
+            continue(p, round + 1)
+        }
+        let _ = p.close()
+        let fresh = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+        match move fresh {
+            .Ok(np) => continue(np, round + 1)
+            .Err(e) => {
+                m.violate("drain: a new producer after a fence failed: ${e.show()}")
+                break
+            }
+        }
+    }
+}
+
+fn TxnModel.all_committed(m: TxnModel) -> bool needs { MemoryControl } {
+    for p in 0..TXN_MODEL_PARTITIONS {
+        if MemoryControl.committed(TXN_ID, "in", p) != m.inputs[p.to_u64()].len().to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads the output with read_committed and checks it holds every input mapped exactly once.
+fn TxnModel.check_output(mut m: TxnModel) needs { Kafka } {
+    let read = try committed_output()
+    let values = match move read {
+        .Ok(v) => v
+        .Err(e) => {
+            m.violate("reading the output failed: ${e.show()}")
+            return
+        }
+    }
+    let want: Vec<str> = []
+    for p in 0..m.inputs.len() {
+        for v in m.inputs[p] {
+            want.push("out-$v")
+        }
+    }
+    want.sort()
+    if values != want {
+        m.violate("read_committed output ${values} differs from each input mapped once ${want}")
+    }
+}
+
+/// Every value in the output's partitions, read_committed, sorted.
+fn committed_output() -> Vec<str> needs { Kafka } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted })
+    cons.assign("out", .Some([0, 1]), .Earliest)?
+    let found: Vec<str> = []
+    let idle: u64 = 0
+    while idle < 2 {
+        let got = cons.poll()?
+        if got.is_empty() {
+            idle += 1
+        }
+        for r in got {
+            found.push(text(r.value))
+        }
+    }
+    found.sort()
+    found
+}
+
+/// Runs `steps`, drains and checks the output. Never fails: what went wrong is in the model.
+fn run_txn_model(steps: [TxnStep]) -> TxnModel needs { Kafka, MemoryControl } {
+    let m = TxnModel.new()
+    m.produce(4)
+    let made = try GroupConsumer.new(GroupConfig { group_id: TXN_ID, topics: ["in"], consumer: ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted } })
+    let g = match move made {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            return m
+        }
+    }
+    let first = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+    let p = match move first {
+        .Ok(p) => p
+        .Err(e) => {
+            m.violate("TransactionalProducer.init failed: ${e.show()}")
+            let _ = g.close()
+            return m
+        }
+    }
+    let p = loop (p: TransactionalProducer = p, i: u64 = 0) {
+        if i == steps.len() || m.violation.is_some() {
+            break p
+        }
+        let fenced = m.step(mut p, mut g, steps[i])
+        if !fenced {
+            continue(p, i + 1)
+        }
+        let _ = p.close()
+        m.producers += 1
+        let fresh = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+        match move fresh {
+            .Ok(np) => continue(np, i + 1)
+            .Err(e) => {
+                m.note("init after a fence failed: ${e.show()}")
+                let again = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+                match move again {
+                    .Ok(np) => continue(np, i + 1)
+                    .Err(e2) => {
+                        m.violate("no producer after a fence: ${e2.show()}")
+                        return m.give_up(move g)
+                    }
+                }
+            }
+        }
+    }
+    if m.violation.is_none() {
+        m.drain(move p, mut g)
+    } else {
+        let _ = p.close()
+    }
+    let _ = g.close()
+    if m.violation.is_none() {
+        m.check_output()
+    }
+    m
+}
+
+fn TxnModel.give_up(move m: TxnModel, move g: GroupConsumer) -> TxnModel needs { Kafka } {
+    let _ = g.close()
+    m
+}
+
+fn txn_model_on_memory(steps: [TxnStep]) -> TxnModel needs { Network, MemoryControl, std.sys.Clock } {
+    MemoryControl.create_topic("in", TXN_MODEL_PARTITIONS)
+    MemoryControl.create_topic("out", TXN_MODEL_PARTITIONS)
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_txn_model(steps) } }
+    match move ran {
+        .Ok(m) => m
+        .Err(e) => {
+            let m = TxnModel.new()
+            m.violate("connecting failed: ${e.show()}")
+            m
+        }
+    }
+}
+
+test "model: exactly once, the output holds each committed input once and offsets move only with a commit" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 104_729 + 3, trials: TXN_MODEL_TRIALS, name: "exactly-once model" }) { mut t =>
+        let steps = t.vec<TxnStep>(TXN_MODEL_STEPS) { mut t => draw_txn_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { txn_model_on_memory(steps) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}

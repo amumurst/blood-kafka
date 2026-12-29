@@ -9,7 +9,7 @@ namespace kafka
 // Each seed runs GROUP_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: group"` runs a longer
 // campaign.
 
-const GROUP_MODEL_TRIALS: u64 = 25
+const GROUP_MODEL_TRIALS: u64 = 40
 const GROUP_MODEL_STEPS: u64 = 24
 const GROUP_MODEL_PARTITIONS: i32 = 3
 const GHOST: str = "zz-ghost"
@@ -548,22 +548,6 @@ fn group_model_on_memory(steps: [GroupStep]) -> GroupModel needs { Network, Memo
             m
         }
     }
-}
-
-/// Whether the trial passed; if not, shows why and the steps that ran, for the shrunk report.
-fn report_trial(mut t: std.Tape, move violation: Option<str>, log: [str]) -> bool {
-    let .Some(why) = violation else { return true }
-    t.show("violation", why)
-    t.show("steps", std.text.join(log.to_vec(), " | "))
-    false
-}
-
-/// On a failure, prints the whole report (the assertion message is cut short) and fails the test.
-fn check_model(proof: verify.Proof<()>) needs { std.test.Asserts } {
-    if proof is .Violated { detail, .. } {
-        test_log(detail)
-    }
-    proof.assert_ok()
 }
 
 test "model: group consumer commits only processed offsets, never backwards, and delivers everything" (seed: u64) {

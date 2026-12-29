@@ -39,3 +39,72 @@ test "model regression: a dropped SyncGroup after a join keeps the member id the
         }
     }
 }
+
+/// One consume-transform-produce round of the exactly-once regression: maps the lease from `in` to
+/// `out` in a transaction with its offsets.
+fn eos_round(mut p: TransactionalProducer, mut g: GroupConsumer) -> TxnOutcome needs { Kafka } fails { ClientError } {
+    let lease = g.poll()?
+    let outs: Vec<ProducerRecord> = []
+    for i in 0..lease.len() {
+        outs.push(ProducerRecord { topic: "out", partition: .Some(0), value: bytes("out-${text(lease.records[i].value)}") })
+    }
+    let done = lease.done()
+    p.transaction_with(mut g, done) { p, t => try {
+        let _ = p.send(t, outs)?
+    } }
+}
+
+/// Every value in partition 0 of `topic`, read_committed.
+fn committed_values(topic: str) -> Vec<str> needs { Kafka } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted })
+    cons.assign(topic, .Some([0]), .Earliest)?
+    let found: Vec<str> = []
+    let idle: u64 = 0
+    while idle < 2 {
+        let got = cons.poll()?
+        if got.is_empty() {
+            idle += 1
+        }
+        for r in got {
+            found.push(text(r.value))
+        }
+    }
+    found
+}
+
+/// Found by "model: exactly once ...": EndTxn(commit) is applied but its reply is lost, and the
+/// retries don't get through (dropped connections, or a coordinator answering them with an error).
+/// `TransactionalProducer.commit_txn` fails, and `finish_txn` then aborts and reports `Aborted`
+/// (transaction.blood, `finish_txn` and `abort_with`), although the coordinator already committed.
+/// `transaction_with` hands the progress back with `retry`, so the next poll delivers the input again
+/// and a second transaction writes it to the output a second time: exactly once is broken. A commit
+/// whose outcome is unknown must not be reported, or handed back, as aborted; the Java client refuses
+/// to abort after a commit timed out and makes the caller retry the commit.
+@tag("known-bug")
+test "model regression: a commit whose EndTxn reply was lost isn't reported aborted, so nothing is written twice" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("in", 1)
+        MemoryControl.create_topic("out", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, [ProducerRecord { topic: "in", partition: .Some(0), value: bytes("a") }])?
+            let g = GroupConsumer.new(GroupConfig { group_id: "eos", topics: ["in"], consumer: ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted } })?
+            defer g.close()
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "eos" })?
+            defer p.close()
+            let end_txn = kafka.protocol.END_TXN.key
+            MemoryControl.drop_reply_next(end_txn)
+            for _ in 0..5 {
+                MemoryControl.drop_next(end_txn)
+            }
+            let first = eos_round(mut p, mut g)?
+            let committed = MemoryControl.committed("eos", "in", 0)
+            let second = eos_round(mut p, mut g)?
+            let want: Vec<str> = ["out-a"]
+            // Today: [out-a, out-a], after `first` came back Aborted although `committed` is 1.
+            assert committed_values("out")? == want
+            assert committed == 1
+            assert !(first is .Aborted { .. })
+            assert second is .Committed
+        }
+    }
+}
