@@ -264,6 +264,8 @@ priv struct MemTopic {
     name: str
     id: [u8; 16]
     partitions: Vec<MemPartition>
+    /// The configs set on the topic (at creation or by IncrementalAlterConfigs); the rest are defaults.
+    configs: Vec<kafka.protocol.TopicConfig> = []
 }
 
 priv struct MemMember {
@@ -279,6 +281,8 @@ priv struct MemMember {
     /// When the coordinator last heard from this member, and its session timeout, in clock ns.
     seen_ns: u64 = 0
     session_ns: u64 = 0
+    /// The client id its JoinGroup came with.
+    client_id: str = ""
 }
 
 priv struct MemGroup {
@@ -292,6 +296,9 @@ priv struct MemGroup {
     pending: Vec<str> = []
     /// Whether the leader has handed out the current generation's assignment.
     synced: bool = false
+    /// The protocol type its members joined with ("consumer"), and the protocol (assignor) chosen.
+    protocol_type: str = ""
+    protocol: str = ""
 }
 
 /// The members that are clients, not ghosts.
@@ -361,6 +368,11 @@ priv struct MemState {
     racks: Map<kafka.protocol.NodeId, str> = Map.new()
     /// Fetch requests per node.
     fetches: Map<kafka.protocol.NodeId, u64> = Map.new()
+    /// Broker configs set with IncrementalAlterConfigs.
+    dynamic: Vec<MemDynamic> = []
+    /// The ACLs, and whether the cluster has an authorizer (without one, the ACL APIs answer SECURITY_DISABLED).
+    acls: Vec<kafka.protocol.AclBindingData> = []
+    authorizer: bool = true
 }
 
 /// The seed of the next `Network.entropy` draw.
@@ -489,6 +501,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
         state.with_mutex { s =>
             let g = s.take_group(group_id)
             g.members.push(MemMember { member_id: member_id.clone(), metadata: metadata.clone(), ghost: true })
+            if g.protocol_type == "" {
+                g.protocol_type = "consumer"
+                g.protocol = "range"
+            }
             g.rebalancing = true
             s.put_group(g)
         }
@@ -866,6 +882,13 @@ priv fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopics
         }
         let partitions = if t.partitions == -1 { 1 } else { t.partitions }
         let id: [u8; 16] = if req.validate_only { [0; 16] } else { s.create_topic(t.name, partitions) }
+        if !req.validate_only {
+            for mt in mut s.topics {
+                if mt.name == t.name {
+                    mt.configs = t.configs.clone()
+                }
+            }
+        }
         out.push(kafka.protocol.CreatedTopic { name: t.name.clone(), topic_id: id, error: .None, error_message: .None, partitions, replication_factor: if t.replication_factor == -1 { 1 } else { t.replication_factor } })
     }
     out
@@ -896,6 +919,9 @@ priv fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic],
     }
     if t.partitions == 0 || t.partitions < -1 {
         return MemRefusal { code: .Some(.InvalidPartitions), message: .Some("Number of partitions was set to an invalid non-positive value.") }
+    }
+    if mem_check_topic_configs(t.configs) is .Some(why) {
+        return MemRefusal { code: .Some(.InvalidConfig), message: .Some(why) }
     }
     if t.replication_factor == 0 || t.replication_factor < -1 {
         return MemRefusal { code: .Some(.InvalidReplicationFactor), message: .Some("Replication factor must be larger than 0, or -1 to use the default value.") }
@@ -1109,7 +1135,17 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
         let .Some(v) = h.version<kafka.protocol.JoinGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_join_group_request(mut d, v)?
         let code = s.coordinator_error(node, req.group_id, err)
-        return .Reply { frame: kafka.protocol.encode_join_group_response(v, id, s.join(req, code)) }
+        let r = s.join(req, code)
+        if r.error.is_none() {
+            let g = s.take_group(req.group_id)
+            for m in mut g.members {
+                if m.member_id == r.member_id {
+                    m.client_id = h.client_id.clone() ?? ""
+                }
+            }
+            s.put_group(g)
+        }
+        return .Reply { frame: kafka.protocol.encode_join_group_response(v, id, r) }
     }
     if key == kafka.protocol.SYNC_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.SyncGroupApi>(s.offered) else { return .Drop }
@@ -1221,6 +1257,56 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
         let req = kafka.protocol.decode_delete_topics_request(mut d, v)?
         return .Reply { frame: kafka.protocol.encode_delete_topics_response(v, id, s.delete_topics(req, err)) }
     }
+    if key == kafka.protocol.DESCRIBE_CONFIGS.key {
+        let .Some(v) = h.version<kafka.protocol.DescribeConfigsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_describe_configs_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_describe_configs_response(v, id, mem_describe_configs(s, node, req, err)) }
+    }
+    if key == kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key {
+        let .Some(v) = h.version<kafka.protocol.IncrementalAlterConfigsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_incremental_alter_configs_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_incremental_alter_configs_response(v, id, mem_alter_configs(mut s, node, req, err)) }
+    }
+    if key == kafka.protocol.CREATE_PARTITIONS.key {
+        let .Some(v) = h.version<kafka.protocol.CreatePartitionsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_create_partitions_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_create_partitions_response(v, id, mem_create_partitions(mut s, req, err)) }
+    }
+    if key == kafka.protocol.LIST_GROUPS.key {
+        let .Some(v) = h.version<kafka.protocol.ListGroupsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_list_groups_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_list_groups_response(v, id, mem_list_groups(s, node, req, err)) }
+    }
+    if key == kafka.protocol.DESCRIBE_GROUPS.key {
+        let .Some(v) = h.version<kafka.protocol.DescribeGroupsApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_describe_groups_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_describe_groups_response(v, id, mem_describe_groups(s, node, req, err)) }
+    }
+    if key == kafka.protocol.DELETE_GROUPS.key {
+        let .Some(v) = h.version<kafka.protocol.DeleteGroupsApi>(s.offered) else { return .Drop }
+        let groups = kafka.protocol.decode_delete_groups_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_delete_groups_response(v, id, mem_delete_groups(mut s, node, groups, err)) }
+    }
+    if key == kafka.protocol.OFFSET_DELETE.key {
+        let .Some(v) = h.version<kafka.protocol.OffsetDeleteApi>(s.offered) else { return .Drop }
+        let req = kafka.protocol.decode_offset_delete_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_offset_delete_response(v, id, mem_offset_delete(mut s, node, req, err)) }
+    }
+    if key == kafka.protocol.DESCRIBE_ACLS.key {
+        let .Some(v) = h.version<kafka.protocol.DescribeAclsApi>(s.offered) else { return .Drop }
+        let f = kafka.protocol.decode_describe_acls_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_describe_acls_response(v, id, mem_describe_acls(s, f, err)) }
+    }
+    if key == kafka.protocol.CREATE_ACLS.key {
+        let .Some(v) = h.version<kafka.protocol.CreateAclsApi>(s.offered) else { return .Drop }
+        let acls = kafka.protocol.decode_create_acls_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_create_acls_response(v, id, mem_create_acls(mut s, acls, err)) }
+    }
+    if key == kafka.protocol.DELETE_ACLS.key {
+        let .Some(v) = h.version<kafka.protocol.DeleteAclsApi>(s.offered) else { return .Drop }
+        let filters = kafka.protocol.decode_delete_acls_request(mut d, v)?
+        return .Reply { frame: kafka.protocol.encode_delete_acls_response(v, id, mem_delete_acls(mut s, filters, err)) }
+    }
     // Not implemented here (SASL, other admin requests): close, as for anything unparseable.
     .Drop
 }
@@ -1233,16 +1319,23 @@ pub fn memory_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
         kafka.protocol.API_VERSIONS, kafka.protocol.INIT_PRODUCER_ID, kafka.protocol.ADD_PARTITIONS_TO_TXN,
         kafka.protocol.ADD_OFFSETS_TO_TXN, kafka.protocol.END_TXN, kafka.protocol.TXN_OFFSET_COMMIT,
-        kafka.protocol.CREATE_TOPICS, kafka.protocol.DELETE_TOPICS,
+        kafka.protocol.CREATE_TOPICS, kafka.protocol.DELETE_TOPICS, kafka.protocol.CREATE_PARTITIONS,
+        kafka.protocol.DESCRIBE_CONFIGS, kafka.protocol.INCREMENTAL_ALTER_CONFIGS, kafka.protocol.LIST_GROUPS,
+        kafka.protocol.DESCRIBE_GROUPS, kafka.protocol.DELETE_GROUPS, kafka.protocol.OFFSET_DELETE,
+        kafka.protocol.DESCRIBE_ACLS, kafka.protocol.CREATE_ACLS, kafka.protocol.DELETE_ACLS,
     ]
     [kafka.protocol.ApiVersionRange { key: a.key, min: a.min, max: a.max } for a in served]
 }
 
 /// `memory_versions` cut down to what Kafka 2.1 speaks: the oldest version of each API this client
-/// speaks, and ApiVersions v2. For `MemoryControl.offer_versions`.
+/// speaks, and ApiVersions v2; no IncrementalAlterConfigs (Kafka 2.3) or OffsetDelete (Kafka 2.4). For
+/// `MemoryControl.offer_versions`.
 pub fn oldest_versions() -> Vec<kafka.protocol.ApiVersionRange> {
     let out: Vec<kafka.protocol.ApiVersionRange> = []
     for r in memory_versions() {
+        if r.key == kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key || r.key == kafka.protocol.OFFSET_DELETE.key {
+            continue
+        }
         let top = if r.key == kafka.protocol.API_VERSIONS.key { 2 } else { r.min }
         out.push(kafka.protocol.ApiVersionRange { key: r.key, min: 0, max: top })
     }
@@ -1358,6 +1451,8 @@ priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err
             members.push(kafka.protocol.JoinGroupMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), metadata: m.metadata.clone() })
         }
     }
+    g.protocol_type = req.protocol_type.clone()
+    g.protocol = protocol_name.clone()
     let r = kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error: .None, generation_id: generation, protocol_name, leader, member_id, members }
     s.put_group(g)
     if r.member_id == "member-${s.next_member}" {
@@ -1471,7 +1566,9 @@ priv fn MemState.commit(mut s: MemState, req: kafka.protocol.OffsetCommitRequest
     let code: Option<kafka.protocol.ErrorCode> = if err.is_some() {
         err
     } else if req.generation_id < 0 {
-        .None
+        // A simple commit (an admin client, a consumer outside the group) only goes into a group without
+        // real members, as Kafka checks it.
+        if s.groups.get_view(req.group_id) is .Some(g) && g.real_members() > 0 { .Some(.UnknownMemberId) } else { .None }
     } else {
         s.membership_error(req.group_id, req.member_id, req.generation_id, false)
     }
@@ -2132,4 +2229,35 @@ priv fn with_throttle(move frame: Vec<u8>, h: kafka.protocol.RequestHeader, ms: 
     let out = frame
     out.put_u32_be(at, std.num.min(ms, std.i32.MAX.to_u64()).to_u32())
     out
+}
+
+// Free functions over the private methods above, for kafka/memory/admin.blood (a private method is
+// only visible in its own file).
+
+priv fn mem_topic(s: MemState, name: str) -> Option<view MemTopic> from { s } {
+    s.topic_view(name)
+}
+
+priv fn mem_has_partition(s: MemState, topic: str, partition: i32) -> bool {
+    s.partition_view(topic, partition).is_some()
+}
+
+priv fn mem_real_members(g: MemGroup) -> u64 {
+    g.real_members()
+}
+
+priv fn mem_coordinator(s: MemState, key: str) -> kafka.protocol.NodeId {
+    s.coordinator(key)
+}
+
+priv fn mem_coordinator_error(s: MemState, node: kafka.protocol.NodeId, key: str, err: Option<kafka.protocol.ErrorCode>) -> Option<kafka.protocol.ErrorCode> {
+    s.coordinator_error(node, key, err)
+}
+
+priv fn mem_take_group(mut s: MemState, group_id: str) -> MemGroup {
+    s.take_group(group_id)
+}
+
+priv fn mem_put_group(mut s: MemState, move g: MemGroup) {
+    s.put_group(g)
 }

@@ -1,0 +1,174 @@
+namespace kafka
+
+// `describe_configs`, `alter_configs` and `create_partitions` against the memory broker, and the typed
+// config values. The scenarios also run against a real broker (configs_it_tests.blood).
+
+/// The value of one config of a topic, as `describe_configs` reports it.
+fn topic_config_entry(topic: str, name: str) -> ConfigEntry needs { Kafka } fails { ClientError } {
+    let all = describe_configs([ConfigResource.Topic { name: topic.clone() }], DescribeConfigsOptions { synonyms: true })?
+    let .Some(e) = all[0].get(name) else {
+        fail ClientError.Config { error: ConfigError { reason: "no $name in the configs of $topic" } }
+    }
+    e
+}
+
+/// A topic's configs: Kafka's defaults, what CreateTopics set, and changes by IncrementalAlterConfigs
+/// (set, reset, append, subtract), with the typed values read back.
+fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
+    let compact: Vec<kafka.protocol.TopicConfig> = [kafka.protocol.TopicConfig { name: "cleanup.policy", value: .Some("compact") }]
+    create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), replication: .Factor(1), configs: compact }], std.time.seconds(10))?
+    let policy = topic_config_entry(topic, "cleanup.policy")?
+    check(policy.config() == .Some(Config.CleanupPolicy(.Compact)), "the policy CreateTopics set is compact")?
+    check(policy.source == .DynamicTopic && !policy.is_default(), "the policy is the topic's own")?
+    check(policy.synonyms.len() >= 2 && policy.synonyms[0].source == .DynamicTopic, "the topic's own value is the first synonym")?
+    let retention = topic_config_entry(topic, "retention.ms")?
+    check(retention.is_default() && retention.config() == .Some(Config.RetentionTime(.For(std.time.seconds(604_800)))), "retention.ms is the default 7 days")?
+
+    let resource = ConfigResource.Topic { name: topic.clone() }
+    let changes: Vec<ConfigChange> = [.Set(Config.RetentionTime(.For(std.time.seconds(3600)))), .Set(Config.MaxMessageSize(2_000_000)), .Append(Config.CleanupPolicy(.Delete))]
+    alter_configs([ConfigChanges { resource: resource.clone(), changes }])?
+    check(topic_config_entry(topic, "retention.ms")?.config() == .Some(Config.RetentionTime(.For(std.time.seconds(3600)))), "retention.ms is one hour")?
+    check(topic_config_entry(topic, "max.message.bytes")?.config() == .Some(Config.MaxMessageSize(2_000_000)), "max.message.bytes is set")?
+    check(topic_config_entry(topic, "cleanup.policy")?.config() == .Some(Config.CleanupPolicy(.CompactAndDelete)), "appending delete to compact gives both")?
+
+    let back: Vec<ConfigChange> = [.Reset { name: "retention.ms" }, .Subtract(Config.CleanupPolicy(.Compact))]
+    alter_configs([ConfigChanges { resource: resource.clone(), changes: back }])?
+    check(topic_config_entry(topic, "retention.ms")?.is_default(), "a reset retention.ms is the default again")?
+    check(topic_config_entry(topic, "cleanup.policy")?.config() == .Some(Config.CleanupPolicy(.Delete)), "subtracting compact leaves delete")?
+
+    // Validate checks without changing; a value that doesn't fit is INVALID_CONFIG.
+    let forever: Vec<ConfigChange> = [.Set(Config.RetentionTime(.Forever))]
+    alter_configs([ConfigChanges { resource: resource.clone(), changes: forever }], .Validate)?
+    check(topic_config_entry(topic, "retention.ms")?.is_default(), "a validated change changes nothing")?
+    let bad: Vec<ConfigChange> = [.Set(Config.Other { name: "cleanup.policy", value: "shred" })]
+    let refused = try alter_configs([ConfigChanges { resource: resource.clone(), changes: bad }])
+    check(admin_code(refused) == .Some(kafka.protocol.ErrorCode.InvalidConfig), "an unknown cleanup policy is INVALID_CONFIG")?
+    let names: Vec<str> = [topic.clone()]
+    delete_topics(names, std.time.seconds(10))?
+}
+
+/// CreatePartitions: a topic grows, metadata shows it, and a count that doesn't grow is refused.
+fn scenario_create_partitions(topic: str) needs { Kafka } fails { ClientError } {
+    create_topics([NewTopic { name: topic.clone(), partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
+    create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10), .Validate)?
+    let names: Vec<str> = [topic.clone()]
+    Kafka.refresh_metadata(names)?
+    check(Kafka.topic(topic) is .Some(t) && t.partitions.len() == 2, "a validated change adds nothing")?
+    create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10))?
+    Kafka.ensure_topics(names)?
+    check(Kafka.topic(topic) is .Some(t) && t.partitions.len() == 5, "the topic has five partitions")?
+    let shrink = try create_partitions([NewPartitions { topic: topic.clone(), total: 3 }], std.time.seconds(10))
+    check(admin_code(shrink) == .Some(kafka.protocol.ErrorCode.InvalidPartitions), "fewer partitions are INVALID_PARTITIONS")?
+    let missing = try create_partitions([NewPartitions { topic: "${topic}-missing", total: 3 }], std.time.seconds(10))
+    check(admin_code(missing) == .Some(kafka.protocol.ErrorCode.UnknownTopicOrPartition), "an unknown topic is UNKNOWN_TOPIC_OR_PARTITION")?
+    delete_topics(names, std.time.seconds(10))?
+}
+
+test "memory configs: a topic's configs, set at creation, changed, reset, appended to and subtracted from" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            scenario_topic_configs("configs")?
+        }
+    }
+}
+
+test "memory configs: an unknown topic is UNKNOWN_TOPIC_OR_PARTITION, an unknown config INVALID_CONFIG" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            let missing = try describe_configs([ConfigResource.Topic { name: "nope" }])
+            assert missing is .Err(ClientError.Broker { error: .UnknownTopicOrPartition, .. })
+            MemoryControl.create_topic("t", 1)
+            let unknown: Vec<ConfigChange> = [.Set(Config.Other { name: "no.such.config", value: "1" })]
+            assert admin_code(try alter_configs([ConfigChanges { resource: ConfigResource.Topic { name: "t" }, changes: unknown }])) == .Some(kafka.protocol.ErrorCode.InvalidConfig)
+            // Appending to a config that isn't a list is refused.
+            let append: Vec<ConfigChange> = [.Append(Config.SegmentSize(1000))]
+            assert admin_code(try alter_configs([ConfigChanges { resource: ConfigResource.Topic { name: "t" }, changes: append }])) == .Some(kafka.protocol.ErrorCode.InvalidConfig)
+            let bad: Vec<kafka.protocol.TopicConfig> = [kafka.protocol.TopicConfig { name: "retention.ms", value: .Some("soon") }]
+            assert admin_code(try create_topics([NewTopic { name: "u", configs: bad }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidConfig)
+        }
+    }
+}
+
+test "memory configs: broker defaults show up as a topic's synonyms, and a broker's configs go to that broker" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        let second = MemoryControl.add_node()
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let defaults: Vec<ConfigChange> = [.Set(Config.Other { name: "log.retention.ms", value: "86400000" })]
+            alter_configs([ConfigChanges { resource: .AllBrokers, changes: defaults }])?
+            let r = topic_config_entry("t", "retention.ms")?
+            assert r.source == .DynamicDefaultBroker
+            assert r.config() == .Some(Config.RetentionTime(.For(std.time.seconds(86_400))))
+            assert r.synonyms[0].name == "log.retention.ms" && r.synonyms[1].source == .Default
+
+            let own: Vec<ConfigChange> = [.Set(Config.Other { name: "log.cleaner.threads", value: "2" }), .Set(Config.Other { name: "ssl.key.password", value: "secret" })]
+            alter_configs([ConfigChanges { resource: .Broker { id: second }, changes: own }])?
+            let b = describe_configs([ConfigResource.Broker { id: second }])?
+            assert b[0].get("broker.id") is .Some(e) && e.value == .Some("${second.to_i32()}") && e.read_only
+            assert b[0].get("log.cleaner.threads") is .Some(e) && e.source == .DynamicBroker && e.value == .Some("2")
+            assert b[0].get("log.retention.ms") is .Some(e) && e.source == .DynamicDefaultBroker
+            // A password is never sent back.
+            assert b[0].get("ssl.key.password") is .Some(e) && e.sensitive && e.value.is_none() && e.config().is_none()
+            // The first node has none of the second's own configs.
+            let first = describe_configs([ConfigResource.Broker { id: MEMORY_NODE }])?
+            assert first[0].get("log.cleaner.threads").is_none()
+            // Brokers only take sets and resets.
+            let append: Vec<ConfigChange> = [.Append(Config.Other { name: "log.cleaner.threads", value: "3" })]
+            assert admin_code(try alter_configs([ConfigChanges { resource: .AllBrokers, changes: append }])) == .Some(kafka.protocol.ErrorCode.InvalidConfig)
+        }
+    }
+}
+
+test "memory configs: partitions added to a topic, validated, refused when the count doesn't grow" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            scenario_create_partitions("grow")?
+            MemoryControl.create_topic("again", 1)
+            let before = MemoryControl.requests(kafka.protocol.CREATE_PARTITIONS.key)
+            MemoryControl.error_next(kafka.protocol.CREATE_PARTITIONS.key, .NotController)
+            create_partitions([NewPartitions { topic: "again", total: 2 }], std.time.seconds(10))?
+            assert MemoryControl.requests(kafka.protocol.CREATE_PARTITIONS.key) == before + 2
+        }
+    }
+}
+
+test "memory configs: IncrementalAlterConfigs needs Kafka 2.3, and an older broker is told so" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(kafka_2_1_versions())
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            // DescribeConfigs works on Kafka 2.1 (v2).
+            let _ = describe_configs([ConfigResource.Topic { name: "t" }])?
+            assert MemoryControl.version_used(kafka.protocol.DESCRIBE_CONFIGS.key) == 2
+            let set: Vec<ConfigChange> = [.Set(Config.RetentionTime(.Forever))]
+            let r = try alter_configs([ConfigChanges { resource: ConfigResource.Topic { name: "t" }, changes: set }])
+            let message = match move r {
+                .Ok(_) => ""
+                .Err(e) => unsupported_message(e)
+            }
+            assert message == "altering configs (IncrementalAlterConfigs, Kafka 2.3) needs IncrementalAlterConfigs versions 0 to 1, but the broker doesn't offer IncrementalAlterConfigs at all"
+            assert MemoryControl.requests(kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key) == 0
+        }
+    }
+}
+
+test "configs: typed values read back as they were written, and what doesn't fit is Other" {
+    let typed: Vec<Config> = [
+        .CleanupPolicy(.Delete), .CleanupPolicy(.Compact), .CleanupPolicy(.CompactAndDelete),
+        .Compression(.Zstd), .Compression(.Producer), .RetentionTime(.Forever), .RetentionTime(.For(std.time.millis(1500))),
+        .RetentionSize(.Unlimited), .RetentionSize(.Bytes(10_000_000_000)), .SegmentSize(1_073_741_824),
+        .SegmentTime(std.time.seconds(60)), .MaxMessageSize(1_048_588), .MinInsyncReplicas(2),
+        .DeleteRetention(std.time.seconds(86_400)), .MinCompactionLag(std.time.millis(0)),
+        .MessageTimestampType(.LogAppendTime), .UncleanLeaderElection(true),
+    ]
+    for c in typed {
+        std.test.assert_eq_str("${c.name()} round-trips", Config.parse(c.name(), c.value()).value(), c.value())
+        assert Config.parse(c.name(), c.value()) == c
+    }
+    assert Config.parse("cleanup.policy", "delete,compact") == Config.CleanupPolicy(.CompactAndDelete)
+    assert Config.parse("cleanup.policy", "shred") == Config.Other { name: "cleanup.policy", value: "shred" }
+    assert Config.parse("retention.bytes", "0") == Config.Other { name: "retention.bytes", value: "0" }
+    assert Config.parse("max.message.bytes", "3000000000") == Config.Other { name: "max.message.bytes", value: "3000000000" }
+    assert Config.parse("min.insync.replicas", "0") == Config.Other { name: "min.insync.replicas", value: "0" }
+    assert Config.parse("flush.ms", "9223372036854775807") == Config.Other { name: "flush.ms", value: "9223372036854775807" }
+}

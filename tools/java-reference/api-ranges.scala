@@ -12,6 +12,9 @@ val served = List(
   10 -> "FIND_COORDINATOR", 11 -> "JOIN_GROUP", 12 -> "HEARTBEAT", 13 -> "LEAVE_GROUP", 14 -> "SYNC_GROUP",
   18 -> "API_VERSIONS", 19 -> "CREATE_TOPICS", 20 -> "DELETE_TOPICS", 22 -> "INIT_PRODUCER_ID",
   24 -> "ADD_PARTITIONS_TO_TXN", 25 -> "ADD_OFFSETS_TO_TXN", 26 -> "END_TXN", 28 -> "TXN_OFFSET_COMMIT",
+  15 -> "DESCRIBE_GROUPS", 16 -> "LIST_GROUPS", 29 -> "DESCRIBE_ACLS", 30 -> "CREATE_ACLS", 31 -> "DELETE_ACLS",
+  32 -> "DESCRIBE_CONFIGS", 37 -> "CREATE_PARTITIONS", 42 -> "DELETE_GROUPS", 44 -> "INCREMENTAL_ALTER_CONFIGS",
+  47 -> "OFFSET_DELETE",
 )
 
 // The newest stable version: latestVersion(false) where unstable versions exist (3.x), else latestVersion().
@@ -25,7 +28,8 @@ def latest(k: ApiKeys): Short =
   println(s"/// Kafka $version: the ranges its broker offers for the APIs the memory broker serves.")
   println(s"pub fn kafka_${major}_${minor}_versions() -> Vec<kafka.protocol.ApiVersionRange> {")
   println("    [")
-  for (id, name) <- served do
+  // An API newer than the release (IncrementalAlterConfigs before 2.3, OffsetDelete before 2.4) is left out.
+  for (id, name) <- served if scala.util.Try(ApiKeys.forId(id)).isSuccess do
     val k = ApiKeys.forId(id)
     println(s"        kafka.protocol.ApiVersionRange { key: kafka.protocol.$name.key, min: ${k.oldestVersion}, max: ${latest(k)} },")
   println("    ]")

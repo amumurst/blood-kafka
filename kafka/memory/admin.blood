@@ -1,0 +1,702 @@
+/// The memory broker's answers to the admin APIs beyond topics: configs (DescribeConfigs,
+/// IncrementalAlterConfigs), CreatePartitions, group administration (ListGroups, DescribeGroups,
+/// DeleteGroups, OffsetDelete) and ACLs (DescribeAcls, CreateAcls, DeleteAcls). Each answers as a
+/// broker of Kafka 3.9 does, for what the memory broker models: topic configs from a table of Kafka's
+/// topic configs and their defaults, broker configs that are only what was set dynamically (and a few
+/// read-only ones), and an ACL store with an authorizer that stores but enforces nothing.
+namespace kafka
+
+// ---------------------------------------------------------------- configs
+
+/// A Kafka topic config the memory broker knows: its default, its type (the wire's config type code)
+/// and the broker config that sets the default for every topic.
+priv struct MemConfigKey {
+    name: str
+    default: str
+    kind: i8
+    broker: str
+}
+
+priv const MEM_CONFIG_BOOLEAN: i8 = 1
+priv const MEM_CONFIG_STRING: i8 = 2
+priv const MEM_CONFIG_INT: i8 = 3
+priv const MEM_CONFIG_LONG: i8 = 5
+priv const MEM_CONFIG_DOUBLE: i8 = 6
+priv const MEM_CONFIG_LIST: i8 = 7
+priv const MEM_CONFIG_PASSWORD: i8 = 9
+
+/// The wire's config sources.
+priv const MEM_SOURCE_TOPIC: i8 = 1
+priv const MEM_SOURCE_DYNAMIC_BROKER: i8 = 2
+priv const MEM_SOURCE_DYNAMIC_DEFAULT: i8 = 3
+priv const MEM_SOURCE_STATIC: i8 = 4
+priv const MEM_SOURCE_DEFAULT: i8 = 5
+
+/// Kafka 3.9's topic configs (`TopicConfig`), their defaults and their broker synonyms.
+priv const MEM_TOPIC_CONFIGS: [MemConfigKey; 22] = [
+    MemConfigKey { name: "cleanup.policy", default: "delete", kind: MEM_CONFIG_LIST, broker: "log.cleanup.policy" },
+    MemConfigKey { name: "compression.type", default: "producer", kind: MEM_CONFIG_STRING, broker: "compression.type" },
+    MemConfigKey { name: "delete.retention.ms", default: "86400000", kind: MEM_CONFIG_LONG, broker: "log.cleaner.delete.retention.ms" },
+    MemConfigKey { name: "file.delete.delay.ms", default: "60000", kind: MEM_CONFIG_LONG, broker: "log.segment.delete.delay.ms" },
+    MemConfigKey { name: "flush.messages", default: "9223372036854775807", kind: MEM_CONFIG_LONG, broker: "log.flush.interval.messages" },
+    MemConfigKey { name: "flush.ms", default: "9223372036854775807", kind: MEM_CONFIG_LONG, broker: "log.flush.interval.ms" },
+    MemConfigKey { name: "index.interval.bytes", default: "4096", kind: MEM_CONFIG_INT, broker: "log.index.interval.bytes" },
+    MemConfigKey { name: "max.compaction.lag.ms", default: "9223372036854775807", kind: MEM_CONFIG_LONG, broker: "log.cleaner.max.compaction.lag.ms" },
+    MemConfigKey { name: "max.message.bytes", default: "1048588", kind: MEM_CONFIG_INT, broker: "message.max.bytes" },
+    MemConfigKey { name: "message.downconversion.enable", default: "true", kind: MEM_CONFIG_BOOLEAN, broker: "log.message.downconversion.enable" },
+    MemConfigKey { name: "message.timestamp.type", default: "CreateTime", kind: MEM_CONFIG_STRING, broker: "log.message.timestamp.type" },
+    MemConfigKey { name: "min.cleanable.dirty.ratio", default: "0.5", kind: MEM_CONFIG_DOUBLE, broker: "log.cleaner.min.cleanable.ratio" },
+    MemConfigKey { name: "min.compaction.lag.ms", default: "0", kind: MEM_CONFIG_LONG, broker: "log.cleaner.min.compaction.lag.ms" },
+    MemConfigKey { name: "min.insync.replicas", default: "1", kind: MEM_CONFIG_INT, broker: "min.insync.replicas" },
+    MemConfigKey { name: "preallocate", default: "false", kind: MEM_CONFIG_BOOLEAN, broker: "log.preallocate" },
+    MemConfigKey { name: "retention.bytes", default: "-1", kind: MEM_CONFIG_LONG, broker: "log.retention.bytes" },
+    MemConfigKey { name: "retention.ms", default: "604800000", kind: MEM_CONFIG_LONG, broker: "log.retention.ms" },
+    MemConfigKey { name: "segment.bytes", default: "1073741824", kind: MEM_CONFIG_INT, broker: "log.segment.bytes" },
+    MemConfigKey { name: "segment.index.bytes", default: "10485760", kind: MEM_CONFIG_INT, broker: "log.index.size.max.bytes" },
+    MemConfigKey { name: "segment.jitter.ms", default: "0", kind: MEM_CONFIG_LONG, broker: "log.roll.jitter.ms" },
+    MemConfigKey { name: "segment.ms", default: "604800000", kind: MEM_CONFIG_LONG, broker: "log.roll.ms" },
+    MemConfigKey { name: "unclean.leader.election.enable", default: "false", kind: MEM_CONFIG_BOOLEAN, broker: "unclean.leader.election.enable" },
+]
+
+/// A config set dynamically on a broker (`resource` is its id) or on every broker (`resource` is "").
+priv struct MemDynamic {
+    resource: str
+    name: str
+    value: str
+}
+
+priv fn mem_topic_key(name: str) -> Option<MemConfigKey> {
+    for k in MEM_TOPIC_CONFIGS {
+        if k.name == name {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a broker config holds a secret, which DescribeConfigs never shows.
+priv fn mem_sensitive(name: str) -> bool {
+    name.contains("password") || name.ends_with("jaas.config") || name.ends_with(".secret")
+}
+
+/// Why `value` can't be `key`'s value, or `.None` if it can.
+priv fn mem_bad_value(key: MemConfigKey, value: str) -> Option<str> {
+    let ok = if key.kind == MEM_CONFIG_LONG || key.kind == MEM_CONFIG_INT {
+        let parsed: Option<i64> = try std.num.parse_i64(value)
+        match parsed {
+            .Some(n) => n >= -1 && (key.kind == MEM_CONFIG_LONG || n <= 2_147_483_647)
+            .None => false
+        }
+    } else if key.kind == MEM_CONFIG_BOOLEAN {
+        value == "true" || value == "false"
+    } else if key.kind == MEM_CONFIG_DOUBLE {
+        (try std.num.parse_f64(value)).is_ok()
+    } else if key.name == "cleanup.policy" {
+        (value.split(",").all { p => p.trim() == "delete" || p.trim() == "compact" }) && value != ""
+    } else if key.name == "compression.type" {
+        value == "producer" || value == "uncompressed" || value == "gzip" || value == "snappy" || value == "lz4" || value == "zstd"
+    } else if key.name == "message.timestamp.type" {
+        value == "CreateTime" || value == "LogAppendTime"
+    } else {
+        true
+    }
+    if ok { .None } else { .Some("Invalid value $value for configuration ${key.name}") }
+}
+
+/// Checks topic configs as CreateTopics and IncrementalAlterConfigs do.
+priv fn mem_check_topic_configs(configs: [kafka.protocol.TopicConfig]) -> Option<str> {
+    for c in configs {
+        let .Some(key) = mem_topic_key(c.name) else { return .Some("Unknown topic config name: ${c.name}") }
+        if c.value is .Some(v) && mem_bad_value(key, v) is .Some(why) {
+            return .Some(why)
+        }
+    }
+    .None
+}
+
+priv fn mem_config_value(configs: [kafka.protocol.TopicConfig], name: str) -> Option<str> {
+    for c in configs {
+        if c.name == name {
+            return c.value.clone()
+        }
+    }
+    .None
+}
+
+priv fn mem_dynamic_value(dynamic: [MemDynamic], resource: str, name: str) -> Option<str> {
+    for d in dynamic {
+        if d.resource == resource && d.name == name {
+            return .Some(d.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn mem_wanted(keys: Option<Vec<str>>, name: str) -> bool {
+    match keys {
+        .Some(ks) => ks.contains(name)
+        .None => true
+    }
+}
+
+/// DescribeConfigs on `node`: a topic's configs (its own, else the brokers' dynamic default, else
+/// Kafka's), or a broker's (its dynamic configs, the cluster-wide dynamic defaults, and the read-only
+/// `broker.id` and `message.max.bytes`). A broker other than `node` is refused, as Kafka refuses it.
+priv fn mem_describe_configs(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.DescribeConfigsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DescribeConfigsResult> {
+    let out: Vec<kafka.protocol.DescribeConfigsResult> = []
+    for r in req.resources {
+        let failed = mem_resource_error(s, node, r.resource_type, r.resource_name, err)
+        if failed.code.is_some() {
+            out.push(kafka.protocol.DescribeConfigsResult { error: failed.code, error_message: failed.message, resource_type: r.resource_type, resource_name: r.resource_name.clone(), configs: [] })
+            continue
+        }
+        let configs: Vec<kafka.protocol.DescribedConfig> = if r.resource_type == kafka.protocol.CONFIG_RESOURCE_TOPIC {
+            mem_topic_configs(s, r.resource_name, r.keys, req.include_synonyms)
+        } else {
+            mem_broker_configs(s, r.resource_name, r.keys, req.include_synonyms)
+        }
+        out.push(kafka.protocol.DescribeConfigsResult { error: .None, error_message: .None, resource_type: r.resource_type, resource_name: r.resource_name.clone(), configs })
+    }
+    out
+}
+
+/// The error a config request for a resource gets, if any: a scripted one, an unknown resource type,
+/// an unknown topic, or a broker other than the one asked.
+priv fn mem_resource_error(s: MemState, node: kafka.protocol.NodeId, resource_type: i8, name: str, err: Option<kafka.protocol.ErrorCode>) -> MemRefusal {
+    if err.is_some() {
+        return MemRefusal { code: err, message: .None }
+    }
+    if resource_type == kafka.protocol.CONFIG_RESOURCE_TOPIC {
+        if mem_topic(s, name).is_none() {
+            return MemRefusal { code: .Some(.UnknownTopicOrPartition), message: .Some("Topic '$name' does not exist.") }
+        }
+        return MemRefusal { code: .None, message: .None }
+    }
+    if resource_type == kafka.protocol.CONFIG_RESOURCE_BROKER {
+        if name != "" && name != "${node.to_i32()}" {
+            return MemRefusal { code: .Some(.InvalidRequest), message: .Some("Unexpected broker id, expected ${node.to_i32()} or empty string, but received $name") }
+        }
+        return MemRefusal { code: .None, message: .None }
+    }
+    MemRefusal { code: .Some(.InvalidRequest), message: .Some("Unsupported resource type $resource_type") }
+}
+
+priv fn mem_topic_configs(s: MemState, topic: str, keys: Option<Vec<str>>, synonyms: bool) -> Vec<kafka.protocol.DescribedConfig> {
+    let own: Vec<kafka.protocol.TopicConfig> = match mem_topic(s, topic) {
+        .Some(t) => t.configs.clone()
+        .None => []
+    }
+    let out: Vec<kafka.protocol.DescribedConfig> = []
+    for k in MEM_TOPIC_CONFIGS {
+        if !mem_wanted(keys, k.name) {
+            continue
+        }
+        // Most specific first: the topic's own value, the brokers' dynamic default, Kafka's default.
+        let found: Vec<kafka.protocol.ConfigSynonymData> = []
+        if mem_config_value(own, k.name) is .Some(v) {
+            found.push(kafka.protocol.ConfigSynonymData { name: k.name.clone(), value: .Some(v), source: MEM_SOURCE_TOPIC })
+        }
+        if mem_dynamic_value(s.dynamic, "", k.broker) is .Some(v) {
+            found.push(kafka.protocol.ConfigSynonymData { name: k.broker.clone(), value: .Some(v), source: MEM_SOURCE_DYNAMIC_DEFAULT })
+        }
+        found.push(kafka.protocol.ConfigSynonymData { name: k.broker.clone(), value: .Some(k.default.clone()), source: MEM_SOURCE_DEFAULT })
+        let value = found[0].value.clone()
+        let source = found[0].source
+        out.push(kafka.protocol.DescribedConfig { name: k.name.clone(), value, read_only: false, source, sensitive: false, synonyms: if synonyms { found } else { [] }, config_type: k.kind })
+    }
+    out
+}
+
+priv fn mem_broker_configs(s: MemState, broker: str, keys: Option<Vec<str>>, synonyms: bool) -> Vec<kafka.protocol.DescribedConfig> {
+    let out: Vec<kafka.protocol.DescribedConfig> = []
+    if broker != "" {
+        if mem_wanted(keys, "broker.id") {
+            let id: Vec<kafka.protocol.ConfigSynonymData> = [kafka.protocol.ConfigSynonymData { name: "broker.id", value: .Some(broker.clone()), source: MEM_SOURCE_STATIC }]
+            out.push(kafka.protocol.DescribedConfig { name: "broker.id", value: .Some(broker.clone()), read_only: true, source: MEM_SOURCE_STATIC, sensitive: false, synonyms: if synonyms { id } else { [] }, config_type: MEM_CONFIG_INT })
+        }
+        if mem_wanted(keys, "message.max.bytes") {
+            let max: Vec<kafka.protocol.ConfigSynonymData> = [kafka.protocol.ConfigSynonymData { name: "message.max.bytes", value: .Some("${s.max_message_bytes}"), source: MEM_SOURCE_DEFAULT }]
+            out.push(kafka.protocol.DescribedConfig { name: "message.max.bytes", value: .Some("${s.max_message_bytes}"), read_only: false, source: MEM_SOURCE_DEFAULT, sensitive: false, synonyms: if synonyms { max } else { [] }, config_type: MEM_CONFIG_INT })
+        }
+    }
+    // Dynamic configs: this broker's own, then the cluster-wide defaults it doesn't override.
+    let names: Vec<str> = []
+    for d in s.dynamic {
+        if (d.resource == broker || d.resource == "") && !names.contains(d.name) && mem_wanted(keys, d.name) {
+            names.push(d.name.clone())
+        }
+    }
+    for name in names {
+        let found: Vec<kafka.protocol.ConfigSynonymData> = []
+        if broker != "" && mem_dynamic_value(s.dynamic, broker, name) is .Some(v) {
+            found.push(kafka.protocol.ConfigSynonymData { name: name.clone(), value: .Some(v), source: MEM_SOURCE_DYNAMIC_BROKER })
+        }
+        if mem_dynamic_value(s.dynamic, "", name) is .Some(v) {
+            found.push(kafka.protocol.ConfigSynonymData { name: name.clone(), value: .Some(v), source: MEM_SOURCE_DYNAMIC_DEFAULT })
+        }
+        let sensitive = mem_sensitive(name)
+        let source = found[0].source
+        let value: Option<str> = if sensitive { .None } else { found[0].value.clone() }
+        if sensitive {
+            for f in mut found {
+                f.value = .None
+            }
+        }
+        out.push(kafka.protocol.DescribedConfig { name: name.clone(), value, read_only: false, source, sensitive, synonyms: if synonyms { found } else { [] }, config_type: if sensitive { MEM_CONFIG_PASSWORD } else { MEM_CONFIG_STRING } })
+    }
+    out
+}
+
+/// IncrementalAlterConfigs: every change to a resource is checked first, then (unless validate_only)
+/// applied. Appending to and subtracting from work on list configs only, and brokers take sets and
+/// deletes only, as on Kafka.
+priv fn mem_alter_configs(mut s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.IncrementalAlterConfigsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.AlterConfigsResult> {
+    let out: Vec<kafka.protocol.AlterConfigsResult> = []
+    for r in req.resources {
+        let failed = mem_resource_error(s, node, r.resource_type, r.resource_name, err)
+        let refusal = if failed.code.is_some() { failed } else { mem_refuse_changes(s, r) }
+        if refusal.code.is_none() && !req.validate_only {
+            mem_apply_changes(mut s, r)
+        }
+        out.push(kafka.protocol.AlterConfigsResult { error: refusal.code, error_message: refusal.message, resource_type: r.resource_type, resource_name: r.resource_name.clone() })
+    }
+    out
+}
+
+priv fn mem_refuse_changes(s: MemState, r: kafka.protocol.AlterConfigsResource) -> MemRefusal {
+    let seen: Vec<str> = []
+    for c in r.configs {
+        if seen.contains(c.name) {
+            return MemRefusal { code: .Some(.InvalidRequest), message: .Some("Error due to duplicate config keys") }
+        }
+        seen.push(c.name.clone())
+        if c.op < kafka.protocol.CONFIG_OP_SET || c.op > kafka.protocol.CONFIG_OP_SUBTRACT {
+            return MemRefusal { code: .Some(.InvalidRequest), message: .Some("Unknown alter config operation ${c.op}") }
+        }
+        let listy = c.op == kafka.protocol.CONFIG_OP_APPEND || c.op == kafka.protocol.CONFIG_OP_SUBTRACT
+        if r.resource_type == kafka.protocol.CONFIG_RESOURCE_BROKER {
+            if listy {
+                return MemRefusal { code: .Some(.InvalidConfig), message: .Some("Config value append is not allowed for config key: ${c.name}") }
+            }
+            continue
+        }
+        let .Some(key) = mem_topic_key(c.name) else {
+            return MemRefusal { code: .Some(.InvalidConfig), message: .Some("Unknown topic config name: ${c.name}") }
+        }
+        if listy && key.kind != MEM_CONFIG_LIST {
+            return MemRefusal { code: .Some(.InvalidConfig), message: .Some("Config value append is not allowed for config key: ${c.name}") }
+        }
+        if c.op != kafka.protocol.CONFIG_OP_DELETE {
+            let .Some(v) = c.value else {
+                return MemRefusal { code: .Some(.InvalidRequest), message: .Some("Null value not supported for: ${c.name}") }
+            }
+            let next = mem_changed_value(s, r.resource_name, key, c.op, v)
+            if mem_bad_value(key, next) is .Some(why) {
+                return MemRefusal { code: .Some(.InvalidConfig), message: .Some(why) }
+            }
+        }
+    }
+    MemRefusal { code: .None, message: .None }
+}
+
+/// A topic's value for `key` after an append or a subtract of `v` (or `v` for a set).
+priv fn mem_changed_value(s: MemState, topic: str, key: MemConfigKey, op: i8, v: str) -> str {
+    if op == kafka.protocol.CONFIG_OP_SET {
+        return v.clone()
+    }
+    let current: str = match mem_topic(s, topic) {
+        .Some(t) => mem_config_value(t.configs, key.name) ?? key.default.clone()
+        .None => key.default.clone()
+    }
+    let items: Vec<str> = []
+    for x in current.split(",") {
+        if x.trim() != "" {
+            items.push(x.trim())
+        }
+    }
+    for x in v.split(",") {
+        let item = x.trim()
+        if op == kafka.protocol.CONFIG_OP_APPEND && !items.contains(item) {
+            items.push(item.clone())
+        }
+        if op == kafka.protocol.CONFIG_OP_SUBTRACT {
+            items.retain { i => i != item }
+        }
+    }
+    std.text.join(items, ",")
+}
+
+priv fn mem_apply_changes(mut s: MemState, r: kafka.protocol.AlterConfigsResource) {
+    for c in r.configs {
+        if r.resource_type == kafka.protocol.CONFIG_RESOURCE_BROKER {
+            s.dynamic.retain { d => !(d.resource == r.resource_name && d.name == c.name) }
+            if c.op == kafka.protocol.CONFIG_OP_SET && c.value is .Some(v) {
+                s.dynamic.push(MemDynamic { resource: r.resource_name.clone(), name: c.name.clone(), value: v.clone() })
+            }
+            continue
+        }
+        let .Some(key) = mem_topic_key(c.name) else { continue }
+        let next: Option<str> = if c.op == kafka.protocol.CONFIG_OP_DELETE { .None } else { .Some(mem_changed_value(s, r.resource_name, key, c.op, c.value ?? "")) }
+        let kept: Vec<kafka.protocol.TopicConfig> = []
+        if mem_topic(s, r.resource_name) is .Some(t) {
+            for x in t.configs {
+                if x.name != c.name {
+                    kept.push(x.clone())
+                }
+            }
+        }
+        if next is .Some(v) {
+            kept.push(kafka.protocol.TopicConfig { name: c.name.clone(), value: .Some(v.clone()) })
+        }
+        for t in mut s.topics {
+            if t.name == r.resource_name {
+                t.configs = kept.clone()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- CreatePartitions
+
+/// CreatePartitions as a controller answers it: the count must grow, and assignments must name live
+/// brokers, one list per new partition.
+priv fn mem_create_partitions(mut s: MemState, req: kafka.protocol.CreatePartitionsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.CreatePartitionsResult> {
+    let out: Vec<kafka.protocol.CreatePartitionsResult> = []
+    for t in req.topics {
+        let refusal = if err.is_some() { MemRefusal { code: err, message: .None } } else { mem_refuse_partitions(s, req.topics, t) }
+        if refusal.code.is_none() && !req.validate_only {
+            for mt in mut s.topics {
+                if mt.name == t.name {
+                    while mt.partitions.len().to_i64() < t.count.to_i64() {
+                        mt.partitions.push(MemPartition {})
+                    }
+                }
+            }
+        }
+        out.push(kafka.protocol.CreatePartitionsResult { name: t.name.clone(), error: refusal.code, error_message: refusal.message })
+    }
+    out
+}
+
+priv fn mem_refuse_partitions(s: MemState, all: [kafka.protocol.CreatePartitionsTopic], t: kafka.protocol.CreatePartitionsTopic) -> MemRefusal {
+    let named: u64 = 0
+    for x in all {
+        if x.name == t.name {
+            named += 1
+        }
+    }
+    if named > 1 {
+        return MemRefusal { code: .Some(.InvalidRequest), message: .Some("Duplicate topic in request.") }
+    }
+    let .Some(mt) = mem_topic(s, t.name) else {
+        return MemRefusal { code: .Some(.UnknownTopicOrPartition), message: .Some("This server does not host this topic-partition.") }
+    }
+    let have = mt.partitions.len().to_i64()
+    if t.count.to_i64() < have {
+        return MemRefusal { code: .Some(.InvalidPartitions), message: .Some("Topic currently has $have partitions, which is higher than the requested ${t.count}.") }
+    }
+    if t.count.to_i64() == have {
+        return MemRefusal { code: .Some(.InvalidPartitions), message: .Some("Topic already has $have partitions.") }
+    }
+    if t.assignments is .Some(rows) {
+        if rows.len().to_i64() != t.count.to_i64() - have {
+            return MemRefusal { code: .Some(.InvalidReplicaAssignment), message: .Some("Increasing the number of partitions by ${t.count.to_i64() - have} but ${rows.len()} assignments provided.") }
+        }
+        for row in rows {
+            for b in row {
+                let known = for n in s.nodes {
+                    if n.to_i32() == b { break true }
+                } else { false }
+                if !known {
+                    return MemRefusal { code: .Some(.InvalidReplicaAssignment), message: .Some("Unknown broker $b in the replica assignment.") }
+                }
+            }
+        }
+    }
+    MemRefusal { code: .None, message: .None }
+}
+
+// ---------------------------------------------------------------- groups
+
+/// Whether a group exists for ListGroups and friends: it has members or committed offsets. (The
+/// memory broker creates a group record on any lookup, which a real coordinator doesn't.)
+priv fn mem_group_exists(g: MemGroup) -> bool {
+    !g.members.is_empty() || !g.committed.is_empty()
+}
+
+/// The group's state as Kafka names it.
+priv fn mem_group_state(g: MemGroup) -> str {
+    if g.members.is_empty() {
+        "Empty"
+    } else if g.rebalancing {
+        "PreparingRebalance"
+    } else if !g.synced && mem_real_members(g) > 0 {
+        "CompletingRebalance"
+    } else {
+        "Stable"
+    }
+}
+
+/// ListGroups: every group this node coordinates, in the states asked for (case-insensitive, as Kafka).
+priv fn mem_list_groups(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.ListGroupsRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.ListGroupsResponse {
+    if err.is_some() {
+        return kafka.protocol.ListGroupsResponse { error: err, groups: [] }
+    }
+    let wanted: Vec<str> = [mem_lower(x) for x in req.states]
+    let groups: Vec<kafka.protocol.ListedGroup> = []
+    for id in s.groups.keys_view() {
+        let .Some(g) = s.groups.get_view(id) else { continue }
+        if !mem_group_exists(g) || mem_coordinator(s, id) != node {
+            continue
+        }
+        let state = mem_group_state(g)
+        if !wanted.is_empty() && !wanted.contains(mem_lower(state)) {
+            continue
+        }
+        groups.push(kafka.protocol.ListedGroup { group_id: id.clone(), protocol_type: g.protocol_type.clone(), state })
+    }
+    kafka.protocol.ListGroupsResponse { error: .None, groups }
+}
+
+/// DescribeGroups: members with their metadata and assignment as they sent and got them. An unknown
+/// group is described as `Dead` with no members, as Kafka does before DescribeGroups v6.
+priv fn mem_describe_groups(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.DescribeGroupsRequest, err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DescribedGroup> {
+    let out: Vec<kafka.protocol.DescribedGroup> = []
+    for id in req.groups {
+        let code = mem_coordinator_error(s, node, id, err)
+        let found: Option<view MemGroup> = match s.groups.get_view(id) {
+            .Some(g) if mem_group_exists(g) => .Some(g)
+            _ => .None
+        }
+        let .Some(g) = found else {
+            out.push(kafka.protocol.DescribedGroup { error: code, group_id: id.clone(), state: if code.is_some() { "" } else { "Dead" }, protocol_type: "", protocol: "", members: [] })
+            continue
+        }
+        if code.is_some() {
+            out.push(kafka.protocol.DescribedGroup { error: code, group_id: id.clone(), state: "", protocol_type: "", protocol: "", members: [] })
+            continue
+        }
+        let members: Vec<kafka.protocol.DescribedMember> = []
+        let stable = mem_group_state(g) == "Stable"
+        for m in g.members {
+            // Kafka sends metadata and assignments only once the group is stable.
+            members.push(kafka.protocol.DescribedMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: "/$MEMORY_HOST", metadata: if stable { m.metadata.clone() } else { [] }, assignment: if stable { m.assignment.clone() } else { [] } })
+        }
+        let protocol = if g.members.is_empty() { "" } else { g.protocol.clone() }
+        out.push(kafka.protocol.DescribedGroup { error: .None, group_id: id.clone(), state: mem_group_state(g), protocol_type: g.protocol_type.clone(), protocol, members })
+    }
+    out
+}
+
+/// DeleteGroups: only a group without members can go, and its committed offsets go with it.
+priv fn mem_delete_groups(mut s: MemState, node: kafka.protocol.NodeId, groups: [str], err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DeletedGroup> {
+    let out: Vec<kafka.protocol.DeletedGroup> = []
+    for id in groups {
+        let routed = mem_coordinator_error(s, node, id, err)
+        let code: Option<kafka.protocol.ErrorCode> = if routed.is_some() { routed } else {
+            match s.groups.get_view(id) {
+                .Some(g) if !g.members.is_empty() => .Some(.NonEmptyGroup)
+                .Some(g) if mem_group_exists(g) => .None
+                _ => .Some(.GroupIdNotFound)
+            }
+        }
+        if code.is_none() {
+            let _ = s.groups.remove(id)
+        }
+        out.push(kafka.protocol.DeletedGroup { group_id: id.clone(), error: code })
+    }
+    out
+}
+
+/// OffsetDelete: drops committed offsets, except for topics a consumer member is subscribed to.
+priv fn mem_offset_delete(mut s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.OffsetDeleteRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.OffsetDeleteResponse {
+    let routed = mem_coordinator_error(s, node, req.group_id, err)
+    let group_error: Option<kafka.protocol.ErrorCode> = if routed.is_some() { routed } else {
+        match s.groups.get_view(req.group_id) {
+            .Some(g) if mem_group_exists(g) => .None
+            _ => .Some(.GroupIdNotFound)
+        }
+    }
+    if group_error.is_some() {
+        return kafka.protocol.OffsetDeleteResponse { error: group_error, partitions: [] }
+    }
+    let g = mem_take_group(mut s, req.group_id)
+    let subscribed: Vec<str> = []
+    for m in g.members {
+        if g.protocol_type == "consumer" {
+            if (try kafka.protocol.decode_subscription(m.metadata)) is .Ok(sub) {
+                for t in sub.topics {
+                    if !subscribed.contains(t) {
+                        subscribed.push(t.clone())
+                    }
+                }
+            }
+        }
+    }
+    let partitions: Vec<kafka.protocol.PartitionError> = []
+    for t in req.topics {
+        for p in t.partitions {
+            let code: Option<kafka.protocol.ErrorCode> = if subscribed.contains(t.topic) {
+                .Some(.GroupSubscribedToTopic)
+            } else if !mem_has_partition(s, t.topic, p) {
+                .Some(.UnknownTopicOrPartition)
+            } else {
+                .None
+            }
+            if code.is_none() {
+                g.committed.retain { o => !(o.topic == t.topic && o.partition == p) }
+            }
+            partitions.push(kafka.protocol.PartitionError { topic: t.topic.clone(), partition: p, error: code })
+        }
+    }
+    mem_put_group(mut s, g)
+    kafka.protocol.OffsetDeleteResponse { error: .None, partitions }
+}
+
+// ---------------------------------------------------------------- ACLs
+
+priv const MEM_ANY: i8 = 1
+priv const MEM_PATTERN_MATCH: i8 = 2
+priv const MEM_PATTERN_LITERAL: i8 = 3
+priv const MEM_PATTERN_PREFIXED: i8 = 4
+
+/// Whether filter `f` matches ACL `a`, as Kafka's `AclBindingFilter.matches` decides: a null string
+/// or an "any" code matches anything, and the MATCH pattern type matches the literal name, the
+/// wildcard and every prefix pattern the name starts with.
+priv fn mem_acl_matches(f: kafka.protocol.AclFilterData, a: kafka.protocol.AclBindingData) -> bool {
+    if f.resource_type != MEM_ANY && f.resource_type != a.resource_type {
+        return false
+    }
+    let resource_ok = if f.pattern_type == MEM_PATTERN_MATCH {
+        match f.resource_name {
+            .Some(name) => (a.pattern_type == MEM_PATTERN_LITERAL && (a.resource_name == name || a.resource_name == "*")) || (a.pattern_type == MEM_PATTERN_PREFIXED && name.starts_with(a.resource_name))
+            .None => true
+        }
+    } else {
+        (f.pattern_type == MEM_ANY || f.pattern_type == a.pattern_type) && (f.resource_name is .None || f.resource_name == .Some(a.resource_name.clone()))
+    }
+    if !resource_ok {
+        return false
+    }
+    let principal_ok = match f.principal {
+        .Some(p) => p == a.principal
+        .None => true
+    }
+    let host_ok = match f.host {
+        .Some(h) => h == a.host
+        .None => true
+    }
+    principal_ok && host_ok && (f.operation == MEM_ANY || f.operation == a.operation) && (f.permission == MEM_ANY || f.permission == a.permission)
+}
+
+/// Why an ACL can't be created, or `.None`: Kafka wants a concrete resource type, a literal or prefixed
+/// pattern, a concrete operation and permission, and a principal of the form `Type:name`.
+priv fn mem_refuse_acl(a: kafka.protocol.AclBindingData) -> Option<str> {
+    if a.resource_type < 2 || a.resource_type > 7 {
+        return .Some("Invalid resource type ${a.resource_type}")
+    }
+    if a.pattern_type != MEM_PATTERN_LITERAL && a.pattern_type != MEM_PATTERN_PREFIXED {
+        return .Some("Invalid pattern type ${a.pattern_type}")
+    }
+    if a.operation < 2 || a.operation > 15 {
+        return .Some("Invalid operation ${a.operation}")
+    }
+    if a.permission != 2 && a.permission != 3 {
+        return .Some("Invalid permission type ${a.permission}")
+    }
+    if !a.principal.contains(":") || a.principal.starts_with(":") || a.principal.ends_with(":") {
+        return .Some("Could not parse principal from `${a.principal}` (no colon is present separating the principal type from the principal name)")
+    }
+    if a.resource_name == "" {
+        return .Some("Resource name must not be empty")
+    }
+    .None
+}
+
+priv const MEM_NO_AUTHORIZER: str = "No Authorizer is configured on the broker"
+
+/// DescribeAcls: the matching ACLs, sorted so that those of one resource pattern are neighbours.
+priv fn mem_describe_acls(s: MemState, f: kafka.protocol.AclFilterData, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.DescribeAclsResponse {
+    if err.is_some() {
+        return kafka.protocol.DescribeAclsResponse { error: err, error_message: .None, acls: [] }
+    }
+    if !s.authorizer {
+        return kafka.protocol.DescribeAclsResponse { error: .Some(.SecurityDisabled), error_message: .Some(MEM_NO_AUTHORIZER), acls: [] }
+    }
+    let acls: Vec<kafka.protocol.AclBindingData> = []
+    for a in s.acls {
+        if mem_acl_matches(f, a) {
+            acls.push(a.clone())
+        }
+    }
+    acls.sort_by { a, b => mem_acl_key(a).cmp(mem_acl_key(b)) }
+    kafka.protocol.DescribeAclsResponse { error: .None, error_message: .None, acls }
+}
+
+priv fn mem_acl_key(a: kafka.protocol.AclBindingData) -> str {
+    "${a.resource_type}/${a.pattern_type}/${a.resource_name}"
+}
+
+/// CreateAcls: each ACL is checked on its own; one that exists already is left as it is.
+priv fn mem_create_acls(mut s: MemState, acls: [kafka.protocol.AclBindingData], err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.AclResult> {
+    let out: Vec<kafka.protocol.AclResult> = []
+    for a in acls {
+        if err.is_some() {
+            out.push(kafka.protocol.AclResult { error: err, error_message: .None })
+            continue
+        }
+        if !s.authorizer {
+            out.push(kafka.protocol.AclResult { error: .Some(.SecurityDisabled), error_message: .Some(MEM_NO_AUTHORIZER) })
+            continue
+        }
+        if mem_refuse_acl(a) is .Some(why) {
+            out.push(kafka.protocol.AclResult { error: .Some(.InvalidRequest), error_message: .Some(why) })
+            continue
+        }
+        let exists = for x in s.acls {
+            if mem_same_acl(x, a) { break true }
+        } else { false }
+        if !exists {
+            s.acls.push(a.clone())
+        }
+        out.push(kafka.protocol.AclResult { error: .None, error_message: .None })
+    }
+    out
+}
+
+priv fn mem_same_acl(x: kafka.protocol.AclBindingData, a: kafka.protocol.AclBindingData) -> bool {
+    x.resource_type == a.resource_type && x.resource_name == a.resource_name && x.pattern_type == a.pattern_type && x.principal == a.principal && x.host == a.host && x.operation == a.operation && x.permission == a.permission
+}
+
+/// DeleteAcls: each filter deletes what it matches and reports it.
+priv fn mem_delete_acls(mut s: MemState, filters: [kafka.protocol.AclFilterData], err: Option<kafka.protocol.ErrorCode>) -> Vec<kafka.protocol.DeleteAclsResult> {
+    let out: Vec<kafka.protocol.DeleteAclsResult> = []
+    for f in filters {
+        if err.is_some() {
+            out.push(kafka.protocol.DeleteAclsResult { error: err, error_message: .None, matching: [] })
+            continue
+        }
+        if !s.authorizer {
+            out.push(kafka.protocol.DeleteAclsResult { error: .Some(.SecurityDisabled), error_message: .Some(MEM_NO_AUTHORIZER), matching: [] })
+            continue
+        }
+        let matching: Vec<kafka.protocol.DeletedAcl> = []
+        for a in s.acls {
+            if mem_acl_matches(f, a) {
+                matching.push(kafka.protocol.DeletedAcl { error: .None, error_message: .None, acl: a.clone() })
+            }
+        }
+        s.acls.retain { a => !mem_acl_matches(f, a) }
+        out.push(kafka.protocol.DeleteAclsResult { error: .None, error_message: .None, matching })
+    }
+    out
+}
+
+/// `s` with ASCII capitals made small.
+priv fn mem_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        b.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}

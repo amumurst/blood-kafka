@@ -26,6 +26,14 @@ pub fn kafka_2_1_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.ADD_OFFSETS_TO_TXN.key, min: 0, max: 1 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.END_TXN.key, min: 0, max: 1 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.TXN_OFFSET_COMMIT.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_GROUPS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.LIST_GROUPS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_ACLS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_ACLS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_ACLS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_CONFIGS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_PARTITIONS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 1 },
     ]
 }
 
@@ -51,6 +59,16 @@ pub fn kafka_2_8_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.ADD_OFFSETS_TO_TXN.key, min: 0, max: 3 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.END_TXN.key, min: 0, max: 3 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.TXN_OFFSET_COMMIT.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_GROUPS.key, min: 0, max: 5 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.LIST_GROUPS.key, min: 0, max: 4 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_ACLS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_ACLS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_ACLS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_CONFIGS.key, min: 0, max: 4 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_PARTITIONS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.OFFSET_DELETE.key, min: 0, max: 0 },
     ]
 }
 
@@ -76,6 +94,16 @@ pub fn kafka_3_9_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.ADD_OFFSETS_TO_TXN.key, min: 0, max: 4 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.END_TXN.key, min: 0, max: 4 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.TXN_OFFSET_COMMIT.key, min: 0, max: 4 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_GROUPS.key, min: 0, max: 5 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.LIST_GROUPS.key, min: 0, max: 5 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_ACLS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_ACLS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_ACLS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_CONFIGS.key, min: 0, max: 4 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_PARTITIONS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.OFFSET_DELETE.key, min: 0, max: 0 },
     ]
 }
 
@@ -101,5 +129,15 @@ pub fn kafka_4_0_versions() -> Vec<kafka.protocol.ApiVersionRange> {
         kafka.protocol.ApiVersionRange { key: kafka.protocol.ADD_OFFSETS_TO_TXN.key, min: 0, max: 4 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.END_TXN.key, min: 0, max: 5 },
         kafka.protocol.ApiVersionRange { key: kafka.protocol.TXN_OFFSET_COMMIT.key, min: 0, max: 5 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_GROUPS.key, min: 0, max: 6 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.LIST_GROUPS.key, min: 0, max: 5 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_ACLS.key, min: 1, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_ACLS.key, min: 1, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_ACLS.key, min: 1, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DESCRIBE_CONFIGS.key, min: 1, max: 4 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.CREATE_PARTITIONS.key, min: 0, max: 3 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.DELETE_GROUPS.key, min: 0, max: 2 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.INCREMENTAL_ALTER_CONFIGS.key, min: 0, max: 1 },
+        kafka.protocol.ApiVersionRange { key: kafka.protocol.OFFSET_DELETE.key, min: 0, max: 0 },
     ]
 }

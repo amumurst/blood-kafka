@@ -1,0 +1,549 @@
+/// Topic and broker configs (DescribeConfigs, IncrementalAlterConfigs) and adding partitions to a topic
+/// (CreatePartitions), with the well-known topic configs as typed values.
+namespace kafka
+
+/// What a config belongs to (Java's `ConfigResource`).
+@derive(Eq)
+pub enum ConfigResource {
+    /// A topic's configs (`ConfigResource.Type.TOPIC`).
+    Topic { name: str }
+    /// One broker's configs (`Type.BROKER` with the broker's id as the name). Requests for it go to that
+    /// broker, as Kafka wants.
+    Broker { id: kafka.protocol.NodeId }
+    /// The cluster-wide default of every broker, which a broker's own setting overrides (`Type.BROKER`
+    /// with an empty name).
+    AllBrokers
+}
+
+/// The resource in a sentence, for errors.
+pub fn ConfigResource.show(r: ConfigResource) -> str {
+    match r {
+        .Topic { name } => "topic $name"
+        .Broker { id } => "broker ${id.to_i32()}"
+        .AllBrokers => "the cluster-wide broker defaults"
+    }
+}
+
+priv fn ConfigResource.wire_type(r: ConfigResource) -> i8 {
+    match r {
+        .Topic { .. } => kafka.protocol.CONFIG_RESOURCE_TOPIC
+        .Broker { .. } | .AllBrokers => kafka.protocol.CONFIG_RESOURCE_BROKER
+    }
+}
+
+priv fn ConfigResource.wire_name(r: ConfigResource) -> str {
+    match r {
+        .Topic { name } => name.clone()
+        .Broker { id } => "${id.to_i32()}"
+        .AllBrokers => ""
+    }
+}
+
+/// `cleanup.policy`: what happens to old log segments.
+@derive(Copy, Eq, Show)
+pub enum CleanupPolicy {
+    /// Delete segments past the retention time or size (`delete`, the default).
+    Delete
+    /// Keep the last record of each key (`compact`).
+    Compact
+    /// Both (`compact,delete`).
+    CompactAndDelete
+}
+
+/// `compression.type` of a topic: what the broker stores.
+@derive(Copy, Eq, Show)
+pub enum TopicCompression {
+    /// Whatever the producer sent (`producer`, the default).
+    Producer
+    Uncompressed
+    Gzip
+    Snappy
+    Lz4
+    Zstd
+}
+
+/// `message.timestamp.type`: which time a record's timestamp is.
+@derive(Copy, Eq, Show)
+pub enum TimestampType {
+    /// The producer's (`CreateTime`, the default).
+    CreateTime
+    /// The broker's, when it appended the record (`LogAppendTime`).
+    LogAppendTime
+}
+
+/// `retention.ms`: how long a topic keeps records.
+@derive(Copy, Eq)
+pub enum RetentionTime {
+    /// No limit (-1).
+    Forever
+    For(std.time.Duration)
+}
+
+/// A size in bytes of a whole log, which may pass 2 GiB.
+pub type LogBytes = u64 where self > 0 && self <= 9_223_372_036_854_775_807
+
+/// `retention.bytes`: how much each partition keeps.
+@derive(Copy, Eq)
+pub enum RetentionSize {
+    /// No limit (-1, the default).
+    Unlimited
+    Bytes(LogBytes)
+}
+
+/// A config value: the well-known topic configs typed, anything else by Kafka's name and value text.
+/// For `alter_configs`, and what `ConfigEntry.config` reads back.
+@derive(Eq)
+pub enum Config {
+    /// `cleanup.policy`.
+    CleanupPolicy(CleanupPolicy)
+    /// `compression.type`.
+    Compression(TopicCompression)
+    /// `retention.ms`.
+    RetentionTime(RetentionTime)
+    /// `retention.bytes`.
+    RetentionSize(RetentionSize)
+    /// `segment.bytes`: when a log segment is rolled, by size.
+    SegmentSize(ByteCount)
+    /// `segment.ms`: when a log segment is rolled, by age.
+    SegmentTime(std.time.Duration)
+    /// `max.message.bytes`: the largest record batch the topic takes.
+    MaxMessageSize(ByteCount)
+    /// `min.insync.replicas`: how many replicas an `acks=all` write needs.
+    MinInsyncReplicas(ReplicaCount)
+    /// `delete.retention.ms`: how long a compacted topic keeps tombstones.
+    DeleteRetention(std.time.Duration)
+    /// `min.compaction.lag.ms`: how long a record stays uncompacted.
+    MinCompactionLag(std.time.Duration)
+    /// `message.timestamp.type`.
+    MessageTimestampType(TimestampType)
+    /// `unclean.leader.election.enable`.
+    UncleanLeaderElection(bool)
+    /// Any other config, by its Kafka name, with its value as Kafka writes it. Also what a well-known
+    /// config reads back as when its value doesn't fit the typed one.
+    Other { name: str, value: str }
+}
+
+/// The config's Kafka name.
+pub fn Config.name(c: Config) -> str {
+    match c {
+        .CleanupPolicy(_) => "cleanup.policy"
+        .Compression(_) => "compression.type"
+        .RetentionTime(_) => "retention.ms"
+        .RetentionSize(_) => "retention.bytes"
+        .SegmentSize(_) => "segment.bytes"
+        .SegmentTime(_) => "segment.ms"
+        .MaxMessageSize(_) => "max.message.bytes"
+        .MinInsyncReplicas(_) => "min.insync.replicas"
+        .DeleteRetention(_) => "delete.retention.ms"
+        .MinCompactionLag(_) => "min.compaction.lag.ms"
+        .MessageTimestampType(_) => "message.timestamp.type"
+        .UncleanLeaderElection(_) => "unclean.leader.election.enable"
+        .Other { name, .. } => name.clone()
+    }
+}
+
+/// The config's value as Kafka writes it.
+pub fn Config.value(c: Config) -> str {
+    match c {
+        .CleanupPolicy(p) => match p {
+            .Delete => "delete"
+            .Compact => "compact"
+            .CompactAndDelete => "compact,delete"
+        }
+        .Compression(t) => match t {
+            .Producer => "producer"
+            .Uncompressed => "uncompressed"
+            .Gzip => "gzip"
+            .Snappy => "snappy"
+            .Lz4 => "lz4"
+            .Zstd => "zstd"
+        }
+        .RetentionTime(r) => match r {
+            .Forever => "-1"
+            .For(d) => "${duration_ms(d)}"
+        }
+        .RetentionSize(r) => match r {
+            .Unlimited => "-1"
+            .Bytes(n) => {
+                let raw: u64 = n
+                "$raw"
+            }
+        }
+        .SegmentSize(n) | .MaxMessageSize(n) => {
+            let raw: u32 = n
+            "$raw"
+        }
+        .SegmentTime(d) | .DeleteRetention(d) | .MinCompactionLag(d) => "${duration_ms(d)}"
+        .MinInsyncReplicas(n) => {
+            let raw: u16 = n
+            "$raw"
+        }
+        .MessageTimestampType(t) => match t {
+            .CreateTime => "CreateTime"
+            .LogAppendTime => "LogAppendTime"
+        }
+        .UncleanLeaderElection(b) => if b { "true" } else { "false" }
+        .Other { value, .. } => value.clone()
+    }
+}
+
+/// The typed config for a name and value, as Kafka writes them: a well-known config whose value fits
+/// its type, else `.Other`.
+pub fn Config.parse(name: str, value: str) -> Config {
+    let typed: Option<Config> = if name == "cleanup.policy" {
+        parse_cleanup_policy(value).map { move p => Config.CleanupPolicy(p) }
+    } else if name == "compression.type" {
+        parse_topic_compression(value).map { move t => Config.Compression(t) }
+    } else if name == "retention.ms" {
+        if value == "-1" { .Some(Config.RetentionTime(.Forever)) } else { parse_config_ms(value).map { move d => Config.RetentionTime(.For(d)) } }
+    } else if name == "retention.bytes" {
+        if value == "-1" { .Some(Config.RetentionSize(.Unlimited)) } else { config_log_bytes(parse_config_u64(value)) }
+    } else if name == "segment.bytes" {
+        config_byte_count(parse_config_u64(value)).map { move n => Config.SegmentSize(n) }
+    } else if name == "max.message.bytes" {
+        config_byte_count(parse_config_u64(value)).map { move n => Config.MaxMessageSize(n) }
+    } else if name == "segment.ms" {
+        parse_config_ms(value).map { move d => Config.SegmentTime(d) }
+    } else if name == "delete.retention.ms" {
+        parse_config_ms(value).map { move d => Config.DeleteRetention(d) }
+    } else if name == "min.compaction.lag.ms" {
+        parse_config_ms(value).map { move d => Config.MinCompactionLag(d) }
+    } else if name == "min.insync.replicas" {
+        match parse_config_u64(value) {
+            .Some(n) if n <= 32_767 => ReplicaCount.check(n.to_u16()).map { move r => Config.MinInsyncReplicas(r) }
+            _ => .None
+        }
+    } else if name == "message.timestamp.type" {
+        if value == "CreateTime" { .Some(Config.MessageTimestampType(.CreateTime)) } else if value == "LogAppendTime" { .Some(Config.MessageTimestampType(.LogAppendTime)) } else { .None }
+    } else if name == "unclean.leader.election.enable" {
+        if value == "true" { .Some(Config.UncleanLeaderElection(true)) } else if value == "false" { .Some(Config.UncleanLeaderElection(false)) } else { .None }
+    } else {
+        .None
+    }
+    typed ?? Config.Other { name: name.clone(), value: value.clone() }
+}
+
+priv fn parse_cleanup_policy(value: str) -> Option<CleanupPolicy> {
+    let compact = false
+    let delete = false
+    for part in value.split(",") {
+        let p = part.trim()
+        if p == "compact" {
+            compact = true
+        } else if p == "delete" {
+            delete = true
+        } else {
+            return .None
+        }
+    }
+    if compact && delete { .Some(.CompactAndDelete) } else if compact { .Some(.Compact) } else if delete { .Some(.Delete) } else { .None }
+}
+
+priv fn parse_topic_compression(value: str) -> Option<TopicCompression> {
+    if value == "producer" { .Some(.Producer) }
+    else if value == "uncompressed" { .Some(.Uncompressed) }
+    else if value == "gzip" { .Some(.Gzip) }
+    else if value == "snappy" { .Some(.Snappy) }
+    else if value == "lz4" { .Some(.Lz4) }
+    else if value == "zstd" { .Some(.Zstd) }
+    else { .None }
+}
+
+priv fn parse_config_u64(value: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    parsed
+}
+
+/// Milliseconds as a duration, if it fits one (about 292 years).
+priv fn parse_config_ms(value: str) -> Option<std.time.Duration> {
+    match parse_config_u64(value) {
+        .Some(ms) if ms <= 9_223_372_036_854 => .Some(std.time.millis(ms.to_i64()))
+        _ => .None
+    }
+}
+
+priv fn config_byte_count(o: Option<u64>) -> Option<ByteCount> {
+    match o {
+        .Some(n) if n <= 2_147_483_647 => ByteCount.check(n.to_u32())
+        _ => .None
+    }
+}
+
+priv fn config_log_bytes(o: Option<u64>) -> Option<Config> {
+    match o {
+        .Some(n) => LogBytes.check(n).map { move b => Config.RetentionSize(.Bytes(b)) }
+        .None => .None
+    }
+}
+
+/// Where a config's value comes from (Java's `ConfigEntry.ConfigSource`).
+@derive(Copy, Eq, Show)
+pub enum ConfigSource {
+    /// Set on the topic.
+    DynamicTopic
+    /// Set dynamically on this broker.
+    DynamicBroker
+    /// Set dynamically as the default of every broker.
+    DynamicDefaultBroker
+    /// Set in the broker's properties file.
+    StaticBroker
+    /// Kafka's default.
+    Default
+    /// Set dynamically on a broker's logger.
+    DynamicBrokerLogger
+    /// A client metrics subscription's.
+    ClientMetrics
+    /// Set on a group.
+    Group
+    /// A source this client doesn't know.
+    Unknown
+}
+
+priv fn config_source(code: i8) -> ConfigSource {
+    if code == 1 { .DynamicTopic }
+    else if code == 2 { .DynamicBroker }
+    else if code == 3 { .DynamicDefaultBroker }
+    else if code == 4 { .StaticBroker }
+    else if code == 5 { .Default }
+    else if code == 6 { .DynamicBrokerLogger }
+    else if code == 7 { .ClientMetrics }
+    else if code == 8 { .Group }
+    else { .Unknown }
+}
+
+/// A config's type, as the broker reports it (Kafka 2.6 or newer; `.Unknown` before).
+@derive(Copy, Eq, Show)
+pub enum ConfigType {
+    Boolean
+    String
+    Int
+    Short
+    Long
+    Double
+    List
+    Class
+    Password
+    Unknown
+}
+
+priv fn config_type(code: i8) -> ConfigType {
+    if code == 1 { .Boolean }
+    else if code == 2 { .String }
+    else if code == 3 { .Int }
+    else if code == 4 { .Short }
+    else if code == 5 { .Long }
+    else if code == 6 { .Double }
+    else if code == 7 { .List }
+    else if code == 8 { .Class }
+    else if code == 9 { .Password }
+    else { .Unknown }
+}
+
+/// The same setting at another level: a topic's own value, a broker default, Kafka's default.
+pub struct ConfigSynonym {
+    pub name: str
+    pub value: Option<str>
+    pub source: ConfigSource
+}
+
+/// One config of a resource (Java's `ConfigEntry`).
+pub struct ConfigEntry {
+    pub name: str
+    /// `.None` for a sensitive config, which brokers never send.
+    pub value: Option<str>
+    pub source: ConfigSource
+    pub read_only: bool
+    pub sensitive: bool
+    /// The levels the value could come from, the one in effect first; empty unless asked for.
+    pub synonyms: Vec<ConfigSynonym>
+    pub kind: ConfigType
+    /// Empty unless asked for (Kafka 2.6 or newer).
+    pub documentation: Option<str>
+}
+
+/// The value typed, if there is one (`Config.parse`).
+pub fn ConfigEntry.config(e: ConfigEntry) -> Option<Config> {
+    match e.value {
+        .Some(v) => .Some(Config.parse(e.name, v))
+        .None => .None
+    }
+}
+
+/// Whether the value is Kafka's default, set nowhere.
+pub fn ConfigEntry.is_default(e: ConfigEntry) -> bool {
+    e.source == .Default
+}
+
+/// A resource's configs, in the order the broker sent them.
+pub struct ResourceConfigs {
+    pub resource: ConfigResource
+    pub entries: Vec<ConfigEntry>
+}
+
+/// The entry called `name`, if the broker sent one.
+pub fn ResourceConfigs.get(r: ResourceConfigs, name: str) -> Option<ConfigEntry> {
+    for e in r.entries {
+        if e.name == name {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// What `describe_configs` asks for besides the values (Java's `DescribeConfigsOptions`).
+@derive(Copy)
+pub struct DescribeConfigsOptions {
+    /// `includeSynonyms`: each config's synonyms.
+    pub synonyms: bool = false
+    /// `includeDocumentation`: each config's documentation (Kafka 2.6 or newer).
+    pub documentation: bool = false
+}
+
+/// The configs of each resource, in the order given (Java's `Admin.describeConfigs`). A broker's go to
+/// that broker; topics and the cluster-wide defaults to any broker. Fails with the first resource's
+/// error, such as `UNKNOWN_TOPIC_OR_PARTITION`.
+pub fn describe_configs(resources: [ConfigResource], options: DescribeConfigsOptions = DescribeConfigsOptions {}) -> Vec<ResourceConfigs> needs { Kafka } fails { ClientError } {
+    let out: Vec<ResourceConfigs> = []
+    for r in resources {
+        let request = kafka.protocol.DescribeConfigsRequest {
+            resources: [kafka.protocol.DescribeConfigsResource { resource_type: r.wire_type(), resource_name: r.wire_name() }],
+            include_synonyms: options.synonyms,
+            include_documentation: options.documentation,
+        }
+        let node = config_node(r)?
+        let reply = call(node, default_options()) { h => kafka.protocol.encode_describe_configs_request(h, request) }?
+        let results = try { kafka.protocol.decode_describe_configs_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("describe configs response", move e)
+        }
+        for res in results {
+            if res.error is .Some(error) {
+                fail ClientError.Broker { context: "describing the configs of ${r.show()}", error, message: res.error_message.clone() }
+            }
+            let entries: Vec<ConfigEntry> = []
+            for c in res.configs {
+                let synonyms: Vec<ConfigSynonym> = [ConfigSynonym { name: s.name.clone(), value: s.value.clone(), source: config_source(s.source) } for s in c.synonyms]
+                entries.push(ConfigEntry { name: c.name.clone(), value: c.value.clone(), source: config_source(c.source), read_only: c.read_only, sensitive: c.sensitive, synonyms, kind: config_type(c.config_type), documentation: c.documentation.clone() })
+            }
+            out.push(ResourceConfigs { resource: r.clone(), entries })
+        }
+    }
+    out
+}
+
+/// Where a config request for `r` goes: the broker itself, else any broker (the controller, as metadata
+/// names it).
+priv fn config_node(r: ConfigResource) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+    match r {
+        .Broker { id } => {
+            if !Kafka.broker_ids().contains(id) {
+                let none: Vec<str> = []
+                Kafka.refresh_metadata(none)?
+            }
+            id
+        }
+        .Topic { .. } | .AllBrokers => controller_node()?
+    }
+}
+
+/// One change to a config (Java's `AlterConfigOp`).
+@derive(Eq)
+pub enum ConfigChange {
+    /// Set it (`SET`).
+    Set(Config)
+    /// Forget what is set at this level, so the next level's value applies (`DELETE`): for a topic, the
+    /// brokers' default.
+    Reset { name: str }
+    /// Add values to a list config such as `cleanup.policy` (`APPEND`). Topics only.
+    Append(Config)
+    /// Remove values from a list config (`SUBTRACT`). Topics only.
+    Subtract(Config)
+}
+
+/// The changes to one resource's configs.
+pub struct ConfigChanges {
+    pub resource: ConfigResource
+    pub changes: Vec<ConfigChange>
+}
+
+/// Whether an admin change is made or only checked.
+@derive(Copy, Eq, Show)
+pub enum AlterMode {
+    /// Make it.
+    Apply
+    /// Change nothing: the broker checks the request and answers as if it had made it (Java's
+    /// `validateOnly`).
+    Validate
+}
+
+priv fn ConfigChange.wire(c: ConfigChange) -> kafka.protocol.AlterableConfig {
+    match c {
+        .Set(v) => kafka.protocol.AlterableConfig { name: v.name(), op: kafka.protocol.CONFIG_OP_SET, value: .Some(v.value()) }
+        .Reset { name } => kafka.protocol.AlterableConfig { name: name.clone(), op: kafka.protocol.CONFIG_OP_DELETE, value: .None }
+        .Append(v) => kafka.protocol.AlterableConfig { name: v.name(), op: kafka.protocol.CONFIG_OP_APPEND, value: .Some(v.value()) }
+        .Subtract(v) => kafka.protocol.AlterableConfig { name: v.name(), op: kafka.protocol.CONFIG_OP_SUBTRACT, value: .Some(v.value()) }
+    }
+}
+
+/// Changes configs of topics and brokers (Java's `Admin.incrementalAlterConfigs`), each resource's
+/// changes in one request to where `describe_configs` would ask. Fails with the first resource's error,
+/// such as `INVALID_CONFIG`; resources before it are changed. Needs Kafka 2.3 or newer.
+pub fn alter_configs(changes: [ConfigChanges], mode: AlterMode = .Apply) needs { Kafka } fails { ClientError } {
+    for c in changes {
+        let request = kafka.protocol.IncrementalAlterConfigsRequest {
+            resources: [kafka.protocol.AlterConfigsResource { resource_type: c.resource.wire_type(), resource_name: c.resource.wire_name(), configs: [x.wire() for x in c.changes] }],
+            validate_only: mode == .Validate,
+        }
+        let node = config_node(c.resource)?
+        let opts = kafka.protocol.CallOptions<kafka.protocol.IncrementalAlterConfigsApi> { feature: .Some(kafka.protocol.INCREMENTAL_ALTER_CONFIGS_FEATURE) }
+        let reply = call(node, opts) { h => kafka.protocol.encode_incremental_alter_configs_request(h, request) }?
+        let results = try { kafka.protocol.decode_incremental_alter_configs_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("incremental alter configs response", move e)
+        }
+        for r in results {
+            if r.error is .Some(error) {
+                fail ClientError.Broker { context: "altering the configs of ${c.resource.show()}", error, message: r.error_message.clone() }
+            }
+        }
+    }
+}
+
+/// A topic's new partition count for `create_partitions` (Java's `NewPartitions.increaseTo`).
+pub struct NewPartitions {
+    pub topic: str
+    /// The total after the change, more than the topic has.
+    pub total: PartitionCount
+}
+
+/// Adds partitions to topics (Java's `Admin.createPartitions`); the controller places them. Fails with
+/// the first topic's error, such as `INVALID_PARTITIONS` for a count that doesn't grow. `timeout` is
+/// how long the controller may take. Records with keys may map to other partitions afterwards.
+pub fn create_partitions(topics: [NewPartitions], timeout: std.time.Duration, mode: AlterMode = .Apply) needs { Kafka } fails { ClientError } {
+    let request = kafka.protocol.CreatePartitionsRequest {
+        topics: [kafka.protocol.CreatePartitionsTopic { name: t.topic.clone(), count: t.total.to_i32() } for t in topics],
+        timeout_ms: wire_ms(timeout),
+        validate_only: mode == .Validate,
+    }
+    let attempt: u32 = 0
+    loop {
+        let node = controller_node()?
+        let wait = std.time.nanos(duration_ns(timeout) + duration_ns(Kafka.settings().request_timeout))
+        let reply = call(node, kafka.protocol.CallOptions<kafka.protocol.CreatePartitionsApi> { timeout: .Some(wait) }) { h => kafka.protocol.encode_create_partitions_request(h, request) }?
+        let results = try { kafka.protocol.decode_create_partitions_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("create partitions response", move e)
+        }
+        let moved = results.any { r => r.error == .Some(kafka.protocol.ErrorCode.NotController) }
+        if moved && attempt < Kafka.settings().retries {
+            attempt += 1
+            Kafka.forget_controller()
+            continue
+        }
+        for r in results {
+            if r.error is .Some(error) {
+                fail ClientError.Broker { context: "adding partitions to ${r.name}", error, message: r.error_message.clone() }
+            }
+        }
+        let names: Vec<str> = [t.topic.clone() for t in topics]
+        Kafka.forget_topics(names)
+        return
+    }
+}
