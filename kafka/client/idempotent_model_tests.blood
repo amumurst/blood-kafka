@@ -1,0 +1,309 @@
+namespace kafka
+
+// A model-based test of the idempotent Producer: random sends to two partitions, interleaved with lost
+// replies, dropped requests, replies delayed past the request timeout or past the delivery deadline,
+// retriable and fatal error codes, resending what a failed send handed back as unsent, and clock moves.
+// At the end both partitions are read back: each record is there at most once, every record a send
+// said it wrote is there (at the offset it said), no record handed back as unsent is there unless it
+// was resent, and within a partition records are in the order they were sent. Records in doubt may or
+// may not be there.
+//
+// Each seed runs IDEMPOTENT_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: idempotent"`
+// runs a longer campaign.
+
+const IDEMPOTENT_MODEL_TRIALS: u64 = 40
+const IDEMPOTENT_MODEL_STEPS: u64 = 16
+const IDEMPOTENT_MODEL_PARTITIONS: i32 = 2
+
+@derive(Copy)
+struct SendStep {
+    /// 0 to 9: a send, after the fault `fault` picks; 10: resend the last unsent records; 11: advance the clock.
+    kind: u64
+    fault: u64
+    /// How many records, and where they go.
+    count: u64
+    spread: u64
+}
+
+fn draw_send_step(mut t: std.Tape) -> SendStep {
+    SendStep { kind: t.pick(12), fault: t.pick(15), count: t.pick(4), spread: t.pick(8) }
+}
+
+/// What the caller was told about a record.
+@derive(Copy, Eq, Show)
+enum Told {
+    /// Not sent yet, or unsent and not resent.
+    Unsent
+    Written
+    InDoubt
+}
+
+struct SentRecord {
+    value: str
+    partition: i32
+    told: Told = .Unsent
+    /// Where a send said it was written; -1 when the offset is unknown (DUPLICATE_SEQUENCE_NUMBER).
+    offset: i64 = -1
+    /// The position of the last send that carried it, among all records sent: the order it must keep.
+    ordinal: u64 = 0
+}
+
+struct IdempotentModel {
+    records: Vec<SentRecord> = []
+    /// Indices into `records` of what the last failed send handed back as unsent.
+    unsent: Vec<u64> = []
+    next_ordinal: u64 = 1
+    log: Vec<str> = []
+    violation: Option<str> = .None
+}
+
+fn IdempotentModel.note(mut m: IdempotentModel, move line: str) {
+    m.log.push(line)
+}
+
+fn IdempotentModel.violate(mut m: IdempotentModel, move why: str) {
+    if m.violation.is_none() {
+        m.violation = .Some(why)
+    }
+}
+
+/// Scripts the fault of a send: a lost reply, a dropped request, a slow reply, or an error code.
+fn produce_fault(f: u64) -> str needs { MemoryControl } {
+    let produce = kafka.protocol.PRODUCE.key
+    match f {
+        1 => MemoryControl.drop_reply_next(produce)
+        2 => MemoryControl.drop_next(produce)
+        3 => MemoryControl.delay_next(produce, std.time.seconds(31))
+        4 => MemoryControl.delay_next(produce, std.time.seconds(130))
+        5 => MemoryControl.error_next(produce, .NotLeaderOrFollower)
+        6 => MemoryControl.error_next(produce, .RequestTimedOut)
+        7 => MemoryControl.error_next(produce, .NotEnoughReplicasAfterAppend)
+        8 => MemoryControl.error_next(produce, .MessageTooLarge)
+        9 => MemoryControl.error_next(produce, .OutOfOrderSequenceNumber)
+        10 => MemoryControl.error_next(produce, .UnknownProducerId)
+        11 => {
+            MemoryControl.drop_reply_next(produce)
+            MemoryControl.drop_reply_next(produce)
+        }
+        12 => {
+            // Every attempt is written but answered too late, until the delivery deadline passes.
+            for _ in 0..5 {
+                MemoryControl.delay_next(produce, std.time.seconds(31))
+            }
+        }
+        _ => return ""
+    }
+    let names: Vec<str> = ["", "lost reply", "dropped request", "reply after 31 s", "reply after 130 s", "NOT_LEADER_OR_FOLLOWER", "REQUEST_TIMED_OUT", "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "MESSAGE_TOO_LARGE", "OUT_OF_ORDER_SEQUENCE_NUMBER", "UNKNOWN_PRODUCER_ID", "two lost replies", "every reply too late"]
+    "${names[f]}, "
+}
+
+/// Sends the records at `which` (indices into `m.records`) and records what the send said.
+fn IdempotentModel.send(mut m: IdempotentModel, mut p: Producer, which: [u64], what: str) needs { Kafka } {
+    let batch: Vec<ProducerRecord> = []
+    for i in which {
+        let r = m.records[i]
+        batch.push(ProducerRecord { topic: "t", partition: .Some(r.partition), value: bytes(r.value) })
+        m.records[i].ordinal = m.next_ordinal
+        m.next_ordinal += 1
+    }
+    let sent = try p.send(batch)
+    match move sent {
+        .Ok(meta) => {
+            if meta.len() != which.len() {
+                m.violate("send of ${which.len()} returned ${meta.len()} metadata")
+                return
+            }
+            for j in 0..which.len() {
+                m.told_written(which[j], meta[j])
+            }
+            m.note("${what}send ${which.len()} -> ok")
+        }
+        .Err(e) => {
+            m.note("${what}send ${which.len()} -> ${e.show()}")
+            m.judge_error(which, e)
+        }
+    }
+}
+
+fn IdempotentModel.told_written(mut m: IdempotentModel, i: u64, meta: RecordMetadata) {
+    if meta.partition != m.records[i].partition {
+        m.violate("${m.records[i].value} was sent to p${m.records[i].partition}, written to p${meta.partition}")
+    }
+    m.records[i].told = .Written
+    m.records[i].offset = meta.offset
+}
+
+/// Checks a `SendError` accounts for every record once, and records what it said about each.
+fn IdempotentModel.judge_error(mut m: IdempotentModel, which: [u64], e: SendError) {
+    if e.written.len() != which.len() {
+        m.violate("a SendError for ${which.len()} records has ${e.written.len()} written entries")
+        return
+    }
+    let missing: u64 = 0
+    for w in e.written {
+        if w.is_none() {
+            missing += 1
+        }
+    }
+    if missing != e.unsent.len() + e.in_doubt.len() {
+        m.violate("a SendError leaves $missing records unwritten, but hands back ${e.unsent.len()} unsent and ${e.in_doubt.len()} in doubt")
+        return
+    }
+    let unsent_values: Vec<str> = [text(r.value) for r in e.unsent]
+    let doubt_values: Vec<str> = [text(r.value) for r in e.in_doubt]
+    m.unsent = []
+    for j in 0..which.len() {
+        let i = which[j]
+        let v = m.records[i].value.clone()
+        match e.written[j] {
+            .Some(meta) => m.told_written(i, meta)
+            .None => {
+                if unsent_values.contains(v) {
+                    m.records[i].told = .Unsent
+                    m.unsent.push(i)
+                } else if doubt_values.contains(v) {
+                    m.records[i].told = .InDoubt
+                } else {
+                    m.violate("$v is neither written, unsent nor in doubt")
+                }
+            }
+        }
+    }
+}
+
+fn IdempotentModel.step(mut m: IdempotentModel, mut p: Producer, s: SendStep) needs { Kafka, MemoryControl, std.sys.Clock } {
+    if s.kind == 10 {
+        if m.unsent.is_empty() {
+            m.note("resend: nothing unsent")
+            return
+        }
+        let again = m.unsent.clone()
+        m.unsent = []
+        m.send(mut p, again, "resend unsent: ")
+        return
+    }
+    if s.kind == 11 {
+        std.sys.Clock.sleep(std.time.seconds(5))
+        m.note("advance 5 s")
+        return
+    }
+    let what = produce_fault(s.fault)
+    let which: Vec<u64> = []
+    for j in 0..(s.count + 1) {
+        let partition = ((s.spread >> j) & 1).to_i32() % IDEMPOTENT_MODEL_PARTITIONS
+        which.push(m.records.len())
+        m.records.push(SentRecord { value: "r${m.records.len()}", partition })
+    }
+    m.send(mut p, which, what)
+}
+
+/// Reads both partitions back and checks every promise against them.
+fn IdempotentModel.check_log(mut m: IdempotentModel) needs { Kafka } {
+    for part in 0..IDEMPOTENT_MODEL_PARTITIONS {
+        let read = try partition_log(part)
+        let log = match move read {
+            .Ok(l) => l
+            .Err(e) => {
+                m.violate("reading p$part failed: ${e.show()}")
+                return
+            }
+        }
+        let last_ordinal: u64 = 0
+        for o in 0..log.len() {
+            let v = log[o].clone()
+            let found = for i in 0..m.records.len() {
+                if m.records[i].value == v {
+                    break Option<u64>.Some(i)
+                }
+            } else { .None }
+            let .Some(i) = found else {
+                m.violate("p$part@$o holds $v, which was never sent")
+                continue
+            }
+            let r = m.records[i]
+            if r.partition != part {
+                m.violate("$v was sent to p${r.partition}, found in p$part")
+            }
+            if r.told == .Unsent {
+                m.violate("$v was handed back as unsent (and not resent), yet it is in p$part@$o")
+            }
+            if r.told == .Written && r.offset >= 0 && r.offset != o.to_i64() {
+                m.violate("$v was said to be written at ${r.offset}, it is at p$part@$o")
+            }
+            if r.ordinal <= last_ordinal {
+                m.violate("p$part: $v (sent as #${r.ordinal}) comes after a record sent as #$last_ordinal")
+            }
+            last_ordinal = r.ordinal
+            for later in (o + 1)..log.len() {
+                if log[later] == v {
+                    m.violate("$v is in p$part twice, at $o and $later")
+                }
+            }
+        }
+        for r in m.records {
+            if r.partition == part && r.told == .Written && !log.contains(r.value) {
+                m.violate("${r.value} was said to be written, but p$part doesn't hold it")
+            }
+        }
+    }
+}
+
+/// Every value in a partition of `t`, in offset order.
+fn partition_log(partition: i32) -> Vec<str> needs { Kafka } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0) })
+    cons.assign("t", .Some([partition]), .Earliest)?
+    let found: Vec<str> = []
+    let idle: u64 = 0
+    while idle < 2 {
+        let got = cons.poll()?
+        if got.is_empty() {
+            idle += 1
+        }
+        for r in got {
+            found.push(text(r.value))
+        }
+    }
+    found
+}
+
+fn run_idempotent_model(steps: [SendStep]) -> IdempotentModel needs { Kafka, MemoryControl, std.sys.Clock } {
+    let m = IdempotentModel {}
+    let made = try Producer.new(ProducerConfig {})
+    let p = match move made {
+        .Ok(p) => p
+        .Err(e) => {
+            m.violate("Producer.new failed: ${e.show()}")
+            return m
+        }
+    }
+    for s in steps {
+        m.step(mut p, s)
+        if m.violation.is_some() {
+            return m
+        }
+    }
+    m.check_log()
+    m
+}
+
+fn idempotent_model_on_memory(steps: [SendStep]) -> IdempotentModel needs { Network, MemoryControl, std.sys.Clock } {
+    MemoryControl.create_topic("t", IDEMPOTENT_MODEL_PARTITIONS)
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_idempotent_model(steps) } }
+    match move ran {
+        .Ok(m) => m
+        .Err(e) => {
+            let m = IdempotentModel {}
+            m.violate("connecting failed: ${e.show()}")
+            m
+        }
+    }
+}
+
+test "model: idempotent producer writes each record at most once, in order, and keeps its promises" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 15_485_863 + 5, trials: IDEMPOTENT_MODEL_TRIALS, name: "idempotent model" }) { mut t =>
+        let steps = t.vec<SendStep>(IDEMPOTENT_MODEL_STEPS) { mut t => draw_send_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { idempotent_model_on_memory(steps) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}
