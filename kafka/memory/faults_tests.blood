@@ -149,14 +149,14 @@ test "memory faults: a reply slower than the request timeout times out; the idem
     }
 }
 
-test "memory faults: a slow reply past the timeout fails a request that has no retries" {
+test "memory faults: a slow reply past the timeout fails a produce whose delivery deadline has passed" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
         let bootstrap: Vec<BrokerAddress> = [BrokerAddress { host: MEMORY_HOST, port: MEMORY_PORT }]
         let c = Client.connect(ClientConfig { bootstrap, client_id: "memory-test", request_timeout_ms: 1_000, retries: 0 })?
         defer c.close()
         MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(2))
-        let r = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
+        let r = try c.produce(ProduceConfig { delivery_timeout: std.time.seconds(1) }, [memory_record(0, "a")])
         let timed_out = r is .Err(ClientError.Connection { error: ConnectionError.TimedOut { .. } })
         assert timed_out
         // The broker wrote it anyway: a timeout says nothing about whether the write happened.
