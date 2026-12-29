@@ -161,10 +161,8 @@ test "memory: a topic the broker refuses fails with its error instead of looking
         MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.TOPIC_AUTHORIZATION_FAILED)
         let r = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
         assert r is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. })
-        // Leader elections and topics being created stay retriable.
+        // Leader elections and topics being created are waited out.
         MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
-        let again = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
-        assert again is .Err(ClientError.UnknownTopic { .. })
         assert c.produce(ProduceConfig {}, [memory_record(0, "a")])?.len() == 1
     }
 }

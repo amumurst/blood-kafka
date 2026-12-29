@@ -40,6 +40,8 @@ pub struct TxnConfig {
     pub request_timeout_ms: i32 = 30_000
     /// How long a send keeps retrying a batch before the transaction fails (Java's `delivery.timeout.ms`).
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
+    /// How long a send waits for the metadata of a topic the cluster doesn't list yet (Java's `max.block.ms`).
+    pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
 /// The open transaction of a `TransactionalProducer`, proof for `send` and `send_offsets`. Must end in
@@ -73,8 +75,8 @@ pub linear struct TransactionalProducer {
 /// Registers `transactional_id` with its coordinator and gets the producer id and epoch. This fences
 /// any older producer with the same id and aborts a transaction it left open.
 pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    let TxnConfig { transactional_id, transaction_timeout_ms, compression, request_timeout_ms, delivery_timeout } = config
-    let producer = ProducerConfig { delivery: .Idempotent, compression, request_timeout_ms, delivery_timeout }
+    let TxnConfig { transactional_id, transaction_timeout_ms, compression, request_timeout_ms, delivery_timeout, max_block } = config
+    let producer = ProducerConfig { delivery: .Idempotent, compression, request_timeout_ms, delivery_timeout, max_block }
     let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout_ms }
     let r = try p.init_producer_id(mut c)
     if r is .Err(e) {
@@ -331,7 +333,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
             topics.push(r.topic.clone())
         }
     }
-    c.ensure_topics(topics)?
+    c.await_topics(topics, instant_after(std.sys.Clock.now(), p.config.max_block))?
     // Choose partitions now: they must be added to the transaction before anything is written.
     let batches = c.partition_records(records, std.sys.Clock.now())?
     let pinned: Vec<ProducerRecord> = []

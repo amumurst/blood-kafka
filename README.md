@@ -53,6 +53,8 @@ match move sent {
 Retriable failures (leader moves, timeouts, lost connections) are retried after a metadata refresh, waiting
 `retry_backoff_ms`, doubled after each retry up to `retry_backoff_max` and moved up or down by as much as a fifth at
 random, as the Java client does. A batch is given up on once `delivery_timeout` has passed since the send began.
+A partition without a leader (an election) is waited for the same way, and a topic the cluster doesn't list yet
+for up to `max_block`. Records for other partitions go out meanwhile.
 
 | After a send gives up on a batch | The records | The producer |
 |---|---|---|
@@ -63,10 +65,11 @@ random, as the Java client does. A batch is given up on once `delivery_timeout` 
 | Setting | Default | Java |
 |---|---|---|
 | `ProducerConfig.delivery_timeout` | 120 s | `delivery.timeout.ms` |
+| `ProducerConfig.max_block` | 60 s | `max.block.ms` (the wait for metadata) |
 | `ClientConfig.retry_backoff_ms` | 100 ms | `retry.backoff.ms` |
 | `ClientConfig.retry_backoff_max` | 1 s | `retry.backoff.max.ms` |
 
-`ProduceConfig` and `TxnConfig` have the same `delivery_timeout`. Producing doesn't count retries,
+`ProduceConfig` and `TxnConfig` have the same `delivery_timeout` and `max_block`. Producing doesn't count retries,
 so `ClientConfig.retries` doesn't apply to it. The stateless `Client.produce` fails with the cause alone: without
 producer state, a retry after a failure can duplicate. In a transaction a failed `send` fails the transaction, and
 the abort hides whatever part of it was written from read_committed consumers.

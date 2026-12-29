@@ -9,7 +9,7 @@ fn topic_record(topic: str, value: str) -> ProducerRecord {
 
 /// A producer whose sends give up after `seconds` instead of two minutes.
 fn quick_producer(seconds: i64) -> Producer {
-    Producer.new(ProducerConfig { delivery_timeout: std.time.seconds(seconds) })
+    Producer.new(ProducerConfig { delivery_timeout: std.time.seconds(seconds), max_block: std.time.seconds(seconds) })
 }
 
 /// Deletes `topic` through another client, so `c` keeps it in its metadata cache and finds out only
@@ -34,18 +34,21 @@ test "memory: a send that fails for one partition hands back only that partition
         let pid = p.producer_id()
         let epoch = p.epoch()
         delete_behind(mut c, "gone")?
+        let started = std.sys.Clock.now()
         let first = try p.send(mut c, [topic_record("ok", "a"), topic_record("gone", "b"), topic_record("ok", "c")])
+        let waited = std.sys.Clock.now() - started
         let .Err(e) = first else {
             assert false
             return
         }
-        // "ok" got both its records; "gone" was handed back.
+        // "ok" got both its records; "gone" was retried until the delivery timeout, then handed back.
         assert e.written.len() == 3
         assert e.written[0] is .Some(m) && m.offset == 1
         assert e.written[1].is_none()
         assert e.written[2] is .Some(m) && m.offset == 2
         assert e.unsent.len() == 1 && e.unsent[0].topic == "gone" && e.in_doubt.is_empty()
         assert e.cause is ClientError.UnknownTopic { .. }
+        assert waited >= 10_000_000_000
         // Refused, so not written: the producer id, epoch and sequences carry on.
         assert p.producer_id() == pid && p.epoch() == epoch
 
@@ -119,5 +122,38 @@ test "memory: retries back off exponentially up to the cap" {
         let tenth = c.retry_backoff_ns(10)
         assert first >= 80_000_000 && first <= 120_000_000
         assert tenth >= 800_000_000 && tenth <= 1_200_000_000
+    }
+}
+
+test "memory: a produce during a leader election waits for the new leader" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        // The leader steps down, and the next metadata has no leader yet.
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
+        let r = try c.produce(ProduceConfig {}, [memory_record(0, "b")])
+        assert r.is_ok()
+        assert record_count(mut c, "t")? == 2
+    }
+}
+
+test "memory: a topic that isn't there yet is waited for, up to max_block" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let c = memory_client()?
+        defer c.close()
+        let started = std.sys.Clock.now()
+        let r = try c.produce(ProduceConfig { max_block: std.time.seconds(3) }, [memory_record(0, "a")])
+        let waited = std.sys.Clock.now() - started
+        assert r is .Err(ClientError.UnknownTopic { .. })
+        assert waited >= 3_000_000_000 && waited < 5_000_000_000
+        assert MemoryControl.requests(kafka.protocol.METADATA.key) > 3
+        // A send that gives up before anything is written hands every record back as unsent.
+        let p = quick_producer(2)
+        let sent = try p.send(mut c, [memory_record(0, "a"), memory_record(0, "b")])
+        assert sent is .Err(SendError { unsent, .. }) && unsent.len() == 2
     }
 }

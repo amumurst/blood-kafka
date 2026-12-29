@@ -41,6 +41,9 @@ pub struct ProduceConfig {
     pub request_timeout_ms: i32 = 30_000
     /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
+    /// How long a send waits for the metadata of a topic the cluster doesn't list yet, such as one being
+    /// created (Java's `max.block.ms`).
+    pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
 /// What a successful `Producer.send` promises. One choice instead of `acks` plus an idempotence flag, so
@@ -77,6 +80,9 @@ pub struct ProducerConfig {
     pub request_timeout_ms: i32 = 30_000
     /// How long a send keeps retrying a batch before giving up on it (Java's `delivery.timeout.ms`).
     pub delivery_timeout: std.time.Duration = std.time.seconds(120)
+    /// How long a send waits for the metadata of a topic the cluster doesn't list yet, such as one being
+    /// created (Java's `max.block.ms`).
+    pub max_block: std.time.Duration = std.time.seconds(60)
 }
 
 /// The per-request settings of a `ProducerConfig`. Producer state (idempotence) is passed separately.
@@ -86,6 +92,7 @@ fn ProducerConfig.request(config: ProducerConfig) -> ProduceConfig {
         compression: config.compression,
         request_timeout_ms: config.request_timeout_ms,
         delivery_timeout: config.delivery_timeout,
+        max_block: config.max_block,
     }
 }
 
@@ -221,9 +228,10 @@ fn Attempts.again(mut a: Attempts, move b: PartitionBatch, move e: ClientError) 
 }
 
 /// Writes `records` and returns where each landed, in the same order. Records for one partition go in one
-/// batch, so their relative order is kept. Retriable failures (leader moves, timeouts) are retried with
-/// a metadata refresh and an exponential backoff until `config.delivery_timeout`. Without producer state
-/// a failure can leave some records written: use a `Producer` to learn which.
+/// batch, so their relative order is kept. Retriable failures (leader moves and elections, timeouts) are
+/// retried with a metadata refresh and an exponential backoff until `config.delivery_timeout`; a topic
+/// the cluster doesn't list yet is waited for up to `config.max_block`. Without producer state a failure
+/// can leave some records written: use a `Producer` to learn which.
 pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
     let done = c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)
@@ -278,6 +286,26 @@ fn Client.back_off(c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock
     std.sys.Clock.sleep(std.time.nanos(wait))
 }
 
+/// `ensure_topics`, waiting until `deadline` (a `Clock.now` reading) for topics that may still appear,
+/// such as one being created or electing its first leaders. A topic the broker refuses for good fails
+/// at once.
+fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let loaded = try c.ensure_topics(topics)
+        match move loaded {
+            .Ok(_) => return
+            .Err(e) => {
+                if !e.is_retriable() || std.sys.Clock.now() >= deadline {
+                    fail e
+                }
+                attempt += 1
+                c.back_off(attempt, deadline)
+            }
+        }
+    }
+}
+
 fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock, std.sys.Random } {
     let started = std.sys.Clock.now()
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -290,6 +318,9 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
         out.metadata.push(RecordMetadata { partition: -1, offset: -1, timestamp: ts })
         waiting.push(i)
     }
+    // Records wait for their topic's metadata until `blocked`, and batches for a leader that takes them
+    // until `deadline`. Records of known topics go out while others still wait.
+    let blocked = instant_after(started, config.max_block)
     let deadline = instant_after(started, config.delivery_timeout)
     let a = Attempts {}
     let batches: Vec<PartitionBatch> = []
@@ -307,7 +338,8 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
                         nodes.push(node)
                     }
                 }
-                .Err(e) => a.refuse(b.clone(), e)
+                // No leader right now (an election) or the topic is gone from metadata: wait for it.
+                .Err(e) => a.again(b.clone(), e)
             }
         }
         for node in nodes {
@@ -321,10 +353,18 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
                 a.refused.push(b)
             }
         }
-        if batches.is_empty() {
+        if !waiting.is_empty() && (now >= blocked || now >= deadline) {
+            waiting.clear()
+            a.abandoned = true
+        }
+        if batches.is_empty() && waiting.is_empty() {
             break
         }
-        c.back_off(attempt, deadline)
+        let until = if batches.is_empty() { blocked } else if waiting.is_empty() { deadline } else { std.num.min(blocked, deadline) }
+        c.back_off(attempt, until)
+        if batches.is_empty() {
+            continue
+        }
         let names: Vec<str> = []
         for b in batches {
             if !names.contains(b.topic) {
@@ -343,8 +383,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
 }
 
 /// Moves the waiting records whose topics are known into batches, loading metadata for those that
-/// aren't. Records of a topic the cluster doesn't list are given up, with the broker's error if it
-/// refuses the topic for good (not authorized, invalid name).
+/// aren't. Records of a topic the broker refuses for good (not authorized, invalid name) are given up.
 fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: ProducerIdentity, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock, std.sys.Random } {
     let missing: Vec<str> = []
     for i in waiting {
@@ -372,10 +411,13 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
             ready.push(i)
             continue
         }
+        // A topic that may still appear (being created, electing leaders) is waited for; one the broker
+        // refuses for good fails its records with the broker's error.
         let code = c.topic_errors.lookup(t) ?? kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
         let error = kafka.protocol.KafkaError { code }
         if error.is_retriable() {
-            a.give_up(ClientError.UnknownTopic { topic: t.clone() })
+            still.push(i)
+            a.last = .Some(ClientError.UnknownTopic { topic: t.clone() })
         } else {
             a.give_up(ClientError.Broker { context: "metadata for topic $t", error, message: .None })
         }
