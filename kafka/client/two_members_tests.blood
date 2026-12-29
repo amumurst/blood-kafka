@@ -12,7 +12,7 @@ namespace kafka
 // Each seed runs TWO_MEMBER_TRIALS trials; `blood test --seeds 0:200 -k "model: two members"` runs
 // a longer campaign.
 
-const TWO_MEMBER_TRIALS: u64 = 25
+const TWO_MEMBER_TRIALS: u64 = 120
 const TWO_MEMBER_STEPS: u64 = 24
 const TWO_MEMBER_PARTITIONS: i32 = 4
 

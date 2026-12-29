@@ -1027,6 +1027,11 @@ versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as th
   `move_coordinator(group_or_transactional_id, node)` move work to it. Metadata and FindCoordinator show the
   moves, and the old node answers `NOT_LEADER_OR_FOLLOWER` or `NOT_COORDINATOR`, as a real cluster does.
 - `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
+  `remove_member` takes a member out again, `commit_as` commits as a member (a ghost committing its own
+  partitions), and `assignment_of` says what the last SyncGroup gave a member.
+- Several real `GroupConsumer`s can share a group: a join counts the others in, they rejoin the new
+  generation on their next heartbeat, followers get their share once the leader has synced, and a
+  member silent past its session timeout is removed when another one is heard from.
 - `expire_transaction` does what the coordinator does to a transaction left open past its timeout: aborts it
   and fences the producer.
 
@@ -1077,11 +1082,11 @@ the `defer` that closes the producer.
 ## Tests
 
 ```sh
-blood test --skip-tag it
+blood test --skip-tag it --skip-tag known-bug
 ```
 
-This includes the client tests against the memory broker (`memory:`), and property and fuzz tests that run
-a fixed number of trials per seed (seeds 0 to 7):
+This includes the client tests against the memory broker (`memory:`), the model tests below, and property
+and fuzz tests that run a fixed number of trials per seed (seeds 0 to 7):
 - `kafka/fuzz_tests.blood`: random bytes into every decoder, and corrupted record batches behind a valid CRC.
 - `kafka/protocol/corpus_fuzz_tests.blood`: the Java vectors (below) as a mutation corpus, per API and version.
   What decodes must round-trip through the server-side encoders (and the client's request encoders where they
@@ -1099,6 +1104,39 @@ blood test --fuzz 600s -k "fuzz target"              # coverage-guided, 10 minut
 ```
 
 A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
+
+### Model tests
+
+Four tests in `kafka/client/` run random action sequences against the real client on the memory broker
+(`verify.check` over a `std.Tape`), check invariants after every step, and end with a drain that must
+deliver everything:
+
+| Test (`-k`) | Actions | Invariants |
+|---|---|---|
+| `model: group` (`group_model_tests.blood`) | one `GroupConsumer`: polls ended by `done`, `done_through` or `release` and handed back by `commit`, `accept`, `retry` or after a superseding poll; `commit_accepted`, `tick`, `keep_alive`; a ghost member joining, leaving and committing its own partitions; expired sessions; drops and error codes on JoinGroup, SyncGroup, Heartbeat, OffsetCommit, OffsetFetch and Fetch; clock moves | committed offsets never go down nor pass what was processed; `Committed` means the broker holds it; stale progress is refused; every record is delivered at least once and committed |
+| `model: exactly` (`txn_model_tests.blood`) | consume-transform-produce through `transaction_with`: bodies that abort, fences by `expire_transaction` or a second producer with the same transactional id, lost AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit, EndTxn and Produce requests or replies, error codes, superseded progress | the group's offsets move exactly when the transaction commits; a read_committed read of the output holds each input once |
+| `model: idempotent` (`idempotent_model_tests.blood`) | sends to two partitions after lost replies, dropped requests, replies after the request timeout or the delivery deadline, retriable and fatal codes; resending what came back `unsent` | each record at most once; every record reported written is there at its offset; nothing `unsent` is there; send order kept; `in_doubt` may be either |
+| `model: two members` (`two_members_tests.blood`) | two real `GroupConsumer`s interleaved: polls, commits, heartbeats, 50 s clock moves (a session expires), a member leaving and a new one joining | no partition has two owners in the current generation; offsets as above; the drain splits the partitions and commits everything |
+
+A failure prints the violated invariant and the shrunk sequence of steps that led to it (verify shrinks the
+tape), with a replay token. Each test runs a fixed number of trials per seed (the `*_TRIALS` constant at the
+top of its file); together they add a few seconds. For a longer campaign, sweep more seeds:
+
+```sh
+blood test --seeds 0:500 -k "model:"                 # every model, 500 seeds
+blood test --seeds 1000:2000 -k "model: exactly"     # one model, other seeds
+```
+
+Bugs a model finds are pinned in `kafka/client/model_regressions_tests.blood` as the smallest sequence that
+shows them, tagged `known-bug`: the default run and CI skip them, `blood test --tag known-bug` runs them, and
+each fails until its bug is fixed (then drop the tag). Two are open:
+- A dropped SyncGroup after a successful JoinGroup makes the consumer forget the member id it was just
+  given, so it joins again as another member; the forgotten one stays in the group until its session
+  times out, and leads it meanwhile, so the consumer gets no partitions.
+- An EndTxn commit whose reply is lost, and whose retries don't get through, is aborted and reported
+  `Aborted` although the coordinator committed it. `transaction_with` then retries the progress, and the
+  input is written to the output twice. The exactly-once model keeps to one EndTxn fault at a time until
+  this is fixed: set `TXN_MODEL_KNOWN_BUGS` in `txn_model_tests.blood` to let it reach the bug.
 
 Helpers shared by several test files live in one `testkit_tests.blood` per namespace: `kafka/` (memory
 broker clients, records, `check`, `it_env`, deadlines), `kafka/protocol/` (`hex`, `ver`, `hdr`) and

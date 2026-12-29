@@ -11,7 +11,7 @@ namespace kafka
 // Each seed runs IDEMPOTENT_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: idempotent"`
 // runs a longer campaign.
 
-const IDEMPOTENT_MODEL_TRIALS: u64 = 40
+const IDEMPOTENT_MODEL_TRIALS: u64 = 150
 const IDEMPOTENT_MODEL_STEPS: u64 = 16
 const IDEMPOTENT_MODEL_PARTITIONS: i32 = 2
 

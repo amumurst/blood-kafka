@@ -11,7 +11,7 @@ namespace kafka
 //
 // Each seed runs TXN_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: exactly"` runs longer.
 
-const TXN_MODEL_TRIALS: u64 = 40
+const TXN_MODEL_TRIALS: u64 = 100
 const TXN_MODEL_STEPS: u64 = 12
 const TXN_MODEL_PARTITIONS: i32 = 2
 const TXN_ID: str = "eos"

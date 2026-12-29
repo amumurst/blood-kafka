@@ -9,7 +9,7 @@ namespace kafka
 // Each seed runs GROUP_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: group"` runs a longer
 // campaign.
 
-const GROUP_MODEL_TRIALS: u64 = 40
+const GROUP_MODEL_TRIALS: u64 = 150
 const GROUP_MODEL_STEPS: u64 = 24
 const GROUP_MODEL_PARTITIONS: i32 = 3
 const GHOST: str = "zz-ghost"
