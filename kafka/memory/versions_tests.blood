@@ -167,3 +167,125 @@ test "memory: admin against a Kafka 2.1 broker, where only broker defaults need 
         assert MemoryControl.version_used(kafka.protocol.DELETE_TOPICS.key) == 3
     }
 }
+
+/// The client's own range for `key` (memory_versions offers exactly what this client speaks).
+fn client_range(key: i16) -> Option<kafka.protocol.ApiVersionRange> {
+    for r in memory_versions() {
+        if r.key == key {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Each API in `ranges` that was used in a version other than the newest both sides speak, as
+/// "key: used v, newest both speak w"; and each of `required` that wasn't used at all.
+fn not_newest(ranges: [kafka.protocol.ApiVersionRange], required: [kafka.protocol.Api]) -> Vec<str> needs { MemoryControl } {
+    let wrong: Vec<str> = []
+    for r in ranges {
+        let .Some(mine) = client_range(r.key) else { continue }
+        let want = std.num.min(r.max, mine.max)
+        let used = MemoryControl.version_used(r.key)
+        if MemoryControl.requests(r.key) > 0 && used != want {
+            wrong.push("${r.key}: used v$used, newest both speak v$want")
+        }
+    }
+    for a in required {
+        if MemoryControl.requests(a.key) == 0 {
+            wrong.push("${a.key}: not used")
+        }
+    }
+    wrong
+}
+
+/// What the profile tests do: produce, a group that consumes and commits, a transaction with an
+/// aborted one, and creating and deleting a topic. Topics `t` (2 partitions) and `TXN_TOPIC` must exist.
+fn scenario_everyday_client_work(mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "b")])?
+    check(meta.len() == 2, "one result per produced record")?
+    let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+    defer g.close(mut c)
+    let l = g.poll(mut c)?
+    let n = l.len()
+    check(g.commit(mut c, l.done())? == .Committed, "the group committed what it read")?
+    check(n == 2, "the group read both records")?
+    scenario_committed_records_become_visible_together_aborted(mut c)?
+    c.create_topics([NewTopic { name: "v", partitions: 2, replication_factor: 1 }], 10_000)?
+    let names: Vec<str> = ["v"]
+    c.delete_topics(names, 10_000)?
+}
+
+/// The APIs `scenario_everyday_client_work` must have used.
+fn everyday_apis() -> Vec<kafka.protocol.Api> {
+    [
+        kafka.protocol.API_VERSIONS, kafka.protocol.METADATA, kafka.protocol.PRODUCE, kafka.protocol.FETCH,
+        kafka.protocol.FIND_COORDINATOR, kafka.protocol.JOIN_GROUP, kafka.protocol.SYNC_GROUP,
+        kafka.protocol.OFFSET_FETCH, kafka.protocol.OFFSET_COMMIT, kafka.protocol.LEAVE_GROUP,
+        kafka.protocol.INIT_PRODUCER_ID, kafka.protocol.ADD_PARTITIONS_TO_TXN, kafka.protocol.END_TXN,
+        kafka.protocol.CREATE_TOPICS, kafka.protocol.DELETE_TOPICS,
+    ]
+}
+
+test "Kafka 2.1's ranges top out at the oldest version this client speaks, so oldest_versions is Kafka 2.1" {
+    let java = kafka_2_1_versions()
+    for r in oldest_versions() {
+        let max = for j in java {
+            if j.key == r.key {
+                break j.max
+            }
+        } else { -1i16 }
+        std.test.assert_eq("Kafka 2.1 newest version of API ${r.key}", max, r.max)
+    }
+}
+
+test "memory: a Kafka 2.1 broker: everyday client work, each API in the newest version both speak" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let ranges = kafka_2_1_versions()
+        MemoryControl.offer_versions(ranges)
+        MemoryControl.create_topic("t", 2)
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_everyday_client_work(mut c)?
+        std.test.assert_eq_str("APIs not in the newest version both speak", std.text.join(not_newest(ranges, everyday_apis()), "; "), "")
+    }
+}
+
+test "memory: a Kafka 2.8 broker: everyday client work, each API in the newest version both speak" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let ranges = kafka_2_8_versions()
+        MemoryControl.offer_versions(ranges)
+        MemoryControl.create_topic("t", 2)
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_everyday_client_work(mut c)?
+        std.test.assert_eq_str("APIs not in the newest version both speak", std.text.join(not_newest(ranges, everyday_apis()), "; "), "")
+    }
+}
+
+test "memory: a Kafka 3.9 broker: everyday client work, each API in the newest version both speak" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let ranges = kafka_3_9_versions()
+        MemoryControl.offer_versions(ranges)
+        MemoryControl.create_topic("t", 2)
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_everyday_client_work(mut c)?
+        std.test.assert_eq_str("APIs not in the newest version both speak", std.text.join(not_newest(ranges, everyday_apis()), "; "), "")
+    }
+}
+
+test "memory: a Kafka 4.0 broker, with the raised minimums of KIP-896: everyday client work, each API in the newest version both speak" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        let ranges = kafka_4_0_versions()
+        MemoryControl.offer_versions(ranges)
+        MemoryControl.create_topic("t", 2)
+        MemoryControl.create_topic(TXN_TOPIC, 2)
+        let c = memory_client()?
+        defer c.close()
+        scenario_everyday_client_work(mut c)?
+        std.test.assert_eq_str("APIs not in the newest version both speak", std.text.join(not_newest(ranges, everyday_apis()), "; "), "")
+    }
+}

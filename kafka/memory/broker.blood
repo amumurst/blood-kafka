@@ -87,8 +87,11 @@ pub service MemoryControl {
     /// Whether `transactional_id` has an open transaction (partitions or offsets added to it).
     fn transaction_open(transactional_id: str) -> bool;
     /// Advertise and accept only these versions from now on, to act like an older (or newer) broker.
-    /// An API left out isn't served at all. The default is `memory_versions()`; `oldest_versions()`
-    /// acts like Kafka 2.1. Connections already open keep what they agreed on.
+    /// An API left out isn't served at all. The default is `memory_versions()`. To act like a real
+    /// release: `kafka_2_1_versions()`, `kafka_2_8_versions()`, `kafka_3_9_versions()` or
+    /// `kafka_4_0_versions()` (kafka/memory/kafka_versions.blood, generated from each release's
+    /// kafka-clients); `oldest_versions()` tops out like Kafka 2.1. Connections already open keep what
+    /// they agreed on.
     fn offer_versions(ranges: Vec<kafka.protocol.ApiVersionRange>);
     /// Adds a node to the cluster and returns its id. It listens on `memory_port(id)`, shows up in
     /// metadata, and leads and coordinates nothing until something is moved to it.

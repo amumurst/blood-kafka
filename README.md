@@ -734,8 +734,13 @@ test "a rebalance during a lease is seen, and the commit still lands" {
 
 It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`, `batch_count`,
 `end_offset`, `leader_of`, `coordinator_of`, and `version_used` (the version of an API's last request). The memory broker negotiates like a real one. By default
-it offers every version this client speaks (`memory_versions()`). `offer_versions(ranges)` narrows that, e.g.
-`offer_versions(oldest_versions())` acts like Kafka 2.1 (see `kafka/memory/versions_tests.blood`). It covers
+it offers every version this client speaks (`memory_versions()`). `offer_versions(ranges)` narrows that. To act
+like a real release, pass its profile: `kafka_2_1_versions()`, `kafka_2_8_versions()`, `kafka_3_9_versions()`
+or `kafka_4_0_versions()` hold the ranges each release's broker offers (4.0's raised minimums from KIP-896
+included), generated from its kafka-clients `ApiKeys` into `kafka/memory/kafka_versions.blood`.
+`oldest_versions()` offers the oldest version of each API this client speaks, which a test checks is exactly
+where Kafka 2.1 tops out. `kafka/memory/versions_tests.blood` runs produce, a group, a transaction and admin
+against each profile and checks every API went out in the newest version both sides speak. It covers
 producing, fetching, offsets, consumer groups and transactions (fencing, commit and abort markers, offsets
 committed with the transaction, read_committed fetches), idempotent sequence numbers (a retried batch with the
 same producer id, epoch and sequence is answered with its first offset and not written again; a gap, or a new
@@ -892,6 +897,7 @@ Some write their target file:
 scala tools/java-reference/versions.scala -- kafka/protocol/java_vectors_tests.blood   # every message in every supported version
 scala tools/java-reference/records.scala -- kafka/records/java_vectors_tests.blood     # murmur2, and record batches for every codec
 scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.json > avro_avsc/testdata/java/layout.txt
+tools/java-reference/api-ranges.sh kafka/memory/kafka_versions.blood   # ApiVersions ranges of Kafka 2.1, 2.8, 3.9, 4.0
 ```
 
 The others print `name value` lines, and a changed value is pasted by hand into the test that uses it:

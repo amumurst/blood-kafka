@@ -6,6 +6,7 @@
 #   tools/check-vectors.sh
 #
 # - versions.scala and records.scala write their target files: the fresh files must equal the repo's.
+# - api-ranges.sh writes kafka/memory/kafka_versions.blood (the Kafka 2.1, 2.8, 3.9 and 4.0 profiles): likewise.
 # - avsc-pretty.scala prints avro_avsc/testdata/java/layout.txt: the output must equal it.
 # - messages.scala, avro.scala, avro-logical.scala and avro-resolve.scala print `name value` lines whose
 #   values were pasted into hand-written tests: every hex value must still appear in some test file.
@@ -69,6 +70,20 @@ check_printed() {
 
 check_written versions.scala kafka/protocol/java_vectors_tests.blood
 check_written records.scala kafka/records/java_vectors_tests.blood
+
+# api-ranges.sh runs api-ranges.scala once per Kafka release and writes the version profiles.
+if tools/java-reference/api-ranges.sh "$tmp/kafka_versions.blood" 2>"$tmp/api-ranges.err"; then
+    if diff -u kafka/memory/kafka_versions.blood "$tmp/kafka_versions.blood"; then
+        echo "ok   kafka/memory/kafka_versions.blood"
+    else
+        echo "FAIL kafka/memory/kafka_versions.blood is stale: tools/java-reference/api-ranges.sh kafka/memory/kafka_versions.blood"
+        failed=1
+    fi
+else
+    echo "FAIL api-ranges.sh did not run:"
+    tail -20 "$tmp/api-ranges.err"
+    failed=1
+fi
 
 if run avsc-pretty avsc-pretty.scala -- avro_avsc/testdata/java/layout.json; then
     if diff -u avro_avsc/testdata/java/layout.txt "$tmp/avsc-pretty.out"; then
