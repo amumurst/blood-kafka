@@ -157,6 +157,10 @@ pub service MemoryControl {
     fn add_follower(topic: str, partition: i32, node: kafka.protocol.NodeId);
     /// How many Fetch requests `node` answered.
     fn fetches_from(node: kafka.protocol.NodeId) -> u64;
+    /// Whether the cluster has an authorizer (it has, by default). Without one, DescribeAcls, CreateAcls and
+    /// DeleteAcls answer SECURITY_DISABLED, as on a broker without `authorizer.class.name`. The memory
+    /// broker's authorizer stores ACLs but enforces none.
+    fn set_authorizer(on: bool);
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -690,6 +694,10 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn max_message_bytes(bytes: u64) {
         state.with_mutex { s => s.max_message_bytes = bytes }
+    }
+
+    fn set_authorizer(on: bool) {
+        state.with_mutex { s => s.authorizer = on }
     }
 
     fn stop_node(node: kafka.protocol.NodeId) {

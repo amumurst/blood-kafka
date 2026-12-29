@@ -17,6 +17,9 @@ pub enum Error {
     UnexpectedNull { at: u64 }
     /// A response leaves out a partition the request asked about.
     MissingPartition { topic: str, partition: i32 }
+    /// A field holds a code this client doesn't know, or a response leaves out what was asked about
+    /// (`what` says which).
+    UnknownCode { what: str, code: i64 }
 }
 
 /// What went wrong, as a sentence.
@@ -28,6 +31,7 @@ pub fn Error.show(e: Error) -> str {
         .NegativeLength { at, len } => "the length before byte $at is negative ($len)"
         .UnexpectedNull { at } => "the field at byte $at is null, which it can't be"
         .MissingPartition { topic, partition } => "the response has no result for partition $partition of $topic"
+        .UnknownCode { what, code } => "$what: code $code is not one this client knows"
     }
 }
 

@@ -1,0 +1,292 @@
+/// ACLs: describing, creating and deleting them, with typed resources, patterns, operations and
+/// permissions. The cluster needs an authorizer (`authorizer.class.name`); without one, every call
+/// fails with `SECURITY_DISABLED`.
+namespace kafka
+
+/// The kind of resource an ACL is about (Java's `ResourceType`).
+@derive(Copy, Eq, Show)
+pub enum ResourceType {
+    Topic
+    Group
+    /// The whole cluster; its name is always `kafka-cluster`.
+    Cluster
+    TransactionalId
+    DelegationToken
+    User
+}
+
+/// How an ACL's resource name matches resources (Java's `PatternType`).
+@derive(Copy, Eq, Show)
+pub enum PatternType {
+    /// The resource with exactly this name; the name `*` is every resource of the type.
+    Literal
+    /// Every resource whose name starts with this name.
+    Prefixed
+}
+
+/// What an ACL allows or denies (Java's `AclOperation`).
+@derive(Copy, Eq, Show)
+pub enum AclOperation {
+    /// Every operation.
+    All
+    Read
+    Write
+    Create
+    Delete
+    Alter
+    Describe
+    ClusterAction
+    DescribeConfigs
+    AlterConfigs
+    IdempotentWrite
+    CreateTokens
+    DescribeTokens
+    /// Two-phase commit of transactions (KIP-939, Kafka 4.0).
+    TwoPhaseCommit
+}
+
+/// Whether an ACL allows or denies (Java's `AclPermissionType`). A deny wins over an allow.
+@derive(Copy, Eq, Show)
+pub enum AclPermission {
+    Allow
+    Deny
+}
+
+/// Who an ACL is for: a principal type and name, `User:alice` (Java's `KafkaPrincipal`). The name `*`
+/// is every principal of the type.
+@derive(Eq)
+pub struct Principal {
+    pub kind: str = "User"
+    pub name: str
+}
+
+/// The principal as Kafka writes it.
+pub fn Principal.show(p: Principal) -> str {
+    "${p.kind}:${p.name}"
+}
+
+/// The resources an ACL covers (Java's `ResourcePattern`).
+@derive(Eq)
+pub struct ResourcePattern {
+    pub kind: ResourceType
+    pub name: str
+    pub pattern: PatternType = .Literal
+}
+
+/// One ACL: who may (or may not) do what, from where, to which resources (Java's `AclBinding`).
+@derive(Eq)
+pub struct AclBinding {
+    pub resource: ResourcePattern
+    pub principal: Principal
+    /// The client host it applies to; `*` for any.
+    pub host: str = "*"
+    pub operation: AclOperation
+    pub permission: AclPermission = .Allow
+}
+
+/// Which resource types an `AclFilter` matches.
+@derive(Copy, Eq)
+pub enum ResourceTypeFilter {
+    Any
+    Only(ResourceType)
+}
+
+/// Which patterns an `AclFilter` matches.
+@derive(Copy, Eq)
+pub enum PatternFilter {
+    /// Every pattern type, the name compared as it is.
+    Any
+    /// The ACLs that apply to a resource of the filter's name: its literal ACLs, the wildcard `*` and the
+    /// prefixed ACLs its name starts with (Java's `PatternType.MATCH`).
+    Match
+    /// This pattern type, the name compared as it is.
+    Only(PatternType)
+}
+
+/// Which ACLs to describe or delete (Java's `AclBindingFilter`). Every field left at its default matches
+/// anything, so `AclFilter {}` matches every ACL.
+pub struct AclFilter {
+    pub kind: ResourceTypeFilter = .Any
+    /// `.None` for any name.
+    pub name: Option<str> = .None
+    pub pattern: PatternFilter = .Any
+    pub principal: Option<Principal> = .None
+    pub host: Option<str> = .None
+    pub operation: Option<AclOperation> = .None
+    pub permission: Option<AclPermission> = .None
+}
+
+/// The filter that matches exactly this ACL.
+pub fn AclBinding.filter(a: AclBinding) -> AclFilter {
+    AclFilter { kind: .Only(a.resource.kind), name: .Some(a.resource.name.clone()), pattern: .Only(a.resource.pattern), principal: .Some(a.principal.clone()), host: .Some(a.host.clone()), operation: .Some(a.operation), permission: .Some(a.permission) }
+}
+
+// The wire's codes (`org.apache.kafka.common.resource.ResourceType` and friends).
+
+priv const ACL_ANY: i8 = 1
+
+priv fn resource_type_code(t: ResourceType) -> i8 {
+    match t {
+        .Topic => 2
+        .Group => 3
+        .Cluster => 4
+        .TransactionalId => 5
+        .DelegationToken => 6
+        .User => 7
+    }
+}
+
+priv fn pattern_code(p: PatternType) -> i8 {
+    match p {
+        .Literal => 3
+        .Prefixed => 4
+    }
+}
+
+priv fn operation_code(o: AclOperation) -> i8 {
+    match o {
+        .All => 2
+        .Read => 3
+        .Write => 4
+        .Create => 5
+        .Delete => 6
+        .Alter => 7
+        .Describe => 8
+        .ClusterAction => 9
+        .DescribeConfigs => 10
+        .AlterConfigs => 11
+        .IdempotentWrite => 12
+        .CreateTokens => 13
+        .DescribeTokens => 14
+        .TwoPhaseCommit => 15
+    }
+}
+
+priv fn permission_code(p: AclPermission) -> i8 {
+    match p {
+        .Deny => 2
+        .Allow => 3
+    }
+}
+
+priv const RESOURCE_TYPES: [ResourceType; 6] = [.Topic, .Group, .Cluster, .TransactionalId, .DelegationToken, .User]
+priv const OPERATIONS: [AclOperation; 14] = [.All, .Read, .Write, .Create, .Delete, .Alter, .Describe, .ClusterAction, .DescribeConfigs, .AlterConfigs, .IdempotentWrite, .CreateTokens, .DescribeTokens, .TwoPhaseCommit]
+
+priv fn AclBinding.wire(a: AclBinding) -> kafka.protocol.AclBindingData {
+    kafka.protocol.AclBindingData { resource_type: resource_type_code(a.resource.kind), resource_name: a.resource.name.clone(), pattern_type: pattern_code(a.resource.pattern), principal: a.principal.show(), host: a.host.clone(), operation: operation_code(a.operation), permission: permission_code(a.permission) }
+}
+
+priv fn AclFilter.wire(f: AclFilter) -> kafka.protocol.AclFilterData {
+    let resource_type = match f.kind {
+        .Any => ACL_ANY
+        .Only(t) => resource_type_code(t)
+    }
+    let pattern_type: i8 = match f.pattern {
+        .Any => ACL_ANY
+        .Match => 2
+        .Only(p) => pattern_code(p)
+    }
+    let principal: Option<str> = match f.principal {
+        .Some(p) => .Some(p.show())
+        .None => .None
+    }
+    let operation = match f.operation {
+        .Some(o) => operation_code(o)
+        .None => ACL_ANY
+    }
+    let permission = match f.permission {
+        .Some(p) => permission_code(p)
+        .None => ACL_ANY
+    }
+    kafka.protocol.AclFilterData { resource_type, resource_name: f.name.clone(), pattern_type, principal, host: f.host.clone(), operation, permission }
+}
+
+/// The typed ACL a broker sent, or the code in it this client doesn't know.
+priv fn acl_from_wire(a: kafka.protocol.AclBindingData) -> AclBinding fails { kafka.wire.Error } {
+    let kind = for t in RESOURCE_TYPES {
+        if resource_type_code(t) == a.resource_type { break Option<ResourceType>.Some(t) }
+    } else { .None }
+    let .Some(k) = kind else { fail kafka.wire.Error.UnknownCode { what: "ACL resource type", code: a.resource_type.to_i64() } }
+    let pattern: PatternType = if a.pattern_type == 3 { .Literal } else if a.pattern_type == 4 { .Prefixed } else {
+        fail kafka.wire.Error.UnknownCode { what: "ACL pattern type", code: a.pattern_type.to_i64() }
+    }
+    let op = for o in OPERATIONS {
+        if operation_code(o) == a.operation { break Option<AclOperation>.Some(o) }
+    } else { .None }
+    let .Some(operation) = op else { fail kafka.wire.Error.UnknownCode { what: "ACL operation", code: a.operation.to_i64() } }
+    let permission: AclPermission = if a.permission == 3 { .Allow } else if a.permission == 2 { .Deny } else {
+        fail kafka.wire.Error.UnknownCode { what: "ACL permission type", code: a.permission.to_i64() }
+    }
+    let colon = try a.principal.find(":")
+    let principal = match colon {
+        .Ok(at) => Principal { kind: a.principal[0..at].clone(), name: a.principal[at + 1..a.principal.len()].clone() }
+        .Err(_) => Principal { kind: "", name: a.principal.clone() }
+    }
+    AclBinding { resource: ResourcePattern { kind: k, name: a.resource_name.clone(), pattern }, principal, host: a.host.clone(), operation, permission }
+}
+
+/// The ACLs that match `filter` (Java's `Admin.describeAcls`), those of one resource pattern together.
+pub fn describe_acls(filter: AclFilter) -> Vec<AclBinding> needs { Kafka } fails { ClientError } {
+    let node = controller_node()?
+    let wire = filter.wire()
+    let reply = call(node, default_options()) { h => kafka.protocol.encode_describe_acls_request(h, wire) }?
+    let r = try { kafka.protocol.decode_describe_acls_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail decode_error("describe ACLs response", move e)
+    }
+    if r.error is .Some(error) {
+        fail ClientError.Broker { context: "describing ACLs", error, message: r.error_message.clone() }
+    }
+    let out: Vec<AclBinding> = []
+    for a in r.acls {
+        let typed = try acl_from_wire(a)
+        match move typed {
+            .Ok(b) => out.push(b)
+            .Err(e) => fail decode_error("describe ACLs response", move e)
+        }
+    }
+    out
+}
+
+/// Creates ACLs (Java's `Admin.createAcls`); one that exists already stays as it is. Fails with the
+/// first ACL's error, such as `INVALID_REQUEST` for a malformed principal; the others are created.
+pub fn create_acls(acls: [AclBinding]) needs { Kafka } fails { ClientError } {
+    let node = controller_node()?
+    let wire: Vec<kafka.protocol.AclBindingData> = [a.wire() for a in acls]
+    let reply = call(node, default_options()) { h => kafka.protocol.encode_create_acls_request(h, wire) }?
+    let results = try { kafka.protocol.decode_create_acls_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail decode_error("create ACLs response", move e)
+    }
+    for i in 0..results.len() {
+        if results[i].error is .Some(error) {
+            let what = if i < acls.len() { " for ${acls[i].principal.show()} on ${acls[i].resource.name}" } else { "" }
+            fail ClientError.Broker { context: "creating an ACL$what", error, message: results[i].error_message.clone() }
+        }
+    }
+}
+
+/// Deletes every ACL that matches one of `filters` (Java's `Admin.deleteAcls`) and returns them.
+pub fn delete_acls(filters: [AclFilter]) -> Vec<AclBinding> needs { Kafka } fails { ClientError } {
+    let node = controller_node()?
+    let wire: Vec<kafka.protocol.AclFilterData> = [f.wire() for f in filters]
+    let reply = call(node, default_options()) { h => kafka.protocol.encode_delete_acls_request(h, wire) }?
+    let results = try { kafka.protocol.decode_delete_acls_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail decode_error("delete ACLs response", move e)
+    }
+    let out: Vec<AclBinding> = []
+    for r in results {
+        if r.error is .Some(error) {
+            fail ClientError.Broker { context: "deleting ACLs", error, message: r.error_message.clone() }
+        }
+        for m in r.matching {
+            if m.error is .Some(error) {
+                fail ClientError.Broker { context: "deleting an ACL on ${m.acl.resource_name}", error, message: m.error_message.clone() }
+            }
+            let typed = try acl_from_wire(m.acl)
+            match move typed {
+                .Ok(b) => out.push(b)
+                .Err(e) => fail decode_error("delete ACLs response", move e)
+            }
+        }
+    }
+    out
+}

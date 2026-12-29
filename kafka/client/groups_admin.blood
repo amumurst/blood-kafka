@@ -1,0 +1,350 @@
+/// Consumer group administration: listing, describing and deleting groups, deleting their committed
+/// offsets, and resetting them while the group is inactive.
+namespace kafka
+
+/// A group's state, as the coordinator names it (Java's `GroupState`).
+@derive(Copy, Eq, Show)
+pub enum GroupState {
+    /// Members are joining: a rebalance has started.
+    PreparingRebalance
+    /// Every member has joined; the leader's assignment is awaited.
+    CompletingRebalance
+    /// Members hold their assignment.
+    Stable
+    /// No members, but committed offsets.
+    Empty
+    /// The group is gone (or never was).
+    Dead
+    /// A consumer group of the new protocol (KIP-848) computing its assignment.
+    Assigning
+    /// A consumer group of the new protocol moving members to their new assignment.
+    Reconciling
+    /// A state this client doesn't know.
+    Unknown
+}
+
+/// The state's name on the wire.
+pub fn GroupState.kafka_name(s: GroupState) -> str {
+    match s {
+        .PreparingRebalance => "PreparingRebalance"
+        .CompletingRebalance => "CompletingRebalance"
+        .Stable => "Stable"
+        .Empty => "Empty"
+        .Dead => "Dead"
+        .Assigning => "Assigning"
+        .Reconciling => "Reconciling"
+        .Unknown => "Unknown"
+    }
+}
+
+/// The state named `name` on the wire (`.Unknown` for a name this client doesn't know).
+pub fn GroupState.parse(name: str) -> GroupState {
+    let all: Vec<GroupState> = [.PreparingRebalance, .CompletingRebalance, .Stable, .Empty, .Dead, .Assigning, .Reconciling]
+    for s in all {
+        if eq_ignore_case(s.kafka_name(), name) {
+            return s
+        }
+    }
+    .Unknown
+}
+
+/// Whether two names are equal but for ASCII case.
+priv fn eq_ignore_case(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    if x.len() != y.len() {
+        return false
+    }
+    for i in 0..x.len() {
+        let p = if x[i] >= 65 && x[i] <= 90 { x[i] + 32 } else { x[i] }
+        let q = if y[i] >= 65 && y[i] <= 90 { y[i] + 32 } else { y[i] }
+        if p != q {
+            return false
+        }
+    }
+    true
+}
+
+/// A group as `list_groups` finds it (Java's `ConsumerGroupListing`).
+pub struct GroupListing {
+    pub group_id: str
+    /// "consumer" for consumer groups; "connect" and others for other kinds; empty for a group that only
+    /// holds offsets committed outside any membership.
+    pub protocol_type: str
+    /// `.None` from brokers older than Kafka 2.6, which don't say.
+    pub state: Option<GroupState>
+}
+
+/// Every group in the cluster, sorted by id (Java's `Admin.listConsumerGroups`, with every protocol
+/// type). Asks each broker for the groups it coordinates. With `states`, only groups in those states,
+/// which needs Kafka 2.6 or newer.
+pub fn list_groups(states: Vec<GroupState> = []) -> Vec<GroupListing> needs { Kafka } fails { ClientError } {
+    let none: Vec<str> = []
+    Kafka.refresh_metadata(none)?
+    let request = kafka.protocol.ListGroupsRequest { states: [s.kafka_name() for s in states] }
+    let out: Vec<GroupListing> = []
+    for node in Kafka.broker_ids() {
+        let feature: Option<kafka.protocol.Feature<kafka.protocol.ListGroupsApi>> = if states.is_empty() { .None } else { .Some(kafka.protocol.LIST_GROUPS_STATES) }
+        let reply = call(node, kafka.protocol.CallOptions { feature }) { h => kafka.protocol.encode_list_groups_request(h, request) }?
+        let r = try { kafka.protocol.decode_list_groups_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("list groups response", move e)
+        }
+        if r.error is .Some(error) {
+            fail ClientError.Broker { context: "listing the groups of broker ${node.to_i32()}", error, message: .None }
+        }
+        let stated = reply.version.number() >= 4
+        for g in r.groups {
+            let seen = out.any { x => x.group_id == g.group_id }
+            if !seen {
+                out.push(GroupListing { group_id: g.group_id.clone(), protocol_type: g.protocol_type.clone(), state: if stated { .Some(GroupState.parse(g.state)) } else { .None } })
+            }
+        }
+    }
+    out.sort_by { a, b => a.group_id.cmp(b.group_id) }
+    out
+}
+
+/// What a member subscribed to and was given.
+pub enum MemberPartitions {
+    /// A member of a consumer group ("consumer" protocol type), decoded: the topics it subscribed to and
+    /// the partitions it was assigned (empty while the group rebalances).
+    Consumer { topics: Vec<str>, partitions: Vec<TopicPartition> }
+    /// Any other protocol (or bytes that don't decode as the consumer protocol): the member's metadata
+    /// and assignment as the coordinator holds them.
+    Raw { metadata: Vec<u8>, assignment: Vec<u8> }
+}
+
+/// A member of a group (Java's `MemberDescription`).
+pub struct MemberDescription {
+    pub member_id: str
+    /// A static member's `group.instance.id` (Kafka 2.4 or newer).
+    pub group_instance_id: Option<str>
+    pub client_id: str
+    /// Where the member connects from, as the broker saw it (such as "/10.0.0.1").
+    pub client_host: str
+    pub assignment: MemberPartitions
+}
+
+/// A group as `describe_groups` finds it (Java's `ConsumerGroupDescription`).
+pub struct GroupDescription {
+    pub group_id: str
+    pub state: GroupState
+    pub protocol_type: str
+    /// The protocol the members agreed on: for a consumer group, the assignor ("range", "cooperative-sticky").
+    pub protocol: str
+    pub members: Vec<MemberDescription>
+    /// The broker coordinating the group.
+    pub coordinator: kafka.protocol.NodeId
+}
+
+/// Whether the group has members (it is neither `Empty` nor `Dead`).
+pub fn GroupDescription.is_active(g: GroupDescription) -> bool {
+    !(g.state is .Empty | .Dead)
+}
+
+/// Each group, in the order given (Java's `Admin.describeConsumerGroups`). A group that doesn't exist
+/// is `Dead` with no members, as Kafka reports it.
+pub fn describe_groups(group_ids: [str]) -> Vec<GroupDescription> needs { Kafka } fails { ClientError } {
+    [describe_group(id)? for id in group_ids]
+}
+
+/// One group, from its coordinator, retrying while the coordinator moves or loads.
+priv fn describe_group(group_id: str) -> GroupDescription needs { Kafka } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let request = kafka.protocol.DescribeGroupsRequest { groups: [group_id.clone()] }
+        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_describe_groups_request(h, request) }?
+        let groups = try { kafka.protocol.decode_describe_groups_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("describe groups response", move e)
+        }
+        let .Some(g) = groups.get_cloned(0) else {
+            fail ClientError.Decode { context: "describe groups response", error: .UnknownCode { what: "missing group $group_id", code: 0 } }
+        }
+        if g.error is .Some(error) {
+            if error.is_retriable() && attempt < Kafka.settings().retries {
+                attempt += 1
+                retry_wait(attempt)
+                continue
+            }
+            fail ClientError.Broker { context: "describing group $group_id", error, message: .None }
+        }
+        let consumer = g.protocol_type == "consumer"
+        let members: Vec<MemberDescription> = [MemberDescription { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: m.client_host.clone(), assignment: member_assignment(consumer, m.metadata, m.assignment) } for m in g.members]
+        return GroupDescription { group_id: g.group_id.clone(), state: GroupState.parse(g.state), protocol_type: g.protocol_type.clone(), protocol: g.protocol.clone(), members, coordinator }
+    }
+}
+
+/// A member's metadata and assignment, decoded if the group speaks the consumer protocol.
+priv fn member_assignment(consumer: bool, metadata: [u8], assignment: [u8]) -> MemberPartitions {
+    let raw = MemberPartitions.Raw { metadata: metadata.to_vec(), assignment: assignment.to_vec() }
+    if !consumer {
+        return raw
+    }
+    let sub = try kafka.protocol.decode_subscription(metadata)
+    let .Ok(s) = sub else { return raw }
+    let partitions: Vec<TopicPartition> = []
+    if !assignment.is_empty() {
+        let a = try kafka.protocol.decode_assignment(assignment)
+        let .Ok(given) = a else { return raw }
+        for t in given.partitions {
+            for p in t.partitions {
+                partitions.push(TopicPartition { topic: t.topic.clone(), partition: p })
+            }
+        }
+    }
+    MemberPartitions.Consumer { topics: s.topics.clone(), partitions }
+}
+
+/// Deletes groups and their committed offsets (Java's `Admin.deleteConsumerGroups`). Fails with the
+/// first group's error: `NON_EMPTY_GROUP` while it has members, `GROUP_ID_NOT_FOUND` for one that
+/// doesn't exist. Groups before it are deleted.
+pub fn delete_groups(group_ids: [str]) needs { Kafka } fails { ClientError } {
+    for id in group_ids {
+        let attempt: u32 = 0
+        loop {
+            let coordinator = find_coordinator(id)?
+            let one: Vec<str> = [id.clone()]
+            let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_delete_groups_request(h, one) }?
+            let results = try { kafka.protocol.decode_delete_groups_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+                e => fail decode_error("delete groups response", move e)
+            }
+            let error: Option<kafka.protocol.ErrorCode> = for r in results {
+                if r.group_id == id { break r.error }
+            } else { .None }
+            let .Some(code) = error else { break }
+            if code.is_retriable() && attempt < Kafka.settings().retries {
+                attempt += 1
+                retry_wait(attempt)
+                continue
+            }
+            fail ClientError.Broker { context: "deleting group $id", error: code, message: .None }
+        }
+    }
+}
+
+/// Deletes the group's committed offsets for these partitions (Java's
+/// `Admin.deleteConsumerGroupOffsets`), so that a member starting there follows its reset policy.
+/// Fails with `GROUP_SUBSCRIBED_TO_TOPIC` for a topic a member of the group subscribes to, and with
+/// `GROUP_ID_NOT_FOUND` for an unknown group. Needs Kafka 2.4 or newer.
+pub fn delete_group_offsets(group_id: str, partitions: [TopicPartition]) needs { Kafka } fails { ClientError } {
+    let topics: Vec<str> = []
+    for tp in partitions {
+        if !topics.contains(tp.topic) {
+            topics.push(tp.topic.clone())
+        }
+    }
+    let fetch: Vec<kafka.protocol.OffsetFetchTopic> = []
+    for t in topics {
+        let numbers: Vec<i32> = []
+        for tp in partitions {
+            if tp.topic == t {
+                numbers.push(tp.partition)
+            }
+        }
+        fetch.push(kafka.protocol.OffsetFetchTopic { topic: t.clone(), partitions: numbers })
+    }
+    let request = kafka.protocol.OffsetDeleteRequest { group_id: group_id.clone(), topics: fetch }
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let opts = kafka.protocol.CallOptions<kafka.protocol.OffsetDeleteApi> { feature: .Some(kafka.protocol.OFFSET_DELETE_FEATURE) }
+        let reply = call(coordinator, opts) { h => kafka.protocol.encode_offset_delete_request(h, request) }?
+        let r = try { kafka.protocol.decode_offset_delete_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("offset delete response", move e)
+        }
+        if r.error is .Some(error) {
+            if error.is_retriable() && attempt < Kafka.settings().retries {
+                attempt += 1
+                retry_wait(attempt)
+                continue
+            }
+            fail ClientError.Broker { context: "deleting committed offsets of group $group_id", error, message: .None }
+        }
+        for p in r.partitions {
+            if p.error is .Some(error) {
+                fail ClientError.Broker { context: "deleting the committed offset of group $group_id for ${p.topic}-${p.partition}", error, message: .None }
+            }
+        }
+        return
+    }
+}
+
+/// Where `reset_group_offsets` moves a group's offsets (the `--to-*` options of
+/// `kafka-consumer-groups.sh --reset-offsets`).
+@derive(Copy, Eq)
+pub enum ResetTo {
+    /// The start of each log (`--to-earliest`).
+    Earliest
+    /// The end of each log (`--to-latest`).
+    Latest
+    /// The first record at or after this time; the end of the log where there is none yet
+    /// (`--to-datetime`).
+    Time(std.time.Timestamp)
+    /// This offset, moved into the log where the log has no such offset (`--to-offset`).
+    Offset(i64)
+}
+
+/// Commits `offsets` for a group that has no members (Java's `Admin.alterConsumerGroupOffsets`), as
+/// they are. A group with members is refused with `NON_EMPTY_GROUP` before anything is committed, as
+/// `kafka-consumer-groups.sh` refuses it; the coordinator refuses one that gains members meanwhile.
+pub fn alter_group_offsets(group_id: str, offsets: [PartitionOffset]) needs { Kafka } fails { ClientError } {
+    refuse_active_group(group_id, "altering the committed offsets of group $group_id")?
+    commit_outside_group(group_id, offsets)?
+}
+
+/// Moves a group's committed offsets for `partitions` to `to`, and returns what it committed, in the
+/// order given (`kafka-consumer-groups.sh --reset-offsets --execute`). Refused with `NON_EMPTY_GROUP`
+/// while the group has members.
+pub fn reset_group_offsets(group_id: str, partitions: [TopicPartition], to: ResetTo) -> Vec<PartitionOffset> needs { Kafka } fails { ClientError } {
+    refuse_active_group(group_id, "resetting the committed offsets of group $group_id")?
+    let offsets: Vec<PartitionOffset> = match to {
+        .Earliest => beginning_offsets(partitions)?
+        .Latest => end_offsets(partitions)?
+        .Time(at) => {
+            let found = offsets_for_time(partitions, at)?
+            let ends = end_offsets(partitions)?
+            [found[i].clone() ?? ends[i].clone() for i in 0..partitions.len()]
+        }
+        .Offset(n) => {
+            let starts = beginning_offsets(partitions)?
+            let ends = end_offsets(partitions)?
+            [PartitionOffset { topic: partitions[i].topic.clone(), partition: partitions[i].partition, offset: std.num.clamp(n, starts[i].offset, ends[i].offset) } for i in 0..partitions.len()]
+        }
+    }
+    commit_outside_group(group_id, offsets)?
+    offsets
+}
+
+/// Fails with `NON_EMPTY_GROUP` if the group has members.
+priv fn refuse_active_group(group_id: str, context: str) needs { Kafka } fails { ClientError } {
+    let g = describe_group(group_id)?
+    if g.is_active() {
+        fail ClientError.Broker { context: context.clone(), error: .NonEmptyGroup, message: .Some("the group is ${g.state.kafka_name()} with ${g.members.len()} member(s); stop them first") }
+    }
+}
+
+/// An OffsetCommit without a generation or member id, which the coordinator only takes for a group
+/// without members.
+priv fn commit_outside_group(group_id: str, offsets: [PartitionOffset]) needs { Kafka } fails { ClientError } {
+    let request = kafka.protocol.OffsetCommitRequest { group_id: group_id.clone(), topics: commit_topics(offsets) }
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_offset_commit_request(h, request) }?
+        let results = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("offset commit response", move e)
+        }
+        let failed: Option<kafka.protocol.PartitionError> = for r in results {
+            if r.error.is_some() { break .Some(r.clone()) }
+        } else { .None }
+        let .Some(f) = failed else { return }
+        let error = f.error ?? kafka.protocol.ErrorCode.UnknownServerError
+        if error.needs_coordinator_refresh() && attempt < Kafka.settings().retries {
+            attempt += 1
+            retry_wait(attempt)
+            continue
+        }
+        fail ClientError.Broker { context: "committing offsets of group $group_id for ${f.topic}-${f.partition}", error, message: .None }
+    }
+}

@@ -1,0 +1,188 @@
+namespace kafka
+
+// Group administration against the memory broker: listing, describing, deleting groups and their
+// offsets, and moving a group's offsets while it has no members. The scenarios also run against a real
+// broker (groups_admin_it_tests.blood).
+
+/// The partitions of `topic`, numbered 0 to `n - 1`.
+fn partitions_of(topic: str, n: i32) -> Vec<TopicPartition> {
+    [TopicPartition { topic: topic.clone(), partition: p } for p in 0..n]
+}
+
+/// A group with a member: listed as a stable consumer group, described with its member's subscription
+/// and partitions; while the member is there, its offsets can't be reset, deleted, nor the group
+/// deleted. Once it leaves, all of that works. `topic` must have 2 partitions holding 3 records each.
+fn scenario_group_admin(topic: str, group_id: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone(), topics: [topic.clone()] })?
+    let active = try scenario_group_active(mut g, topic, group_id)
+    let left = g.close()
+    match move active {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+    check(left.is_none(), "the member leaves")?
+    scenario_group_left(topic, group_id)?
+}
+
+/// The part of `scenario_group_admin` while the member is in the group.
+fn scenario_group_active(mut g: GroupConsumer, topic: str, group_id: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(30)
+    let read: u64 = 0
+    while read < 6 && std.sys.Clock.now() < deadline {
+        let l = g.poll()?
+        read += l.len()
+        let _ = g.commit(l.done())?
+    }
+    let listed = list_groups()?
+    let mine = for x in listed {
+        if x.group_id == group_id { break Option<GroupListing>.Some(x.clone()) }
+    } else { Option<GroupListing>.None }
+    check(mine is .Some(x) && x.protocol_type == "consumer", "list_groups shows the consumer group")?
+    let stable: Vec<GroupState> = [.Stable]
+    check(list_groups(stable)?.any { x => x.group_id == group_id }, "the group is listed as stable")?
+    let empty: Vec<GroupState> = [.Empty]
+    check(!list_groups(empty)?.any { x => x.group_id == group_id }, "the group isn't listed as empty")?
+
+    let d = describe_groups([group_id.clone()])?
+    check(d[0].state == .Stable && d[0].is_active(), "the group is stable")?
+    check(d[0].protocol == "range" && d[0].members.len() == 1, "one member, range assignor")?
+    let m = d[0].members[0]
+    check(m.client_id != "", "the member's client id is known")?
+    let owns_both = match m.assignment {
+        .Consumer { topics, partitions } => topics == [topic.clone()] && partitions.len() == 2
+        .Raw { .. } => false
+    }
+    check(owns_both, "the member subscribed to the topic and owns both partitions")?
+
+    let parts = partitions_of(topic, 2)
+    let busy = try reset_group_offsets(group_id, parts, .Earliest)
+    check(admin_code_of(busy) == .Some(kafka.protocol.ErrorCode.NonEmptyGroup), "an active group's offsets can't be reset")?
+    let subscribed = try delete_group_offsets(group_id, parts)
+    check(admin_code(subscribed) == .Some(kafka.protocol.ErrorCode.GroupSubscribedToTopic), "a subscribed topic's offsets can't be deleted")?
+    let in_use = try delete_groups([group_id.clone()])
+    check(admin_code(in_use) == .Some(kafka.protocol.ErrorCode.NonEmptyGroup), "an active group can't be deleted")?
+}
+
+/// The part of `scenario_group_admin` after the member left.
+fn scenario_group_left(topic: str, group_id: str) needs { Kafka } fails { ClientError } {
+    let parts = partitions_of(topic, 2)
+    check(describe_groups([group_id.clone()])?[0].state == .Empty, "without members the group is empty")?
+    let earliest = reset_group_offsets(group_id, parts, .Earliest)?
+    check(earliest[0].offset == 0 && earliest[1].offset == 0, "reset to the earliest offsets")?
+    check(committed_offset(group_id, topic, 1)? == 0, "the reset is committed")?
+    let clamped = reset_group_offsets(group_id, parts, .Offset(1000))?
+    check(clamped[0].offset == 3, "an offset past the end is moved to the end")?
+    let future = reset_group_offsets(group_id, parts, .Time(std.time.Timestamp { ns: 4_102_444_800_000_000_000 }))?
+    check(future[1].offset == 3, "a time after every record is the end of the log")?
+    let explicit: Vec<PartitionOffset> = [PartitionOffset { topic: topic.clone(), partition: 0, offset: 2 }]
+    alter_group_offsets(group_id, explicit)?
+    check(committed_offset(group_id, topic, 0)? == 2, "the altered offset is committed")?
+
+    delete_group_offsets(group_id, [TopicPartition { topic: topic.clone(), partition: 0 }])?
+    check(committed_offset(group_id, topic, 0)? == -1, "the deleted offset is gone")?
+    check(committed_offset(group_id, topic, 1)? == 3, "the other partition keeps its offset")?
+    delete_groups([group_id.clone()])?
+    check(describe_groups([group_id.clone()])?[0].state == .Dead, "a deleted group is dead")?
+    let gone = try delete_groups([group_id.clone()])
+    check(admin_code(gone) == .Some(kafka.protocol.ErrorCode.GroupIdNotFound), "deleting it again is GROUP_ID_NOT_FOUND")?
+}
+
+/// The broker error code of a failed call that returns a value.
+fn admin_code_of<T>(r: Result<T, ClientError>) -> Option<kafka.protocol.ErrorCode> {
+    match r {
+        .Err(ClientError.Broker { error, .. }) => .Some(error)
+        .Err(_) | .Ok(_) => .None
+    }
+}
+
+/// Writes three records to each of the two partitions of `topic`.
+fn three_each(topic: str) needs { Kafka } fails { ClientError } {
+    let records: Vec<ProducerRecord> = []
+    for p in 0..2i32 {
+        for i in 0..3 {
+            records.push(ProducerRecord { topic: topic.clone(), partition: .Some(p), value: bytes("r$i") })
+        }
+    }
+    let _ = send_plain(records)?
+}
+
+test "memory groups: a group listed, described, its offsets reset and deleted, and the group deleted once its member left" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            three_each("t")?
+            scenario_group_admin("t", "g")?
+        }
+    }
+}
+
+test "memory groups: a group with only committed offsets is empty, an unknown one dead, and ghosts are members" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            // Offsets committed outside any membership make an empty group without a protocol type.
+            alter_group_offsets("offsets-only", [PartitionOffset { topic: "t", partition: 0, offset: 0 }])?
+            let listed = list_groups()?
+            assert listed.len() == 1 && listed[0].group_id == "offsets-only" && listed[0].protocol_type == "" && listed[0].state == .Some(.Empty)
+            assert describe_groups(["never"])?[0].state == .Dead
+            MemoryControl.add_member("ghosts", "ghost-1", ["t"])
+            let d = describe_groups(["ghosts"])?
+            assert d[0].members.len() == 1 && d[0].members[0].member_id == "ghost-1"
+            assert d[0].state == .PreparingRebalance
+            // The coordinator refuses a commit outside the group while it has members, should one join
+            // between the check and the commit.
+            assert admin_code_of(try reset_group_offsets("ghosts", partitions_of("t", 1), .Latest)) == .Some(kafka.protocol.ErrorCode.NonEmptyGroup)
+            assert admin_code(try delete_group_offsets("never", partitions_of("t", 1))) == .Some(kafka.protocol.ErrorCode.GroupIdNotFound)
+        }
+    }
+}
+
+test "memory groups: requests to a former coordinator are sent again to the new one" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let second = MemoryControl.add_node()
+        MemoryControl.move_coordinator("g", second)
+        provide { Kafka.Live(memory_config()) } {
+            alter_group_offsets("g", [PartitionOffset { topic: "t", partition: 0, offset: 0 }])?
+            // The group lives on the second node: list_groups asks every broker.
+            assert list_groups()?.any { x => x.group_id == "g" }
+            let described = MemoryControl.requests(kafka.protocol.DESCRIBE_GROUPS.key)
+            MemoryControl.error_next(kafka.protocol.DESCRIBE_GROUPS.key, .NotCoordinator)
+            assert describe_groups(["g"])?[0].state == .Empty
+            assert MemoryControl.requests(kafka.protocol.DESCRIBE_GROUPS.key) == described + 2
+            MemoryControl.error_next(kafka.protocol.DELETE_GROUPS.key, .CoordinatorLoadInProgress)
+            delete_groups(["g"])?
+            assert MemoryControl.requests(kafka.protocol.DELETE_GROUPS.key) == 2
+        }
+    }
+}
+
+test "memory groups: a Kafka 2.1 broker lists groups without states and has no OffsetDelete" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.offer_versions(kafka_2_1_versions())
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            alter_group_offsets("g", [PartitionOffset { topic: "t", partition: 0, offset: 0 }])?
+            let listed = list_groups()?
+            assert listed[0].group_id == "g" && listed[0].state.is_none()
+            assert MemoryControl.version_used(kafka.protocol.LIST_GROUPS.key) == 2
+            let stable: Vec<GroupState> = [.Stable]
+            let by_state = try list_groups(stable)
+            assert (match move by_state { .Ok(_) => "", .Err(e) => unsupported_message(e) }) == "listing groups by state needs ListGroups versions 4 to 4, but the broker offers 0 to 2"
+            let deleted = try delete_group_offsets("g", partitions_of("t", 1))
+            assert (match move deleted { .Ok(_) => "", .Err(e) => unsupported_message(e) }) == "deleting a group's committed offsets (OffsetDelete, Kafka 2.4) needs OffsetDelete versions 0 to 0, but the broker doesn't offer OffsetDelete at all"
+            assert describe_groups(["g"])?[0].state == .Empty
+            assert MemoryControl.version_used(kafka.protocol.DESCRIBE_GROUPS.key) == 2
+        }
+    }
+}
+
+test "groups: state names parse case-insensitively, unknown ones as Unknown" {
+    assert GroupState.parse("Stable") == .Stable
+    assert GroupState.parse("completingrebalance") == .CompletingRebalance
+    assert GroupState.parse("Exploding") == .Unknown
+    let all: Vec<GroupState> = [.PreparingRebalance, .CompletingRebalance, .Stable, .Empty, .Dead, .Assigning, .Reconciling]
+    for s in all {
+        assert GroupState.parse(s.kafka_name()) == s
+    }
+}
