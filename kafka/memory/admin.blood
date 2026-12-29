@@ -123,6 +123,13 @@ priv fn mem_config_value(configs: [kafka.protocol.TopicConfig], name: str) -> Op
     .None
 }
 
+/// Dynamic broker configs a broker reports with Kafka's default when nothing overrides them.
+priv const MEM_BROKER_DEFAULTS: [str; 2] = ["max.connections", "log.cleaner.threads"]
+
+priv fn mem_broker_default(name: str) -> Option<str> {
+    if name == "max.connections" { .Some("2147483647") } else if name == "log.cleaner.threads" { .Some("1") } else { .None }
+}
+
 priv fn mem_dynamic_value(dynamic: [MemDynamic], resource: str, name: str) -> Option<str> {
     for d in dynamic {
         if d.resource == resource && d.name == name {
@@ -221,6 +228,13 @@ priv fn mem_broker_configs(s: MemState, broker: str, keys: Option<Vec<str>>, syn
     }
     // Dynamic configs: this broker's own, then the cluster-wide defaults it doesn't override.
     let names: Vec<str> = []
+    if broker != "" {
+        for n in MEM_BROKER_DEFAULTS {
+            if mem_wanted(keys, n) {
+                names.push(n.clone())
+            }
+        }
+    }
     for d in s.dynamic {
         if (d.resource == broker || d.resource == "") && !names.contains(d.name) && mem_wanted(keys, d.name) {
             names.push(d.name.clone())
@@ -233,6 +247,9 @@ priv fn mem_broker_configs(s: MemState, broker: str, keys: Option<Vec<str>>, syn
         }
         if mem_dynamic_value(s.dynamic, "", name) is .Some(v) {
             found.push(kafka.protocol.ConfigSynonymData { name: name.clone(), value: .Some(v), source: MEM_SOURCE_DYNAMIC_DEFAULT })
+        }
+        if broker != "" && mem_broker_default(name) is .Some(v) {
+            found.push(kafka.protocol.ConfigSynonymData { name: name.clone(), value: .Some(v), source: MEM_SOURCE_DEFAULT })
         }
         let sensitive = mem_sensitive(name)
         let source = found[0].source
@@ -590,7 +607,8 @@ priv fn mem_acl_matches(f: kafka.protocol.AclFilterData, a: kafka.protocol.AclBi
 }
 
 /// Why an ACL can't be created, or `.None`: Kafka wants a concrete resource type, a literal or prefixed
-/// pattern, a concrete operation and permission, and a principal of the form `Type:name`.
+/// pattern, a concrete operation and permission, a resource name (`kafka-cluster` for the cluster) and a
+/// principal with a colon. Like Kafka's StandardAuthorizer, it takes an empty principal type or name.
 priv fn mem_refuse_acl(a: kafka.protocol.AclBindingData) -> Option<str> {
     if a.resource_type < 2 || a.resource_type > 7 {
         return .Some("Invalid resource type ${a.resource_type}")
@@ -604,11 +622,14 @@ priv fn mem_refuse_acl(a: kafka.protocol.AclBindingData) -> Option<str> {
     if a.permission != 2 && a.permission != 3 {
         return .Some("Invalid permission type ${a.permission}")
     }
-    if !a.principal.contains(":") || a.principal.starts_with(":") || a.principal.ends_with(":") {
+    if !a.principal.contains(":") {
         return .Some("Could not parse principal from `${a.principal}` (no colon is present separating the principal type from the principal name)")
     }
     if a.resource_name == "" {
-        return .Some("Resource name must not be empty")
+        return .Some("Invalid empty resource name")
+    }
+    if a.resource_type == 4 && a.resource_name != "kafka-cluster" {
+        return .Some("The only valid name for the CLUSTER resource is kafka-cluster")
     }
     .None
 }

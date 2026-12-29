@@ -12,12 +12,67 @@ fn topic_config_entry(topic: str, name: str) -> ConfigEntry needs { Kafka } fail
     e
 }
 
+/// What `topic_config_settled` waits for.
+enum Settled {
+    /// The config has this value.
+    Is(Config)
+    /// The value is the topic's own.
+    Own
+    /// The value isn't the topic's own.
+    NotOwn
+}
+
+/// The topic's config `name` once it is as `want` says, or as it is after 30 s. A broker serves configs
+/// from the metadata the controller sends it, so a new topic and a change show up shortly after.
+fn topic_config_settled(topic: str, name: str, want: Settled) -> ConfigEntry needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(30)
+    loop {
+        let found = try topic_config_entry(topic, name)
+        match move found {
+            .Ok(e) => {
+                let done = match want {
+                    .Is(c) => e.config() == .Some(c.clone())
+                    .Own => e.source == .DynamicTopic
+                    .NotOwn => e.source != .DynamicTopic
+                }
+                if done || std.sys.Clock.now() > deadline {
+                    return e
+                }
+            }
+            .Err(e) => {
+                let unknown = e is ClientError.Broker { error: .UnknownTopicOrPartition, .. }
+                if !unknown || std.sys.Clock.now() > deadline {
+                    fail e
+                }
+            }
+        }
+        pause_if_idle(true)
+    }
+}
+
+/// The number of partitions metadata shows for `topic` once it is `n`, or after 30 s.
+fn partition_count_settled(topic: str, n: u64) -> u64 needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let names: Vec<str> = [topic.clone()]
+    let deadline = deadline_in(30)
+    loop {
+        Kafka.refresh_metadata(names)?
+        let count: u64 = match Kafka.topic(topic) {
+            .Some(t) => t.partitions.len()
+            .None => 0
+        }
+        if count == n || std.sys.Clock.now() > deadline {
+            return count
+        }
+        pause_if_idle(true)
+    }
+}
+
 /// A topic's configs: Kafka's defaults, what CreateTopics set, and changes by IncrementalAlterConfigs
 /// (set, reset, append, subtract), with the typed values read back.
-fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
+fn scenario_topic_configs(topic: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
     let compact: Vec<kafka.protocol.TopicConfig> = [kafka.protocol.TopicConfig { name: "cleanup.policy", value: .Some("compact") }]
     create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), replication: .Factor(1), configs: compact }], std.time.seconds(10))?
-    let policy = topic_config_entry(topic, "cleanup.policy")?
+    let policy = topic_config_settled(topic, "cleanup.policy", .Own)?
     check(policy.config() == .Some(Config.CleanupPolicy(.Compact)), "the policy CreateTopics set is compact")?
     check(policy.source == .DynamicTopic && !policy.is_default(), "the policy is the topic's own")?
     check(policy.synonyms.len() >= 2 && policy.synonyms[0].source == .DynamicTopic, "the topic's own value is the first synonym")?
@@ -28,14 +83,18 @@ fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
     let resource = ConfigResource.Topic { name: topic.clone() }
     let changes: Vec<ConfigChange> = [.Set(Config.RetentionTime(.For(std.time.seconds(3600)))), .Set(Config.MaxMessageSize(2_000_000)), .Append(Config.CleanupPolicy(.Delete))]
     alter_configs([ConfigChanges { resource: resource.clone(), changes }])?
-    check(topic_config_entry(topic, "retention.ms")?.config() == .Some(Config.RetentionTime(.For(std.time.seconds(3600)))), "retention.ms is one hour")?
-    check(topic_config_entry(topic, "max.message.bytes")?.config() == .Some(Config.MaxMessageSize(2_000_000)), "max.message.bytes is set")?
-    check(topic_config_entry(topic, "cleanup.policy")?.config() == .Some(Config.CleanupPolicy(.CompactAndDelete)), "appending delete to compact gives both")?
+    let hour = Config.RetentionTime(.For(std.time.seconds(3600)))
+    check(topic_config_settled(topic, "retention.ms", .Is(hour.clone()))?.config() == .Some(hour), "retention.ms is one hour")?
+    let max = Config.MaxMessageSize(2_000_000)
+    check(topic_config_settled(topic, "max.message.bytes", .Is(max.clone()))?.config() == .Some(max), "max.message.bytes is set")?
+    let both = Config.CleanupPolicy(.CompactAndDelete)
+    check(topic_config_settled(topic, "cleanup.policy", .Is(both.clone()))?.config() == .Some(both), "appending delete to compact gives both")?
 
     let back: Vec<ConfigChange> = [.Reset { name: "retention.ms" }, .Subtract(Config.CleanupPolicy(.Compact))]
     alter_configs([ConfigChanges { resource: resource.clone(), changes: back }])?
-    check(topic_config_entry(topic, "retention.ms")?.source != .DynamicTopic, "a reset retention.ms is the default again")?
-    check(topic_config_entry(topic, "cleanup.policy")?.config() == .Some(Config.CleanupPolicy(.Delete)), "subtracting compact leaves delete")?
+    check(topic_config_settled(topic, "retention.ms", .NotOwn)?.source != .DynamicTopic, "a reset retention.ms is the default again")?
+    let delete = Config.CleanupPolicy(.Delete)
+    check(topic_config_settled(topic, "cleanup.policy", .Is(delete.clone()))?.config() == .Some(delete), "subtracting compact leaves delete")?
 
     // Validate checks without changing; a value that doesn't fit is INVALID_CONFIG.
     let forever: Vec<ConfigChange> = [.Set(Config.RetentionTime(.Forever))]
@@ -51,22 +110,12 @@ fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
 /// CreatePartitions: a topic grows, metadata shows it, and a count that doesn't grow is refused.
 fn scenario_create_partitions(topic: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
     create_topics([NewTopic { name: topic.clone(), partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
+    check(partition_count_settled(topic, 2)? == 2, "the topic has two partitions")?
     create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10), .Validate)?
-    let names: Vec<str> = [topic.clone()]
-    Kafka.refresh_metadata(names)?
-    check(Kafka.topic(topic) is .Some(t) && t.partitions.len() == 2, "a validated change adds nothing")?
+    check(partition_count_settled(topic, 2)? == 2, "a validated change adds nothing")?
     create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10))?
-    // A broker learns of the new partitions from the controller shortly after.
-    let deadline = deadline_in(30)
-    loop {
-        Kafka.refresh_metadata(names)?
-        let grown = Kafka.topic(topic) is .Some(t) && t.partitions.len() == 5
-        if grown || std.sys.Clock.now() > deadline {
-            check(grown, "the topic has five partitions")?
-            break
-        }
-        pause_if_idle(true)
-    }
+    check(partition_count_settled(topic, 5)? == 5, "the topic has five partitions")?
+    let names: Vec<str> = [topic.clone()]
     let shrink = try create_partitions([NewPartitions { topic: topic.clone(), total: 3 }], std.time.seconds(10))
     check(admin_code(shrink) == .Some(kafka.protocol.ErrorCode.InvalidPartitions), "fewer partitions are INVALID_PARTITIONS")?
     let missing = try create_partitions([NewPartitions { topic: "${topic}-missing", total: 3 }], std.time.seconds(10))
@@ -119,9 +168,9 @@ test "memory configs: broker defaults show up as a topic's synonyms, and a broke
             assert b[0].get("log.retention.ms") is .Some(e) && e.source == .DynamicDefaultBroker
             // A password is never sent back.
             assert b[0].get("ssl.key.password") is .Some(e) && e.sensitive && e.value.is_none() && e.config().is_none()
-            // The first node has none of the second's own configs.
+            // The first node has none of the second's own configs: Kafka's default.
             let first = describe_configs([ConfigResource.Broker { id: MEMORY_NODE }])?
-            assert first[0].get("log.cleaner.threads").is_none()
+            assert first[0].get("log.cleaner.threads") is .Some(e) && e.source == .Default && e.value == .Some("1")
             // Brokers only take sets and resets.
             let append: Vec<ConfigChange> = [.Append(Config.Other { name: "log.cleaner.threads", value: "3" })]
             assert admin_code(try alter_configs([ConfigChanges { resource: .AllBrokers, changes: append }])) == .Some(kafka.protocol.ErrorCode.InvalidConfig)

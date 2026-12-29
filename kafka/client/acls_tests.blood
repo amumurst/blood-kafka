@@ -37,15 +37,18 @@ fn scenario_acls(prefix: str) needs { Kafka, std.sys.Clock } fails { ClientError
     let rest = delete_acls([AclFilter { name: .Some(topic.clone()) }, AclFilter { name: .Some("$prefix-") }])?
     check(rest.len() == 2, "the rest deleted")?
     check(acls_settled(AclFilter { name: .Some(topic.clone()), pattern: .Match }, 0)?.is_empty(), "nothing left on the topic")?
+
+    // Kafka refuses an empty resource name, and any cluster name but kafka-cluster.
+    let unnamed = AclBinding { resource: ResourcePattern { kind: .Topic, name: "" }, principal: Principal { name: "alice" }, operation: .Read }
+    check(admin_code(try create_acls([unnamed])) == .Some(kafka.protocol.ErrorCode.InvalidRequest), "an empty resource name is INVALID_REQUEST")?
+    let cluster = AclBinding { resource: ResourcePattern { kind: .Cluster, name: "$prefix-cluster" }, principal: Principal { name: "alice" }, operation: .Alter }
+    check(admin_code(try create_acls([cluster])) == .Some(kafka.protocol.ErrorCode.InvalidRequest), "a cluster ACL names kafka-cluster")?
 }
 
 test "memory acls: created, described by resource, pattern, principal and operation, and deleted" {
     provide { std.sys.Clock.Test, Network.Memory } {
         provide { Kafka.Live(memory_config()) } {
             scenario_acls("acl")?
-            // Kafka refuses a principal without a type.
-            let bad = AclBinding { resource: ResourcePattern { kind: .Topic, name: "t" }, principal: Principal { kind: "", name: "alice" }, operation: .Read }
-            assert admin_code(try create_acls([bad])) == .Some(kafka.protocol.ErrorCode.InvalidRequest)
         }
     }
 }

@@ -17,43 +17,39 @@ fn scenario_broker_configs(topic: str) needs { Kafka, std.sys.Clock } fails { Cl
     let none: Vec<str> = []
     Kafka.refresh_metadata(none)?
     let broker = Kafka.broker_ids()[0]
-    let own: Vec<ConfigChange> = [.Set(Config.Other { name: "log.cleaner.threads", value: "2" })]
+    let own: Vec<ConfigChange> = [.Set(Config.Other { name: "max.connections", value: "100000" })]
     alter_configs([ConfigChanges { resource: .Broker { id: broker }, changes: own }])?
-    let threads = broker_config_settled(broker, "log.cleaner.threads", .DynamicBroker)?
-    check(threads.value == .Some("2"), "the broker's own log.cleaner.threads is 2")?
+    let own_value = broker_config_settled(broker, "max.connections", "100000")?
+    check(own_value.source == .DynamicBroker && own_value.value == .Some("100000"), "the broker's own max.connections is 100000")?
+    check(own_value.synonyms.len() >= 2 && own_value.synonyms[1].source == .Default, "below it, Kafka's default")?
 
-    let defaults: Vec<ConfigChange> = [.Set(Config.Other { name: "log.retention.ms", value: "86400000" })]
+    let defaults: Vec<ConfigChange> = [.Set(Config.Other { name: "log.cleaner.delete.retention.ms", value: "172800000" })]
     alter_configs([ConfigChanges { resource: .AllBrokers, changes: defaults }])?
-    let deadline = deadline_in(30)
-    let retention = loop {
-        let e = topic_config_entry(topic, "retention.ms")?
-        if e.source == .DynamicDefaultBroker || std.sys.Clock.now() > deadline {
-            break e
-        }
-        pause_if_idle(true)
-    }
+    let two_days = Config.DeleteRetention(std.time.seconds(172_800))
+    let retention = topic_config_settled(topic, "delete.retention.ms", .Is(two_days.clone()))?
     check(retention.source == .DynamicDefaultBroker, "the topic takes the brokers' dynamic default")?
-    check(retention.config() == .Some(Config.RetentionTime(.For(std.time.seconds(86_400)))), "one day")?
-    check(retention.synonyms[0].name == "log.retention.ms", "the brokers' default is the first synonym")?
+    check(retention.config() == .Some(two_days), "two days")?
+    check(retention.synonyms[0].name == "log.cleaner.delete.retention.ms", "the brokers' default is the first synonym")?
 
-    let reset_default: Vec<ConfigChange> = [.Reset { name: "log.retention.ms" }]
+    let reset_default: Vec<ConfigChange> = [.Reset { name: "log.cleaner.delete.retention.ms" }]
     alter_configs([ConfigChanges { resource: .AllBrokers, changes: reset_default }])?
-    let reset_own: Vec<ConfigChange> = [.Reset { name: "log.cleaner.threads" }]
+    let reset_own: Vec<ConfigChange> = [.Reset { name: "max.connections" }]
     alter_configs([ConfigChanges { resource: .Broker { id: broker }, changes: reset_own }])?
-    let back = describe_configs([ConfigResource.Broker { id: broker }])?
-    let still_own = back[0].get("log.cleaner.threads") is .Some(e) && e.source == .DynamicBroker
-    check(!still_own, "the broker's own value is gone")?
+    let back = broker_config_settled(broker, "max.connections", "2147483647")?
+    check(back.source == .Default, "the broker's own value is gone")?
     let names: Vec<str> = [topic.clone()]
     delete_topics(names, std.time.seconds(10))?
 }
 
-/// The broker's config `name` once its source is `source`, or as it is after 30 s.
-fn broker_config_settled(broker: kafka.protocol.NodeId, name: str, source: ConfigSource) -> ConfigEntry needs { Kafka, std.sys.Clock } fails { ClientError } {
+/// The broker's config `name` once it is `value` and its source agrees, or as it is after 30 s. A broker
+/// may briefly report a new source with the old value.
+fn broker_config_settled(broker: kafka.protocol.NodeId, name: str, value: str) -> ConfigEntry needs { Kafka, std.sys.Clock } fails { ClientError } {
     let deadline = deadline_in(30)
     loop {
-        let all = describe_configs([ConfigResource.Broker { id: broker }])?
+        let all = describe_configs([ConfigResource.Broker { id: broker }], DescribeConfigsOptions { synonyms: true })?
         if all[0].get(name) is .Some(e) {
-            if e.source == source || std.sys.Clock.now() > deadline {
+            let agrees = e.synonyms.len() > 0 && e.synonyms[0].source == e.source && e.synonyms[0].value == e.value
+            if (e.value == .Some(value.clone()) && agrees) || std.sys.Clock.now() > deadline {
                 return e
             }
         } else if std.sys.Clock.now() > deadline {
@@ -132,8 +128,6 @@ test "acl: ACLs created, described by resource, pattern, principal and operation
         let servers = it_env("KAFKA_IT_ACL_BOOTSTRAP")?
         provide { Kafka.Live(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" }) } {
             scenario_acls(it_named("acl"))?
-            let bad = AclBinding { resource: ResourcePattern { kind: .Topic, name: "t" }, principal: Principal { kind: "", name: "alice" }, operation: .Read }
-            check(admin_code(try create_acls([bad])) == .Some(kafka.protocol.ErrorCode.InvalidRequest), "a principal without a type is INVALID_REQUEST")?
         }
     }
 }

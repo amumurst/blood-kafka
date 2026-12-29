@@ -248,7 +248,7 @@ pub fn describe_acls(filter: AclFilter) -> Vec<AclBinding> needs { Kafka } fails
 }
 
 /// Creates ACLs (Java's `Admin.createAcls`); one that exists already stays as it is. Fails with the
-/// first ACL's error, such as `INVALID_REQUEST` for a malformed principal; the others are created.
+/// first ACL's error, such as `INVALID_REQUEST` for an empty resource name; the others are created.
 pub fn create_acls(acls: [AclBinding]) needs { Kafka } fails { ClientError } {
     let node = controller_node()?
     let wire: Vec<kafka.protocol.AclBindingData> = [a.wire() for a in acls]
