@@ -24,15 +24,17 @@ fn it_bootstrap() -> (str, u16) needs { std.sys.Env } fails { ClientError } {
     (parts[0].clone(), port.to_u16())
 }
 
-/// Whether the connection agreed on the newest version of `A` this client speaks.
+/// Whether the connection agreed on the newest version of `A` both sides speak: the lower of this
+/// client's maximum and the broker's. That is the client's maximum on a current broker and less on an
+/// older one, so the check holds for every Kafka version tools/it.sh can start (--kafka).
 fn agreed_newest<A: kafka.protocol.ApiKind>(t: kafka.protocol.Versions) -> bool {
+    let api = A.api()
+    let .Some(r) = t.broker_range(api.key) else { return false }
+    let want = std.num.min(r.max, api.max)
     let got = try t.get<A>()
     match got {
-        .Ok(v) => v.number() == A.api().max
-        .Err(e) => {
-            let _ = dbg(e.show())
-            false
-        }
+        .Ok(v) => v.number() == want
+        .Err(_) => false
     }
 }
 
@@ -48,22 +50,32 @@ fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, 
 }
 
 @tag("it", "broker")
-test "broker: a Kafka 3.9 broker agrees on the newest version of every API" {
+test "broker: the broker agrees on the newest version of every API both sides speak" {
     provide { std.sys.Host } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout_ms: 5000 })?
         defer c.close()
         let t = handshake(mut c)?
-        assert agreed_newest<kafka.protocol.ProduceApi>(t) && agreed_newest<kafka.protocol.FetchApi>(t)
-        assert agreed_newest<kafka.protocol.ListOffsetsApi>(t) && agreed_newest<kafka.protocol.MetadataApi>(t)
-        assert agreed_newest<kafka.protocol.OffsetCommitApi>(t) && agreed_newest<kafka.protocol.OffsetFetchApi>(t)
-        assert agreed_newest<kafka.protocol.FindCoordinatorApi>(t) && agreed_newest<kafka.protocol.JoinGroupApi>(t)
-        assert agreed_newest<kafka.protocol.HeartbeatApi>(t) && agreed_newest<kafka.protocol.LeaveGroupApi>(t)
-        assert agreed_newest<kafka.protocol.SyncGroupApi>(t) && agreed_newest<kafka.protocol.SaslHandshakeApi>(t)
-        assert agreed_newest<kafka.protocol.ApiVersionsApi>(t) && agreed_newest<kafka.protocol.CreateTopicsApi>(t)
-        assert agreed_newest<kafka.protocol.DeleteTopicsApi>(t) && agreed_newest<kafka.protocol.InitProducerIdApi>(t)
-        assert agreed_newest<kafka.protocol.AddPartitionsToTxnApi>(t) && agreed_newest<kafka.protocol.AddOffsetsToTxnApi>(t)
-        assert agreed_newest<kafka.protocol.EndTxnApi>(t) && agreed_newest<kafka.protocol.TxnOffsetCommitApi>(t)
+        assert agreed_newest<kafka.protocol.ProduceApi>(t)
+        assert agreed_newest<kafka.protocol.FetchApi>(t)
+        assert agreed_newest<kafka.protocol.ListOffsetsApi>(t)
+        assert agreed_newest<kafka.protocol.MetadataApi>(t)
+        assert agreed_newest<kafka.protocol.OffsetCommitApi>(t)
+        assert agreed_newest<kafka.protocol.OffsetFetchApi>(t)
+        assert agreed_newest<kafka.protocol.FindCoordinatorApi>(t)
+        assert agreed_newest<kafka.protocol.JoinGroupApi>(t)
+        assert agreed_newest<kafka.protocol.HeartbeatApi>(t)
+        assert agreed_newest<kafka.protocol.LeaveGroupApi>(t)
+        assert agreed_newest<kafka.protocol.SyncGroupApi>(t)
+        assert agreed_newest<kafka.protocol.SaslHandshakeApi>(t)
+        assert agreed_newest<kafka.protocol.ApiVersionsApi>(t)
+        assert agreed_newest<kafka.protocol.CreateTopicsApi>(t)
+        assert agreed_newest<kafka.protocol.DeleteTopicsApi>(t)
+        assert agreed_newest<kafka.protocol.InitProducerIdApi>(t)
+        assert agreed_newest<kafka.protocol.AddPartitionsToTxnApi>(t)
+        assert agreed_newest<kafka.protocol.AddOffsetsToTxnApi>(t)
+        assert agreed_newest<kafka.protocol.EndTxnApi>(t)
+        assert agreed_newest<kafka.protocol.TxnOffsetCommitApi>(t)
         assert agreed_newest<kafka.protocol.SaslAuthenticateApi>(t)
     }
 }

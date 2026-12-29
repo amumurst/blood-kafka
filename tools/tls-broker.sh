@@ -2,6 +2,7 @@
 # A throwaway single-node broker with TLS listeners on localhost: SSL on 9094 and SASL_SSL (PLAIN,
 # alice/alice-secret) on 9095. It creates a test CA and a P-256 server certificate for localhost
 # in DIR; tests trust DIR/ca.pem. Usage: tools/tls-broker.sh DIR [podman|docker]
+# KAFKA_IMAGE picks another apache/kafka image (default 3.9.0).
 set -eu
 dir=${1:?usage: tools/tls-broker.sh DIR [podman|docker]}
 engine=${2:-podman}
@@ -54,5 +55,5 @@ PROPS
 
 "$engine" run -d --name kafka-tls -p 9094:9094 -p 9095:9095 -v "$PWD":/certs:ro \
   -e KAFKA_OPTS="-Djava.security.auth.login.config=/certs/jaas.conf" -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" \
-  --entrypoint sh docker.io/apache/kafka:3.9.0 -c \
+  --entrypoint sh "${KAFKA_IMAGE:-docker.io/apache/kafka:3.9.0}" -c \
   "/opt/kafka/bin/kafka-storage.sh format --ignore-formatted -t 5L6g3nShT-eMCtK--X86sw -c /certs/server.properties && exec /opt/kafka/bin/kafka-server-start.sh /certs/server.properties"

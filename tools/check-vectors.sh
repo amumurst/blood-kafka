@@ -35,7 +35,8 @@ run() {
 # check_written SCRIPT TARGET: the script writes TARGET; regenerate it and compare.
 check_written() {
     local script=$1 target=$2
-    local fresh="$tmp/$(basename "$script" .scala)-$(basename "$target")"
+    local fresh
+    fresh="$tmp/$(basename "$script" .scala)-$(basename "$target")"
     run "$(basename "$script" .scala)" "$script" -- "$fresh" || return
     if diff -u "$target" "$fresh"; then
         echo "ok   $target"

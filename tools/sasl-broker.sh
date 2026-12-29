@@ -2,6 +2,7 @@
 # A throwaway single-node broker that only accepts SASL_PLAINTEXT on localhost:9093, with PLAIN,
 # SCRAM-SHA-256 and SCRAM-SHA-512. Test users: admin/admin-secret (PLAIN) and alice/alice-secret
 # (all three). Usage: tools/sasl-broker.sh [podman|docker]
+# KAFKA_IMAGE picks another apache/kafka image (default 3.9.0).
 set -eu
 engine=${1:-podman}
 dir=$(mktemp -d)
@@ -32,7 +33,7 @@ PROPS
   -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512 -e KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL=PLAIN \
   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
   -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
-  docker.io/apache/kafka:3.9.0
+  "${KAFKA_IMAGE:-docker.io/apache/kafka:3.9.0}"
 # SCRAM credentials live in the cluster metadata, so add them once the broker answers
 # (one mechanism per request: Kafka refuses two changes to one user at once).
 add_scram() {

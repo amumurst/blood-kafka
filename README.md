@@ -799,53 +799,71 @@ blood test --fuzz 600s -k "fuzz target"              # coverage-guided, 10 minut
 A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
 
 Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
-Without one they fail (naming the missing variable) instead of passing without checking anything:
+Without one they fail (naming the missing variable) instead of passing without checking anything.
+
+`tools/it.sh` does it all with podman: it starts one throwaway container (or pod) per target, waits until it
+answers, writes what the Java side has to write first, runs `blood test --tag <target>` with the variables set,
+and removes the containers when the target ends or the script is interrupted:
+
+```sh
+tools/it.sh                       # broker, java, sasl, tls and registry in turn
+tools/it.sh broker                # one target
+tools/it.sh broker --kafka 2.8    # another broker version
+```
+
+`--kafka` takes 2.1 and later. 3.7 and later run the `apache/kafka` image for every target; older versions run
+Confluent's `cp-kafka` image of that Kafka release with a small ZooKeeper, for `broker` and `java` only (the
+images are amd64, so podman emulates them on Apple silicon). Each run suffixes its topics with `KAFKA_IT_RUN`
+(a timestamp), so a rerun against a broker that is still up starts from empty topics. The brokers use a 256 MiB
+heap so that one fits a 1 GiB podman VM; the script never runs two at once.
+
+By hand, against a broker you started yourself:
 
 ```sh
 podman run -d --name kafka -p 9092:9092 -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" docker.io/apache/kafka:3.9.0
-podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic it-txn --partitions 1
-scala tools/java-reference/txn-producer.scala -- localhost:9092   # transactions for the read_committed test
-KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker
+podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic it-txn-1 --partitions 1
+scala tools/java-reference/txn-producer.scala -- localhost:9092 it-txn-1   # transactions for the read_committed test
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_TXN_TOPIC=it-txn-1 blood test --tag broker
 ```
 
-The tests create the other topics they use (`it-produce`, `it-offsets`, `it-txn-blood`) with `create_topics`. To see what a Java read_committed
-consumer makes of them: `scala tools/java-reference/read-committed.scala -- it-txn-blood localhost:9092`.
+| Variable | Used by | Meaning |
+|---|---|---|
+| `KAFKA_IT_BOOTSTRAP` | broker, java, registry, java-avro | the plain broker, `host:port` |
+| `KAFKA_IT_RUN` | broker, java | suffix for `it-produce` and `it-offsets` (unset: the plain names) |
+| `KAFKA_IT_TXN_TOPIC` | broker | the topic txn-producer.scala wrote (default `it-txn`) |
+| `KAFKA_IT_MIXED_GROUP`, `KAFKA_IT_MIXED_SECONDS` | java | the group the Java member is in; how long to poll (default 20) |
+| `KAFKA_IT_SASL_BOOTSTRAP` | sasl | `localhost:9093` from `tools/sasl-broker.sh` |
+| `KAFKA_IT_TLS_BOOTSTRAP`, `KAFKA_IT_TLS_CA` | tls | `localhost:9094` and `DIR/ca.pem` from `tools/tls-broker.sh DIR` |
+| `KAFKA_IT_REGISTRY` | registry, java-avro | `http://localhost:8081` from `tools/registry-broker.sh` |
+| `KAFKA_IT_JAVA_AVRO` | java-avro | the prefix avro-write-java.scala wrote under |
+| `KAFKA_IT_JAVA_AVRO_REFS` | java-avro-refs | the prefix avro-write-java-refs.scala wrote under (new each run) |
 
-A group shared with a Java consumer (run the Java member first, then the test; `it-produce` exists once the
-broker tests have run):
+The tests create the other topics they use (`it-produce`, `it-offsets`, `it-txn-blood`) with `create_topics`.
+Polling loops give up at a deadline (30 s; 90 s for log compaction), not after a fixed number of polls. The
+"newest version of every API" check expects the lower of the client's and the broker's maximum, so it holds for
+every version `--kafka` starts. To see what a Java read_committed consumer makes of the transactional topic:
+`scala tools/java-reference/read-committed.scala -- it-txn-blood localhost:9092`.
+
+The other targets by hand:
 
 ```sh
-scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce 40 &
-KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_MIXED_GROUP=mixed-group blood test --tag java
-```
+# java: the Java member first, on the run's topic (create it with 3 partitions), then the test.
+scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce-1 140 &
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_MIXED_GROUP=mixed-group blood test --tag java
 
-SASL needs a broker with a SASL_PLAINTEXT listener that accepts PLAIN and SCRAM for alice/alice-secret;
-see `tools/sasl-broker.sh`. Then `KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl`.
+# sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret.
+tools/sasl-broker.sh
+KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl
 
-TLS: `tools/tls-broker.sh DIR` makes a test CA and a certificate for `localhost` in `DIR` and starts a broker with
-`SSL` on 9094 and `SASL_SSL` on 9095:
-
-```sh
+# tls: a test CA and a certificate for localhost in DIR; SSL on 9094, SASL_SSL on 9095. On macOS keep DIR
+# under your home directory: the podman VM doesn't share /tmp.
 tools/tls-broker.sh ~/kafka-tls
 KAFKA_IT_TLS_CA=~/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test --tag tls
-```
 
-On macOS, keep `DIR` under your home directory: the podman VM doesn't share `/tmp`.
-
-Schema registry: `tools/registry-broker.sh` starts a broker and a Confluent Schema Registry in one pod (stop the
-plain broker first; both use 9092). To check the result with Confluent's own Java deserializer, pass the topic the
-test made (`curl localhost:8081/subjects` lists it as `it-avro-<n>-value`):
-
-```sh
+# registry: a broker and a Confluent Schema Registry in one pod (both use 9092 with the plain broker).
 tools/registry-broker.sh
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag registry
-scala tools/java-reference/avro-read-ours.scala -- it-avro-<n> localhost:9092 http://localhost:8081
-```
-
-Topics written by Confluent's own Java serializers (plain int keys, Avro int keys, Avro record keys, a value schema
-with a field the Blood type lacks), read by Blood. Use the same prefix in both commands:
-
-```sh
+# java-avro: topics written by Confluent's serializers, read by Blood. The same prefix in both commands.
 scala tools/java-reference/avro-write-java.scala -- java-1 localhost:9092 http://localhost:8081
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO=java-1 blood test --tag java-avro
 ```
@@ -858,7 +876,9 @@ scala tools/java-reference/avro-write-java-refs.scala -- refs-1 localhost:9092 h
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO_REFS=refs-1 blood test --tag java-avro-refs
 ```
 
-The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.
+The broker scripts take `KAFKA_IMAGE` to run another `apache/kafka` image. To check what the registry test wrote
+with Confluent's own Java deserializer, pass its topic (`curl localhost:8081/subjects` lists it as
+`it-avro-<n>-value`): `scala tools/java-reference/avro-read-ours.scala -- it-avro-<n> localhost:9092 http://localhost:8081`.
 
 ### Reference vectors
 
