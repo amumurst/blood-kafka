@@ -80,6 +80,13 @@ pub service MemoryControl {
     fn rebalance(group_id: str);
     /// Removes every real member, as if their sessions timed out.
     fn expire_members(group_id: str);
+    /// Removes a member, ghost or real, as a LeaveGroup would; starts a rebalance if anyone is left.
+    fn remove_member(group_id: str, member_id: str);
+    /// Commits `offset` for a partition as `member_id` in the group's current generation, as that member
+    /// would. Returns whether the coordinator took it (false if there is no such member).
+    fn commit_as(group_id: str, member_id: str, topic: str, partition: i32, offset: i64) -> bool;
+    /// The partitions the last SyncGroup assigned to `member_id` (ghosts included), or none.
+    fn assignment_of(group_id: str, member_id: str) -> Vec<TopicPartition>;
     fn generation(group_id: str) -> i32;
     /// The committed offset, or -1.
     fn committed(group_id: str, topic: str, partition: i32) -> i64;
@@ -415,6 +422,56 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
             g.rebalancing = true
             s.put_group(g)
         }
+    }
+
+    fn remove_member(group_id: str, member_id: str) {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            g.members.retain { m => m.member_id != member_id }
+            if !g.members.is_empty() {
+                g.rebalancing = true
+            }
+            s.put_group(g)
+        }
+    }
+
+    fn commit_as(group_id: str, member_id: str, topic: str, partition: i32, offset: i64) -> bool {
+        state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            let member = for m in g.members {
+                if m.member_id == member_id {
+                    break true
+                }
+            } else { false }
+            if member {
+                set_committed(mut g, topic, partition, offset)
+            }
+            s.put_group(g)
+            member
+        }
+    }
+
+    fn assignment_of(group_id: str, member_id: str) -> Vec<TopicPartition> {
+        let raw = state.with_mutex { s =>
+            let g = s.take_group(group_id)
+            let found = for m in g.members {
+                if m.member_id == member_id {
+                    break m.assignment.clone()
+                }
+            } else { Vec.new() }
+            s.put_group(g)
+            found
+        }
+        let out: Vec<TopicPartition> = []
+        // The leader's client encoded it; one that doesn't decode assigns nothing.
+        let decoded = try kafka.protocol.decode_assignment(raw)
+        let .Ok(assignment) = decoded else { return out }
+        for tp in assignment.partitions {
+            for p in tp.partitions {
+                out.push(TopicPartition { topic: tp.topic.clone(), partition: p })
+            }
+        }
+        out
     }
 
     fn generation(group_id: str) -> i32 {

@@ -1,0 +1,576 @@
+namespace kafka
+
+// A model-based test of GroupConsumer: random sequences of polls, lease endings, commits, heartbeats,
+// rebalances (a ghost member joining, leaving and committing its own partitions, sessions expiring),
+// faults on the group APIs and clock moves, run against one real consumer on the memory broker. After
+// every step the broker's committed offsets are checked against what the test knows was processed;
+// at the end a drain must deliver and commit everything. A failure prints the shrunk step sequence.
+//
+// Each seed runs GROUP_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: group"` runs a longer
+// campaign.
+
+const GROUP_MODEL_TRIALS: u64 = 25
+const GROUP_MODEL_STEPS: u64 = 24
+const GROUP_MODEL_PARTITIONS: i32 = 3
+const GHOST: str = "zz-ghost"
+
+/// One step, as drawn. What each field means depends on `kind` (see `GroupModel.step`); out-of-range
+/// values are reduced against the state when the step runs, so every drawn sequence is valid.
+@derive(Copy)
+struct GroupStep {
+    kind: u64
+    x: u64
+    y: u64
+    z: u64
+    w: u64
+}
+
+fn draw_group_step(mut t: std.Tape) -> GroupStep {
+    GroupStep { kind: t.pick(16), x: t.pick(4), y: t.pick(4), z: t.pick(7), w: t.pick(5) }
+}
+
+/// What the test knows, per partition, and what it has seen.
+struct GroupModel {
+    /// The values produced, by offset.
+    produced: Vec<Vec<str>>
+    /// Whether each offset reached a lease.
+    delivered: Vec<Vec<bool>>
+    /// The offset after the last record the test handed back as processed (to `commit` or `accept`).
+    marked: Vec<i64>
+    /// The offset the ghost member committed last: it processed everything below it.
+    ghost_done: Vec<i64>
+    /// The committed offset the broker showed after the last step.
+    committed: Vec<i64>
+    ghost: bool
+    /// Sessions expired since the consumer last rejoined: its commits must be refused until it does.
+    expired: bool
+    next_value: u64 = 0
+    log: Vec<str> = []
+    violation: Option<str> = .None
+}
+
+fn GroupModel.new() -> GroupModel {
+    let produced: Vec<Vec<str>> = []
+    let delivered: Vec<Vec<bool>> = []
+    let marked: Vec<i64> = []
+    let ghost_done: Vec<i64> = []
+    let committed: Vec<i64> = []
+    for _ in 0..GROUP_MODEL_PARTITIONS.to_u64() {
+        produced.push([])
+        delivered.push([])
+        marked.push(0)
+        ghost_done.push(0)
+        committed.push(-1)
+    }
+    GroupModel { produced, delivered, marked, ghost_done, committed, ghost: false, expired: false }
+}
+
+fn GroupModel.note(mut m: GroupModel, move line: str) {
+    m.log.push(line)
+}
+
+fn GroupModel.violate(mut m: GroupModel, move why: str) {
+    if m.violation.is_none() {
+        m.violation = .Some(why)
+    }
+}
+
+fn GroupModel.failed(m: GroupModel) -> bool {
+    m.violation.is_some()
+}
+
+/// Produces `count` records to `partition`, remembering each value at its offset.
+fn GroupModel.produce(mut m: GroupModel, partition: i32, count: u64) needs { Kafka } {
+    let records: Vec<ProducerRecord> = []
+    let values: Vec<str> = []
+    for _ in 0..count {
+        let v = "v${m.next_value}"
+        m.next_value += 1
+        values.push(v.clone())
+        records.push(memory_record(partition, v))
+    }
+    let sent = try send_plain(records)
+    match move sent {
+        .Ok(meta) => {
+            let p = partition.to_u64()
+            for i in 0..meta.len() {
+                if meta[i].offset != m.produced[p].len().to_i64() {
+                    m.violate("produce: ${values[i]} landed at offset ${meta[i].offset}, expected ${m.produced[p].len()}")
+                }
+                m.produced[p].push(values[i].clone())
+                m.delivered[p].push(false)
+            }
+            m.note("produce p$partition x$count")
+        }
+        .Err(e) => m.violate("produce p$partition failed: ${e.show()}")
+    }
+}
+
+/// Records a delivered record, checking it is the one produced at its offset.
+fn GroupModel.deliver(mut m: GroupModel, r: ConsumerRecord) {
+    let p = r.partition.to_u64()
+    let o = r.offset
+    if r.topic != "t" || p >= m.produced.len() || o < 0 || o.to_u64() >= m.produced[p].len() {
+        m.violate("delivered a record nobody produced: ${r.topic}-${r.partition}@$o")
+        return
+    }
+    let want = m.produced[p][o.to_u64()].clone()
+    let got = text(r.value)
+    if got != want {
+        m.violate("p${r.partition}@$o delivered as $got, produced as $want")
+    }
+    m.delivered[p][o.to_u64()] = true
+}
+
+/// Checks the broker's committed offsets: they never go down, and never pass what was processed.
+fn GroupModel.check_committed(mut m: GroupModel) needs { MemoryControl } {
+    for p in 0..GROUP_MODEL_PARTITIONS {
+        let i = p.to_u64()
+        let c = MemoryControl.committed("g", "t", p)
+        if c < m.committed[i] {
+            m.violate("p$p: the committed offset went down from ${m.committed[i]} to $c")
+        }
+        let bound = std.num.max(m.marked[i], m.ghost_done[i])
+        if c > bound {
+            m.violate("p$p: committed $c, past what was processed ($bound)")
+        }
+        m.committed[i] = c
+    }
+}
+
+/// After `commit` said `.Committed`: the broker holds exactly the consumer's processed offsets.
+fn GroupModel.check_commit_landed(mut m: GroupModel, g: GroupConsumer, what: str) needs { MemoryControl } {
+    for o in g.processed() {
+        let c = MemoryControl.committed("g", o.topic, o.partition)
+        if c != o.offset {
+            m.violate("$what said Committed, but p${o.partition} is committed at $c, not ${o.offset}")
+        }
+    }
+}
+
+/// Whether the consumer has progress the broker doesn't hold yet.
+fn has_uncommitted(g: GroupConsumer) -> bool needs { MemoryControl } {
+    for o in g.processed() {
+        if MemoryControl.committed("g", o.topic, o.partition) != o.offset {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks a commit outcome against what the test knows about the membership.
+fn GroupModel.judge_commit(mut m: GroupModel, g: GroupConsumer, outcome: Commit, had_new: bool, what: str) needs { MemoryControl } {
+    if outcome == .Committed {
+        if m.expired && had_new {
+            m.violate("$what: the session expired, yet the commit of new progress was Committed")
+        }
+        m.check_commit_landed(g, what)
+    }
+}
+
+fn group_api(i: u64) -> kafka.protocol.Api {
+    match i % 6 {
+        0 => kafka.protocol.JOIN_GROUP
+        1 => kafka.protocol.SYNC_GROUP
+        2 => kafka.protocol.HEARTBEAT
+        3 => kafka.protocol.OFFSET_COMMIT
+        4 => kafka.protocol.OFFSET_FETCH
+        _ => kafka.protocol.FETCH
+    }
+}
+
+/// An error code the memory broker answers `api` with consistently (its state matches the answer).
+fn group_error(api: kafka.protocol.Api, i: u64) -> kafka.protocol.ErrorCode {
+    let k = api.key
+    if k == kafka.protocol.HEARTBEAT.key || k == kafka.protocol.SYNC_GROUP.key {
+        let codes: Vec<kafka.protocol.ErrorCode> = [.RebalanceInProgress, .UnknownMemberId, .IllegalGeneration, .NotCoordinator, .CoordinatorNotAvailable]
+        return codes[i % codes.len()]
+    }
+    if k == kafka.protocol.FETCH.key {
+        let codes: Vec<kafka.protocol.ErrorCode> = [.NotLeaderOrFollower, .UnknownTopicOrPartition]
+        return codes[i % codes.len()]
+    }
+    let codes: Vec<kafka.protocol.ErrorCode> = [.RebalanceInProgress, .NotCoordinator, .CoordinatorNotAvailable, .CoordinatorLoadInProgress]
+    codes[i % codes.len()]
+}
+
+/// Scripts a fault on a group API: a dropped connection or an error code.
+fn GroupModel.fault(mut m: GroupModel, x: u64, y: u64) needs { MemoryControl } {
+    let api = group_api(x + y)
+    if y == 0 {
+        MemoryControl.drop_next(api.key)
+        m.note("drop_next(${api.name()})")
+    } else {
+        let code = group_error(api, y)
+        MemoryControl.error_next(api.key, code)
+        m.note("error_next(${api.name()}, ${code.name()})")
+    }
+}
+
+/// One step. Kinds 0 to 5 are leases, the rest are the other actions.
+fn GroupModel.step(mut m: GroupModel, mut g: GroupConsumer, s: GroupStep) needs { Kafka, MemoryControl, std.sys.Clock } {
+    match s.kind {
+        0 | 1 | 2 | 3 | 4 | 5 => m.lease(mut g, s)
+        6 | 7 => m.produce((s.x % GROUP_MODEL_PARTITIONS.to_u64()).to_i32(), s.y + 1)
+        8 => {
+            let had_new = has_uncommitted(g)
+            let r = try g.commit_accepted()
+            match r {
+                .Ok(c) => {
+                    m.note("commit_accepted -> $c")
+                    m.judge_commit(g, c, had_new, "commit_accepted")
+                }
+                .Err(e) => m.note("commit_accepted failed: ${e.show()}")
+            }
+        }
+        9 => {
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let r = try g.tick()
+            match r {
+                .Ok(b) => m.note("tick -> $b")
+                .Err(e) => m.note("tick failed: ${e.show()}")
+            }
+        }
+        10 => {
+            let ms: i64 = match s.x { 0 => 100, 1 => 3_001, 2 => 10_000, _ => 60_000 }
+            std.sys.Clock.sleep(std.time.millis(ms))
+            m.note("advance ${ms}ms")
+        }
+        11 => m.ghost_joins()
+        12 => m.ghost_leaves()
+        13 => m.ghost_commits(s.x, s.y)
+        14 => {
+            MemoryControl.expire_members("g")
+            m.expired = true
+            m.note("expire_members")
+        }
+        _ => m.fault(s.x, s.y)
+    }
+    m.check_committed()
+}
+
+fn GroupModel.ghost_joins(mut m: GroupModel) needs { MemoryControl } {
+    if m.ghost {
+        MemoryControl.rebalance("g")
+        m.note("rebalance")
+        return
+    }
+    MemoryControl.add_member("g", GHOST, ["t"])
+    m.ghost = true
+    m.note("add_member(ghost)")
+}
+
+fn GroupModel.ghost_leaves(mut m: GroupModel) needs { MemoryControl } {
+    if !m.ghost {
+        m.note("remove_member(ghost): no ghost")
+        return
+    }
+    MemoryControl.remove_member("g", GHOST)
+    m.ghost = false
+    m.note("remove_member(ghost)")
+}
+
+/// The ghost processes some of one of its partitions and commits, as another member would.
+fn GroupModel.ghost_commits(mut m: GroupModel, x: u64, y: u64) needs { MemoryControl } {
+    let owned = if m.ghost { MemoryControl.assignment_of("g", GHOST) } else { Vec.new() }
+    if owned.is_empty() {
+        m.note("ghost commit: owns nothing")
+        return
+    }
+    let tp = owned[x % owned.len()]
+    let p = tp.partition.to_u64()
+    let from = std.num.max(MemoryControl.committed("g", "t", tp.partition), 0)
+    let end = MemoryControl.end_offset("t", tp.partition)
+    let to = std.num.min(from + y.to_i64(), end)
+    if MemoryControl.commit_as("g", GHOST, "t", tp.partition, to) {
+        if to > m.ghost_done[p] {
+            m.ghost_done[p] = to
+        }
+        m.note("ghost commits p${tp.partition}@$to")
+    }
+}
+
+/// Polls, maybe does something while the lease is out, ends the lease and hands its progress back.
+///
+/// `z` picks what happens during the lease: nothing, a keep_alive after a heartbeat interval, the ghost
+/// joining, sessions expiring, or a heartbeat fault plus a keep_alive. `x` picks the ending (done,
+/// done_through, release) and `w` the hand-back (commit, accept, retry, or polling again first so the
+/// progress is stale).
+fn GroupModel.lease(mut m: GroupModel, mut g: GroupConsumer, s: GroupStep) needs { Kafka, MemoryControl, std.sys.Clock } {
+    let polled = try g.poll()
+    let lease = match move polled {
+        .Ok(l) => l
+        .Err(e) => {
+            m.note("poll failed: ${e.show()}")
+            return
+        }
+    }
+    if lease.rebalance is .Some(r) {
+        m.expired = false
+        m.note("poll rejoined: assigned ${r.assigned.len()}, revoked ${r.revoked.len()}, lost ${r.lost}")
+    }
+    let n = lease.len()
+    for i in 0..n {
+        m.deliver(lease.records[i])
+    }
+    let during = match s.z {
+        1 => {
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let r = try lease.keep_alive()
+            match r {
+                .Ok(b) => " keep_alive -> $b"
+                .Err(e) => " keep_alive failed: ${e.show()}"
+            }
+        }
+        2 => {
+            m.ghost_joins()
+            " (ghost)"
+        }
+        3 => {
+            MemoryControl.expire_members("g")
+            m.expired = true
+            " expire_members"
+        }
+        4 => {
+            let code = group_error(kafka.protocol.HEARTBEAT, s.y + 1)
+            MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, code)
+            std.sys.Clock.sleep(std.time.millis(3_001))
+            let r = try lease.keep_alive()
+            match r {
+                .Ok(b) => " heartbeat ${code.name()}, keep_alive -> $b"
+                .Err(e) => " heartbeat ${code.name()}, keep_alive failed: ${e.show()}"
+            }
+        }
+        _ => ""
+    }
+    let count = match s.x % 3 {
+        0 => n
+        1 => if n == 0 { 0 } else { s.y % n + 1 }
+        _ => 0
+    }
+    let handback = s.w % 4
+    if handback < 2 {
+        for i in 0..count {
+            let r = lease.records[i]
+            let p = r.partition.to_u64()
+            if r.offset + 1 > m.marked[p] {
+                m.marked[p] = r.offset + 1
+            }
+        }
+    }
+    let ending = if count == n { "done" } else if count == 0 { "release" } else { "done_through(${count - 1})" }
+    let p = if count == n { lease.done() } else if count == 0 { lease.release() } else { lease.done_through(count - 1) }
+    let head = "poll $n$during, $ending"
+    match handback {
+        0 => {
+            let had_new = count > 0 || has_uncommitted(g)
+            let r = try g.commit(p)
+            match r {
+                .Ok(c) => {
+                    m.note("$head, commit -> $c")
+                    m.judge_commit(g, c, had_new, "commit")
+                }
+                .Err(e) => m.note("$head, commit failed: ${e.show()}")
+            }
+        }
+        1 => {
+            let r = g.accept(p)
+            m.note("$head, accept -> $r")
+        }
+        2 => {
+            let r = g.retry(p)
+            m.note("$head, retry -> $r")
+        }
+        _ => m.superseded(mut g, p, head)
+    }
+}
+
+/// Polls again before handing `p` back: `p` is then stale and must be refused.
+fn GroupModel.superseded(mut m: GroupModel, mut g: GroupConsumer, move p: Processed, head: str) needs { Kafka, MemoryControl } {
+    let before = m.committed.clone()
+    let polled = try g.poll()
+    match move polled {
+        .Ok(l2) => {
+            let n2 = l2.len()
+            for i in 0..n2 {
+                m.deliver(l2.records[i])
+            }
+            if l2.rebalance.is_some() {
+                m.expired = false
+            }
+            let p2 = l2.release()
+            let r = try g.commit(p)
+            let back = g.retry(p2)
+            match r {
+                .Ok(c) => {
+                    m.note("$head, poll again ($n2), old commit -> $c, retry new -> $back")
+                    if c != .Stale {
+                        m.violate("progress from a superseded lease was not refused as Stale: $c")
+                    }
+                }
+                .Err(e) => m.note("$head, poll again ($n2), old commit failed: ${e.show()}")
+            }
+        }
+        .Err(e) => {
+            let r = g.accept(p)
+            m.note("$head, poll again failed (${e.show()}), old accept -> $r")
+            if r != .Stale {
+                m.violate("progress from before a failed poll was not refused as Stale: $r")
+            }
+        }
+    }
+    for i in 0..GROUP_MODEL_PARTITIONS.to_u64() {
+        if MemoryControl.committed("g", "t", i.to_i32()) != before[i] && !m.ghost {
+            m.violate("refusing stale progress still moved p$i's committed offset")
+        }
+    }
+}
+
+/// Removes the ghost and polls until every record is committed. If the consumer is stuck behind
+/// members the broker still counts (sessions it left behind), their sessions are expired halfway, as
+/// the coordinator would once they time out. A dropped SyncGroup leaves such a member behind (the
+/// known bug in model_regressions_tests.blood); the memory broker has no session timer of its own.
+fn GroupModel.drain(mut m: GroupModel, mut g: GroupConsumer) needs { Kafka, MemoryControl, std.sys.Clock } {
+    if m.ghost {
+        MemoryControl.remove_member("g", GHOST)
+        m.ghost = false
+    }
+    let rounds: u64 = 0
+    loop {
+        // Faults on requests nothing sends any more (a commit with nothing new) may stay queued.
+        if m.all_committed() && rounds > 0 {
+            m.note("drain: done after $rounds rounds")
+            break
+        }
+        if rounds == 30 {
+            m.violate("drain: not everything was committed after $rounds rounds: ${m.show_committed()}")
+            break
+        }
+        if rounds == 15 {
+            MemoryControl.expire_members("g")
+            m.expired = true
+            m.note("drain: sessions expired after 15 rounds")
+        }
+        rounds += 1
+        std.sys.Clock.sleep(std.time.millis(3_001))
+        let polled = try g.poll()
+        let lease = match move polled {
+            .Ok(l) => l
+            .Err(_) => continue
+        }
+        if lease.rebalance.is_some() {
+            m.expired = false
+        }
+        for i in 0..lease.len() {
+            let r = lease.records[i]
+            m.deliver(r)
+            let p = r.partition.to_u64()
+            if r.offset + 1 > m.marked[p] {
+                m.marked[p] = r.offset + 1
+            }
+        }
+        let got = lease.len()
+        let done = lease.done()
+        let had_new = got > 0 || has_uncommitted(g)
+        let r = try g.commit(done)
+        if r is .Ok(c) {
+            m.judge_commit(g, c, had_new, "drain commit")
+        }
+        m.check_committed()
+        if m.failed() {
+            break
+        }
+    }
+    for p in 0..m.produced.len() {
+        for o in 0..m.produced[p].len() {
+            if !m.delivered[p][o] && o.to_i64() >= m.ghost_done[p] {
+                m.violate("p$p@$o (${m.produced[p][o]}) was never delivered")
+            }
+        }
+    }
+}
+
+fn GroupModel.all_committed(m: GroupModel) -> bool needs { MemoryControl } {
+    for p in 0..GROUP_MODEL_PARTITIONS {
+        let end = MemoryControl.end_offset("t", p)
+        let c = std.num.max(MemoryControl.committed("g", "t", p), 0)
+        if c != end {
+            return false
+        }
+    }
+    true
+}
+
+fn GroupModel.show_committed(m: GroupModel) -> str needs { MemoryControl } {
+    let parts: Vec<str> = []
+    for p in 0..GROUP_MODEL_PARTITIONS {
+        parts.push("p$p ${MemoryControl.committed("g", "t", p)}/${MemoryControl.end_offset("t", p)}")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Runs `steps` against a fresh consumer, then drains. Never fails: what went wrong is in the model.
+fn run_group_model(steps: [GroupStep]) -> GroupModel needs { Kafka, MemoryControl, std.sys.Clock } {
+    let m = GroupModel.new()
+    for p in 0..GROUP_MODEL_PARTITIONS {
+        m.produce(p, 2)
+    }
+    let made = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) } })
+    let g = match move made {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            return m
+        }
+    }
+    for s in steps {
+        m.step(mut g, s)
+        if m.failed() {
+            break
+        }
+    }
+    if !m.failed() {
+        m.drain(mut g)
+    }
+    let _ = g.close()
+    m
+}
+
+/// Connects to the memory broker, runs `steps` and drains. Never fails: what went wrong is in the model.
+fn group_model_on_memory(steps: [GroupStep]) -> GroupModel needs { Network, MemoryControl, std.sys.Clock } {
+    MemoryControl.create_topic("t", GROUP_MODEL_PARTITIONS)
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_group_model(steps) } }
+    match move ran {
+        .Ok(m) => m
+        .Err(e) => {
+            let m = GroupModel.new()
+            m.violate("connecting failed: ${e.show()}")
+            m
+        }
+    }
+}
+
+/// Whether the trial passed; if not, shows why and the steps that ran, for the shrunk report.
+fn report_trial(mut t: std.Tape, move violation: Option<str>, log: [str]) -> bool {
+    let .Some(why) = violation else { return true }
+    t.show("violation", why)
+    t.show("steps", std.text.join(log.to_vec(), " | "))
+    false
+}
+
+/// On a failure, prints the whole report (the assertion message is cut short) and fails the test.
+fn check_model(proof: verify.Proof<()>) needs { std.test.Asserts } {
+    if proof is .Violated { detail, .. } {
+        test_log(detail)
+    }
+    proof.assert_ok()
+}
+
+test "model: group consumer commits only processed offsets, never backwards, and delivers everything" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 7919 + 11, trials: GROUP_MODEL_TRIALS, name: "group model" }) { mut t =>
+        let steps = t.vec<GroupStep>(GROUP_MODEL_STEPS) { mut t => draw_group_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { group_model_on_memory(steps) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}

@@ -1,0 +1,41 @@
+namespace kafka
+
+// Client bugs the model tests (group_model_tests.blood, txn_model_tests.blood, idempotent_model_tests.blood,
+// two_members_tests.blood) found, each pinned as the smallest sequence that shows it. Tagged `known-bug`,
+// so the default run (`--skip-tag it --skip-tag known-bug`) leaves them out until the client is fixed:
+// `blood test --tag known-bug` runs them, and each fails until its bug is fixed. Then drop the tag.
+
+/// Found by "model: group consumer ...": a JoinGroup that succeeded, followed by a SyncGroup whose
+/// connection dropped, forgets the member id the coordinator just handed out (`GroupConsumer.join`
+/// keeps it in a local). The next poll joins as yet another member, so the coordinator holds two:
+/// the forgotten one leads the generation, the consumer is a follower that gets nothing. On a real
+/// broker the group stalls until the forgotten member's session times out; the Java client keeps the
+/// id from the JoinGroup response and rejoins with it.
+@tag("known-bug")
+test "model regression: a dropped SyncGroup after a join keeps the member id the join handed out" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 3)
+        provide { Kafka.Live(memory_config()) } {
+            let g = joined_consumer("g")?
+            defer g.close()
+            MemoryControl.expire_members("g")
+            std.sys.Clock.Test.advance(std.time.millis(3_001))
+            assert g.tick()? == .Rebalancing
+            MemoryControl.drop_next(kafka.protocol.SYNC_GROUP.key)
+            let first = try g.poll()
+            let failed = match move first {
+                .Ok(l) => {
+                    let _ = g.retry(l.release())
+                    false
+                }
+                .Err(_) => true
+            }
+            assert failed
+            let second = g.poll()?
+            let _ = g.retry(second.release())
+            // member-2 joined before its SyncGroup was dropped.
+            assert g.member_id() == "member-2"
+            assert g.assignment().len() == 3
+        }
+    }
+}
