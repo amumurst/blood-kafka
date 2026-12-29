@@ -5,9 +5,10 @@ namespace kafka
 // offsets, and may abort on purpose, be fenced (the coordinator expiring the transaction, or a second
 // producer with the same transactional id), lose AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit
 // or EndTxn requests or their replies, get error codes on them, or hand over progress a later poll
-// superseded. After every step the group's committed offsets must have moved exactly when the
-// transaction committed; at the end, after a drain, a read_committed read of the output must hold
-// every input mapped exactly once.
+// superseded. EndTxn faults queue up, so a commit's retries can be lost or refused too. After every
+// step the group's committed offsets must have moved exactly when the transaction committed (for an
+// outcome in doubt: either way, as the restarted instance finds them); at the end, after a drain, a
+// read_committed read of the output must hold every input mapped exactly once.
 //
 // Each seed runs TXN_MODEL_TRIALS trials; `blood test --seeds 0:200 -k "model: exactly"` runs longer.
 
@@ -15,9 +16,19 @@ const TXN_MODEL_TRIALS: u64 = 100
 const TXN_MODEL_STEPS: u64 = 12
 const TXN_MODEL_PARTITIONS: i32 = 2
 const TXN_ID: str = "eos"
-/// Whether the model may reach the client bugs pinned in model_regressions_tests.blood. Set it once
-/// they are fixed.
-const TXN_MODEL_KNOWN_BUGS: bool = false
+
+/// The model's producer and group consumer: a fence replaces the producer, an outcome in doubt both.
+linear struct TxnClients {
+    p: TransactionalProducer
+    g: GroupConsumer
+}
+
+/// What a step ending in doubt processed, to settle once a new producer has finished the transaction.
+struct TxnDoubt {
+    processed: Vec<TopicPartition>
+    offsets: Vec<i64>
+    before: Vec<i64>
+}
 
 @derive(Copy)
 struct TxnStep {
@@ -48,9 +59,8 @@ struct TxnModel {
     next_value: u64 = 0
     /// Producers made so far (a fenced one is replaced).
     producers: u64 = 1
-    /// EndTxn faults scripted and not fired yet, and the EndTxn requests counted when last updated.
-    end_txn_queue: u64 = 0
-    end_txn_seen: u64 = 0
+    /// The last step's transaction, if it ended in doubt.
+    doubt: Option<TxnDoubt> = .None
     log: Vec<str> = []
     violation: Option<str> = .None
 }
@@ -109,21 +119,8 @@ fn TxnModel.fault(mut m: TxnModel, f: u64) needs { MemoryControl } {
     let add_partitions = kafka.protocol.ADD_PARTITIONS_TO_TXN.key
     let add_offsets = kafka.protocol.ADD_OFFSETS_TO_TXN.key
     let offsets = kafka.protocol.TXN_OFFSET_COMMIT.key
+    // Faults on one API queue up, so a lost EndTxn reply may be followed by a lost or refused retry.
     let end = kafka.protocol.END_TXN.key
-    // Each EndTxn request fires the first fault queued for it.
-    let fired = MemoryControl.requests(end) - m.end_txn_seen
-    m.end_txn_queue = if fired >= m.end_txn_queue { 0 } else { m.end_txn_queue - fired }
-    m.end_txn_seen = MemoryControl.requests(end)
-    let on_end_txn = f == 2 || f == 3 || f == 7 || f == 8
-    if on_end_txn && m.end_txn_queue > 0 && !TXN_MODEL_KNOWN_BUGS {
-        // A lost EndTxn reply may be queued ahead: a refused or unreachable retry of the commit
-        // reaches the known bug "a commit whose EndTxn reply was lost isn't reported aborted"
-        // (model_regressions_tests.blood). One EndTxn fault at a time stays clear of it.
-        return
-    }
-    if on_end_txn {
-        m.end_txn_queue += 1
-    }
     match f {
         1 => MemoryControl.drop_next(add_partitions)
         2 => MemoryControl.drop_next(end)
@@ -153,6 +150,7 @@ fn committed_inputs() -> Vec<i64> needs { MemoryControl } {
 }
 
 /// One step: poll, map a prefix of the lease in a transaction with its offsets, check the outcome.
+/// Returns whether the instance must restart: after a fence, or an outcome in doubt.
 fn TxnModel.step(mut m: TxnModel, mut p: TransactionalProducer, mut g: GroupConsumer, s: TxnStep) -> bool needs { Kafka, MemoryControl } {
     m.produce(s.produce)
     m.fault(s.fault)
@@ -204,37 +202,34 @@ fn TxnModel.step(mut m: TxnModel, mut p: TransactionalProducer, mut g: GroupCons
     } }
     let committed = outcome is .Committed
     let fenced = outcome is .Fenced { .. }
+    let doubtful = outcome is .InDoubt { .. }
     let shown = match outcome {
         .Committed => "Committed"
         .Aborted { reason } => "Aborted (${reason.show()})"
         .Fenced { error } => "Fenced (${error.show()})"
+        .InDoubt { error } => "InDoubt (${error.show()})"
     }
     let bodies: Vec<str> = ["map", "map half, then fail", "map, then expire_transaction", "map, then a second producer inits"]
     let stale_note = if s.stale { ", superseded by a poll of $stale_lease" } else { "" }
     m.note("poll $n, process $count$stale_note, ${bodies[behaviour]} -> $shown")
-    if s.stale && committed && count > 0 {
-        m.violate("a transaction with superseded progress committed")
+    if s.stale && (committed || doubtful) && count > 0 {
+        m.violate("a transaction with superseded progress committed (or got as far as EndTxn)")
     }
-    if committed && behaviour == 1 {
-        m.violate("a transaction whose body failed committed")
+    if (committed || doubtful) && behaviour == 1 {
+        m.violate("a transaction whose body failed committed (or got as far as EndTxn)")
     }
     // A transaction that wrote nothing has nothing for a fence to abort, so it may still commit.
     if committed && behaviour > 1 && count > 0 {
         m.violate("a transaction fenced while open committed")
     }
+    if doubtful {
+        // Settled once a new producer has finished the transaction (`TxnModel.restart`).
+        m.doubt = .Some(TxnDoubt { processed, offsets, before })
+        return true
+    }
     let after = committed_inputs()
     if committed {
-        for i in 0..processed.len() {
-            let part = processed[i].partition.to_u64()
-            let o = offsets[i]
-            if o + 1 > m.committed[part] {
-                m.committed[part] = o + 1
-            }
-            m.times[part][o.to_u64()] += 1
-            if m.times[part][o.to_u64()] > 1 {
-                m.violate("input p$part@$o (${m.inputs[part][o.to_u64()]}) was committed as processed twice")
-            }
-        }
+        m.count_committed(processed, offsets)
     } else if after != before {
         m.violate("the transaction ended $shown, yet the group's offsets moved from $before to $after")
     }
@@ -242,6 +237,38 @@ fn TxnModel.step(mut m: TxnModel, mut p: TransactionalProducer, mut g: GroupCons
         m.violate("the group's offsets are $after, the model says ${m.committed}")
     }
     fenced
+}
+
+/// Counts the inputs a committed transaction processed.
+fn TxnModel.count_committed(mut m: TxnModel, processed: [TopicPartition], offsets: [i64]) {
+    for i in 0..processed.len() {
+        let part = processed[i].partition.to_u64()
+        let o = offsets[i]
+        if o + 1 > m.committed[part] {
+            m.committed[part] = o + 1
+        }
+        m.times[part][o.to_u64()] += 1
+        if m.times[part][o.to_u64()] > 1 {
+            m.violate("input p$part@$o (${m.inputs[part][o.to_u64()]}) was committed as processed twice")
+        }
+    }
+}
+
+/// Settles the transaction of a step that ended in doubt, after a new producer finished it: the group's
+/// offsets either moved as the step's processing says (it committed) or not at all (it aborted).
+fn TxnModel.settle_doubt(mut m: TxnModel) needs { MemoryControl } {
+    let found = std.mem.take(mut m.doubt)
+    let .Some(d) = found else { return }
+    let after = committed_inputs()
+    if after == d.before {
+        m.note("in doubt: it aborted")
+        return
+    }
+    m.note("in doubt: it committed")
+    m.count_committed(d.processed, d.offsets)
+    if after != m.committed {
+        m.violate("after a transaction in doubt the group's offsets moved from ${d.before} to $after, the model says ${m.committed}")
+    }
 }
 
 /// Polls again while `p` is out, so the progress is stale; hands the new lease back undone. Returns
@@ -261,35 +288,86 @@ fn TxnModel.supersede(mut m: TxnModel, mut g: GroupConsumer) -> u64 needs { Kafk
     }
 }
 
-/// Polls and maps everything until the group has committed all the input, replacing a fenced
-/// producer. Closes the producer.
-fn TxnModel.drain(mut m: TxnModel, move producer: TransactionalProducer, mut g: GroupConsumer) needs { Kafka, MemoryControl } {
-    loop (p: TransactionalProducer = producer, round: u64 = 0) {
+/// Polls and maps everything until the group has committed all the input, restarting after a fence
+/// or an outcome in doubt. Closes both clients.
+fn TxnModel.drain(mut m: TxnModel, move clients: TxnClients) needs { Kafka, MemoryControl } {
+    loop (c: TxnClients = clients, round: u64 = 0) {
         if round > 0 && m.all_committed() {
             m.note("drain: done after $round rounds")
-            let _ = p.close()
+            close_clients(c)
             break
         }
         if round == 30 {
             m.violate("drain: the input wasn't all committed after $round rounds: ${committed_inputs()}")
-            let _ = p.close()
+            close_clients(c)
             break
         }
         let s = TxnStep { fault: 0, body: 0, finish: 0, k: 0, produce: 0, stale: false }
-        let fenced = m.step(mut p, mut g, s)
-        if !fenced {
-            continue(p, round + 1)
+        let restart = m.step(mut c.p, mut c.g, s)
+        if !restart {
+            continue(c, round + 1)
         }
-        let _ = p.close()
-        let fresh = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
-        match move fresh {
-            .Ok(np) => continue(np, round + 1)
-            .Err(e) => {
-                m.violate("drain: a new producer after a fence failed: ${e.show()}")
-                break
+        match move m.restart(c) {
+            .Running { c } => continue(c, round + 1)
+            .Stopped => break
+        }
+    }
+}
+
+/// The result of `TxnModel.restart`.
+enum TxnRestart {
+    Running { c: TxnClients }
+    /// A new client couldn't be made; the model holds the violation.
+    Stopped
+}
+
+/// After a fence or an outcome in doubt, does what a restarted instance does: closes the producer and
+/// starts a new one, whose `init` finishes the transaction. In doubt, also replaces the group consumer
+/// (it refuses to poll on), and settles the transaction by the group's offsets.
+fn TxnModel.restart(mut m: TxnModel, move c: TxnClients) -> TxnRestart needs { Kafka, MemoryControl } {
+    let TxnClients { p, g } = c
+    let _ = p.close()
+    m.producers += 1
+    let fresh = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+    let np = match move fresh {
+        .Ok(np) => np
+        .Err(e) => {
+            m.note("init after a fence failed: ${e.show()}")
+            let again = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
+            match move again {
+                .Ok(np) => np
+                .Err(e2) => {
+                    m.violate("no producer after a fence: ${e2.show()}")
+                    let _ = g.close()
+                    return .Stopped
+                }
             }
         }
     }
+    if m.doubt.is_none() {
+        return .Running { c: TxnClients { p: np, g } }
+    }
+    let _ = g.close()
+    m.settle_doubt()
+    let made = try txn_group()
+    match move made {
+        .Ok(ng) => .Running { c: TxnClients { p: np, g: ng } }
+        .Err(e) => {
+            m.violate("a new group consumer failed: ${e.show()}")
+            let _ = np.close()
+            .Stopped
+        }
+    }
+}
+
+fn close_clients(move c: TxnClients) needs { Kafka } {
+    let TxnClients { p, g } = c
+    let _ = p.close()
+    let _ = g.close()
+}
+
+fn txn_group() -> GroupConsumer fails { ClientError } {
+    GroupConsumer.new(GroupConfig { group_id: TXN_ID, topics: ["in"], consumer: ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted } })?
 }
 
 fn TxnModel.all_committed(m: TxnModel) -> bool needs { MemoryControl } {
@@ -346,7 +424,7 @@ fn committed_output() -> Vec<str> needs { Kafka } fails { ClientError } {
 fn run_txn_model(steps: [TxnStep]) -> TxnModel needs { Kafka, MemoryControl } {
     let m = TxnModel.new()
     m.produce(4)
-    let made = try GroupConsumer.new(GroupConfig { group_id: TXN_ID, topics: ["in"], consumer: ConsumerConfig { max_wait: std.time.millis(0), isolation: .ReadCommitted } })
+    let made = try txn_group()
     let g = match move made {
         .Ok(g) => g
         .Err(e) => {
@@ -363,46 +441,28 @@ fn run_txn_model(steps: [TxnStep]) -> TxnModel needs { Kafka, MemoryControl } {
             return m
         }
     }
-    let p = loop (p: TransactionalProducer = p, i: u64 = 0) {
+    let ran = loop (c: TxnClients = TxnClients { p, g }, i: u64 = 0) {
         if i == steps.len() || m.violation.is_some() {
-            break p
+            break TxnRestart.Running { c }
         }
-        let fenced = m.step(mut p, mut g, steps[i])
-        if !fenced {
-            continue(p, i + 1)
+        let restart = m.step(mut c.p, mut c.g, steps[i])
+        if !restart {
+            continue(c, i + 1)
         }
-        let _ = p.close()
-        m.producers += 1
-        let fresh = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
-        match move fresh {
-            .Ok(np) => continue(np, i + 1)
-            .Err(e) => {
-                m.note("init after a fence failed: ${e.show()}")
-                let again = try TransactionalProducer.init(TxnConfig { transactional_id: TXN_ID })
-                match move again {
-                    .Ok(np) => continue(np, i + 1)
-                    .Err(e2) => {
-                        m.violate("no producer after a fence: ${e2.show()}")
-                        return m.give_up(move g)
-                    }
-                }
-            }
+        match move m.restart(c) {
+            .Running { c } => continue(c, i + 1)
+            .Stopped => break TxnRestart.Stopped
         }
     }
+    let .Running { c } = ran else { return m }
     if m.violation.is_none() {
-        m.drain(move p, mut g)
+        m.drain(move c)
     } else {
-        let _ = p.close()
+        close_clients(c)
     }
-    let _ = g.close()
     if m.violation.is_none() {
         m.check_output()
     }
-    m
-}
-
-fn TxnModel.give_up(move m: TxnModel, move g: GroupConsumer) -> TxnModel needs { Kafka } {
-    let _ = g.close()
     m
 }
 

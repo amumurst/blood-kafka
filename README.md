@@ -890,6 +890,7 @@ fn enrich_orders(running: || -> bool) needs { kafka.Kafka } fails { kafka.Client
             .Committed => {}
             .Aborted { reason } => log_abort(reason)   // rolled back; the input comes back on the next poll
             .Fenced { error } => fail error            // another instance took over this transactional id
+            .InDoubt { error } => fail error           // the commit may or may not have happened: restart
         }
     }
 }
@@ -907,7 +908,8 @@ fn log_abort(reason: kafka.ClientError) { let _ = reason }
 
 Without a consumer, `p.transaction { p, t => try { ... } }` does the same for records alone. The body returns
 `Result<(), ClientError>`: `.Ok` commits, `.Err(reason)` aborts with that reason. Nothing fails out of either
-scope; every way a transaction ends is a `TxnOutcome` (`Committed`, `Aborted { reason }`, `Fenced { error }`).
+scope; every way a transaction ends is a `TxnOutcome` (`Committed`, `Aborted { reason }`, `Fenced { error }`,
+`InDoubt { error }`).
 
 | Mistake | What happens |
 |---|---|
@@ -920,9 +922,28 @@ scope; every way a transaction ends is a `TxnOutcome` (`Committed`, `Aborted { r
 | Progress a later poll superseded | `Aborted`: its records may already be another member's |
 | A token from another producer, or a transaction inside another's body | Refused at runtime: `send` fails, or the inner transaction ends `Aborted` |
 | Going on after being fenced | Runtime: every later transaction ends `Fenced` (the owned API below makes this a compile error) |
+| Going on after a commit in doubt | Runtime: the group consumer's `poll` fails (the owned API gives no producer back) |
 
 After a failed transaction whose abort didn't get through, the next transaction aborts what's left of it first, by
 bumping the epoch.
+
+A commit whose EndTxn reply is lost is never reported `Aborted`, which would have `transaction_with` hand the
+input back to be processed and written a second time:
+1. EndTxn(commit) is retried with the same producer id and epoch until `delivery_timeout`, as the Java client
+   does. A coordinator that already committed answers the retry with success, one still completing the commit
+   with `CONCURRENT_TRANSACTIONS`, which is retried.
+2. If the result is still unknown (a retry was refused, the producer was fenced meanwhile, or the deadline
+   passed), `transaction_with` settles it by the group's committed offsets, which were part of the transaction.
+   First it makes the transaction final at the coordinator: a fence already did; otherwise InitProducerId with the
+   current epoch waits out a commit being completed and aborts one that never arrived. Then if the offsets moved,
+   it committed (`Committed`, the progress is accepted); if they didn't, it aborted (`Aborted`, or `Fenced` if
+   the producer was fenced; the progress is retried).
+3. If nothing settles it (a plain `transaction`, which has no offsets to read, or a step of the settling that
+   fails), the outcome is `InDoubt { error }`: it may have committed or not. `transaction_with` then neither
+   accepts nor retries the progress, nothing accepted is committed any more (not even by `close`), and the group
+   consumer's `poll` fails from then on. Treat it like `Fenced`: stop, close both, and start the instance again.
+   The new producer's `init` finishes the transaction, so the group's committed offsets, read when the new
+   consumer first polls (after `init`, as above), say where to resume.
 
 ### Owning the producer
 
@@ -931,7 +952,8 @@ The second API moves the producer into the transaction and hands it back through
 producer just isn't there any more:
 
 ```blood
-/// Sends each batch in its own transaction until the producer is fenced, and gives it back otherwise.
+/// Sends each batch in its own transaction until the producer is fenced (or a commit is in doubt), and gives
+/// it back otherwise.
 fn send_batches(move producer: kafka.TransactionalProducer, batches: [Vec<kafka.ProducerRecord>]) -> Option<kafka.TransactionalProducer> needs { kafka.Kafka } {
     loop (p: kafka.TransactionalProducer = producer, i: u64 = 0) {
         if i == batches.len() { break .Some(p) }
@@ -944,14 +966,15 @@ fn send_batches(move producer: kafka.TransactionalProducer, batches: [Vec<kafka.
         match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
             .Committed { producer } => continue(producer, i + 1)
             .Aborted { producer, .. } => continue(producer, i)
-            .Fenced { .. } => break .None
+            .Fenced { .. } | .InDoubt { .. } => break .None
         }
     }
 }
 ```
 
 With a consumer, `t.commit_with(mut g, done)` commits the progress in the transaction and hands it back like
-`transaction_with`; to abort instead, `g.retry(done)` and `t.abort()`.
+`transaction_with`; to abort instead, `g.retry(done)` and `t.abort()`. `Ended.InDoubt { error }` mirrors
+`TxnOutcome.InDoubt`: the producer is gone, as after a fence.
 
 Why both exist:
 - **Scoped API.** The producer stays a local guarded by `defer p.close()`, so `?` works around transactions.
@@ -1257,7 +1280,9 @@ included), generated from its kafka-clients `ApiKeys` into `kafka/memory/kafka_v
 where Kafka 2.1 tops out. `kafka/memory/versions_tests.blood` runs produce, a group, a transaction and admin
 against each profile and checks every API went out in the newest version both sides speak. It covers
 producing, fetching, offsets, consumer groups and transactions (fencing, commit and abort markers, offsets
-committed with the transaction, read_committed fetches), idempotent sequence numbers (a retried batch with the
+committed with the transaction, read_committed fetches, and a retried EndTxn answered as Kafka's coordinator
+answers it: success for the result the transaction already ended with, `INVALID_TXN_STATE` for the other one or
+with nothing to end), idempotent sequence numbers (a retried batch with the
 same producer id, epoch and sequence is answered with its first offset and not written again; a gap, or a new
 epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), and CreateTopics and DeleteTopics. See
 `kafka/memory/broker_tests.blood` and `kafka/memory/faults_tests.blood`.
@@ -1294,7 +1319,7 @@ the `defer` that closes the producer.
 ## Tests
 
 ```sh
-blood test --skip-tag it --skip-tag known-bug
+blood test --skip-tag it
 ```
 
 This includes the client tests against the memory broker (`memory:`), the model tests below, and property
@@ -1326,7 +1351,7 @@ deliver everything:
 | Test (`-k`) | Actions | Invariants |
 |---|---|---|
 | `model: group` (`group_model_tests.blood`) | one `GroupConsumer`: polls ended by `done`, `done_through` or `release` and handed back by `commit`, `accept`, `retry` or after a superseding poll; `commit_accepted`, `tick`, `keep_alive`; a ghost member joining, leaving and committing its own partitions; expired sessions; drops and error codes on JoinGroup, SyncGroup, Heartbeat, OffsetCommit, OffsetFetch and Fetch; clock moves | committed offsets never go down nor pass what was processed; `Committed` means the broker holds it; stale progress is refused; every record is delivered at least once and committed |
-| `model: exactly` (`txn_model_tests.blood`) | consume-transform-produce through `transaction_with`: bodies that abort, fences by `expire_transaction` or a second producer with the same transactional id, lost AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit, EndTxn and Produce requests or replies, error codes, superseded progress | the group's offsets move exactly when the transaction commits; a read_committed read of the output holds each input once |
+| `model: exactly` (`txn_model_tests.blood`) | consume-transform-produce through `transaction_with`: bodies that abort, fences by `expire_transaction` or a second producer with the same transactional id, lost AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit, EndTxn and Produce requests or replies (EndTxn faults queue up, so a commit's retries fail too), error codes, superseded progress; a restart after a fence or an outcome in doubt | the group's offsets move exactly when the transaction commits (in doubt: either way, as the restarted instance finds them); a read_committed read of the output holds each input once |
 | `model: idempotent` (`idempotent_model_tests.blood`) | sends to two partitions after lost replies, dropped requests, replies after the request timeout or the delivery deadline, retriable and fatal codes; resending what came back `unsent` | each record at most once; every record reported written is there at its offset; nothing `unsent` is there; send order kept; `in_doubt` may be either |
 | `model: two members` (`two_members_tests.blood`) | two real `GroupConsumer`s interleaved: polls, commits, heartbeats, 50 s clock moves (a session expires), a member leaving and a new one joining | no partition has two owners in the current generation; offsets as above; the drain splits the partitions and commits everything |
 
@@ -1340,12 +1365,10 @@ blood test --seeds 1000:2000 -k "model: exactly"     # one model, other seeds
 ```
 
 Bugs a model finds are pinned in `kafka/client/model_regressions_tests.blood` as the smallest sequence that
-shows them, tagged `known-bug`: the default run and CI skip them, `blood test --tag known-bug` runs them, and
-each fails until its bug is fixed (then drop the tag). One is open:
-- An EndTxn commit whose reply is lost, and whose retries don't get through, is aborted and reported
-  `Aborted` although the coordinator committed it. `transaction_with` then retries the progress, and the
-  input is written to the output twice. The exactly-once model keeps to one EndTxn fault at a time until
-  this is fixed: set `TXN_MODEL_KNOWN_BUGS` in `txn_model_tests.blood` to let it reach the bug.
+shows them. While a bug is open its test is tagged `known-bug` and fails (`blood test --tag known-bug` runs
+it; add `--skip-tag known-bug` to the default run meanwhile); once fixed, the tag goes and the test runs with
+the rest. None is open now: the pinned ones are a dropped SyncGroup that made the consumer forget its member
+id, and an EndTxn commit with a lost reply that was reported `Aborted`, so its input was written twice.
 
 Helpers shared by several test files live in one `testkit_tests.blood` per namespace: `kafka/` (memory
 broker clients, records, `check`, `it_env`, deadlines), `kafka/protocol/` (`hex`, `ver`, `hdr`) and

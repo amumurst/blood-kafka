@@ -47,6 +47,8 @@ pub enum TxnEnd {
     Committed
     Aborted
     Fenced
+    /// The commit's result couldn't be learned (`TxnOutcome.InDoubt`).
+    InDoubt
 }
 
 /// Where the client's events go. `Kafka.Observed` emits them; pick a layer for what to do with them:
@@ -87,6 +89,7 @@ pub struct EventCounts {
     pub commits: u64 = 0
     pub aborts: u64 = 0
     pub fenced: u64 = 0
+    pub in_doubt: u64 = 0
 }
 
 /// Reads what `Events.Counting` counted.
@@ -135,6 +138,7 @@ priv fn count_event(mut t: EventCounts, e: Event) {
             .Committed => t.commits += 1
             .Aborted => t.aborts += 1
             .Fenced => t.fenced += 1
+            .InDoubt => t.in_doubt += 1
         }
     }
 }
@@ -320,5 +324,6 @@ priv fn txn_end_name(end: TxnEnd) -> str {
         .Committed => "committed"
         .Aborted => "aborted"
         .Fenced => "fenced"
+        .InDoubt => "in_doubt"
     }
 }

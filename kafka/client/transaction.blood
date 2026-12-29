@@ -148,6 +148,17 @@ pub enum TxnOutcome {
     /// Another producer took over the transactional id, or this one may not use it. The producer can do
     /// nothing more: every later transaction ends `Fenced` too, so stop and `close` it.
     Fenced { error: ClientError }
+    /// The commit was sent, but whether it took effect can't be told: EndTxn's replies were lost or
+    /// refused until `delivery_timeout` passed (or the producer was fenced meanwhile), and for
+    /// `transaction_with` the group's committed offsets couldn't settle it either. The records and
+    /// offsets may be committed or not; `error` is the last thing that went wrong. It is never reported
+    /// as `Aborted`, which would have the input processed and written again.
+    ///
+    /// Treat it like `Fenced`: stop, `close` the producer (and the group consumer), and start the
+    /// instance again. The new producer's `init` finishes the transaction at the coordinator, and the
+    /// group's committed offsets then say where to resume. `transaction_with` hands the progress back
+    /// neither accepted nor retried, and the group consumer's `poll` fails from then on.
+    InDoubt { error: ClientError }
 }
 
 /// Writes `records` as part of the transaction. read_committed consumers see them once it commits.
@@ -164,8 +175,10 @@ pub fn TransactionalProducer.send(mut p: TransactionalProducer, t: Txn, records:
 }
 
 /// Runs `body` in a transaction and says how it ended: commits when `body` returns `.Ok`, aborts when
-/// it returns `.Err` or committing fails. Write the body as `{ p, t => try { let _ = p.send(t, records)? } }`.
-/// Nothing fails out of it: every failure is a `TxnOutcome`.
+/// it returns `.Err` or committing fails. A commit that may have happened is never aborted: EndTxn is
+/// retried until `delivery_timeout`, and if its result is still unknown the outcome is `.InDoubt`. Write
+/// the body as `{ p, t => try { let _ = p.send(t, records)? } }`. Nothing fails out of it: every failure is
+/// a `TxnOutcome`.
 pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, body: (mut TransactionalProducer, view Txn) -> Result<(), ClientError>) -> TxnOutcome needs { Kafka } {
     let started = try open_txn(mut p)
     match move started {
@@ -180,7 +193,10 @@ pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, body: (mu
 /// `transaction` for consume-transform-produce, exactly once: also commits the group's offsets with
 /// `done` in the transaction, so the records `body` writes and the progress they came from become
 /// visible together or not at all. Afterwards it hands `done` back to `g` itself: `accept` after
-/// `.Committed`, `retry` otherwise, so the records of an aborted transaction are fetched again.
+/// `.Committed`, `retry` after `.Aborted` or `.Fenced`, so the records of an aborted transaction are
+/// fetched again. A commit whose EndTxn result is unknown is settled by the group's committed offsets,
+/// which were part of the transaction; if even they can't settle it, the outcome is `.InDoubt` and `done`
+/// is neither accepted nor retried (see `TxnOutcome.InDoubt`).
 pub fn TransactionalProducer.transaction_with(mut p: TransactionalProducer, mut g: GroupConsumer, move done: Processed, body: (mut TransactionalProducer, view Txn) -> Result<(), ClientError>) -> TxnOutcome needs { Kafka } {
     let started = try open_txn(mut p)
     match move started {
@@ -191,17 +207,22 @@ pub fn TransactionalProducer.transaction_with(mut p: TransactionalProducer, mut 
         .Ok(t) => {
             let ran = body(mut p, t)
             let sent = if ran.is_ok() { txn_offsets(mut p, t, g, done) } else { ran }
-            let outcome = finish_txn(mut p, t, sent)
-            hand_back(mut g, done, outcome is .Committed)
-            outcome
+            finish_txn_with(mut p, t, sent, mut g, done)
         }
     }
 }
 
 /// Hands `done` back to `g` after the transaction that carried its offsets ended: `accept` if it
-/// committed, `retry` if not, so the records of an aborted transaction are fetched again.
-priv fn hand_back(mut g: GroupConsumer, move done: Processed, committed: bool) {
-    let _ = if committed { g.accept(done) } else { g.retry(done) }
+/// committed (the offsets are committed already), `retry` if it aborted, so its records are fetched
+/// again, and neither if the outcome is in doubt.
+priv fn hand_back(mut g: GroupConsumer, move done: Processed, outcome: TxnOutcome) {
+    match outcome {
+        .Committed => accept_committed(mut g, done)
+        .InDoubt { error } => doubt_progress(mut g, done, error)
+        .Aborted { .. } | .Fenced { .. } => {
+            let _ = g.retry(done)
+        }
+    }
 }
 
 /// Starts a transaction. If the previous one failed, aborts it first. Fails if the producer was fenced
@@ -235,6 +256,7 @@ priv fn noted(p: TransactionalProducer, move outcome: TxnOutcome) -> TxnOutcome 
         .Committed => .Committed
         .Aborted { .. } => .Aborted
         .Fenced { .. } => .Fenced
+        .InDoubt { .. } => .InDoubt
     }
     Kafka.event(.TransactionEnded { transactional_id: p.transactional_id.clone(), end })
     outcome
@@ -256,23 +278,102 @@ priv fn txn_offsets(mut p: TransactionalProducer, t: Txn, g: GroupConsumer, done
     }
 }
 
-/// Ends `t`: commits it if `ran` is `.Ok`, else (or if the commit fails) aborts it.
+/// How ending a transaction went, before a commit whose result is unknown is settled.
+priv enum TxnEnding {
+    Over { outcome: TxnOutcome }
+    /// EndTxn(commit) may or may not have taken effect.
+    Unsure { error: ClientError }
+}
+
+/// Ends `t`: commits it if `ran` is `.Ok`, else (or if the commit fails) aborts it. A commit whose
+/// result is unknown is `InDoubt`.
 priv fn finish_txn(mut p: TransactionalProducer, move t: Txn, move ran: Result<(), ClientError>) -> TxnOutcome needs { Kafka } {
+    let ending = end_txn_of(mut p, t, ran)
+    let outcome = match move ending {
+        .Over { outcome } => outcome
+        .Unsure { error } => TxnOutcome.InDoubt { error }
+    }
+    noted(p, outcome)
+}
+
+/// `finish_txn` for a transaction that carried `g`'s offsets with `done`: a commit whose result is unknown
+/// is settled by those offsets (`settle`). Hands `done` back to `g` (`hand_back`).
+priv fn finish_txn_with(mut p: TransactionalProducer, move t: Txn, move ran: Result<(), ClientError>, mut g: GroupConsumer, move done: Processed) -> TxnOutcome needs { Kafka } {
+    let ending = end_txn_of(mut p, t, ran)
+    let outcome = match move ending {
+        .Over { outcome } => outcome
+        .Unsure { error } => settle(mut p, mut g, done, error)
+    }
+    hand_back(mut g, done, outcome)
+    noted(p, outcome)
+}
+
+/// Commits `t` if `ran` is `.Ok`, else (or if the commit definitely failed) aborts it.
+priv fn end_txn_of(mut p: TransactionalProducer, move t: Txn, move ran: Result<(), ClientError>) -> TxnEnding needs { Kafka } {
     p.forget(t)
     let reason = match move ran {
         .Ok(_) => {
-            let committed = try p.commit_txn()
+            let committed = p.commit_txn()
             match move committed {
-                .Ok(_) => return noted(p, .Committed)
-                .Err(e) => e
+                .Done => return .Over { outcome: .Committed }
+                .Failed { error } => error
+                .Unknown { error } => return .Unsure { error }
             }
         }
         // A failed send or offset commit already marked the transaction failed; a reason of the body's
         // own leaves it open, for a plain EndTxn abort.
         .Err(e) => e
     }
-    let outcome = p.abort_with(reason)
-    noted(p, outcome)
+    .Over { outcome: p.abort_with(reason) }
+}
+
+/// Settles a commit whose EndTxn result is unknown by the group's committed offsets, which were part of
+/// the transaction. First the transaction is made final at the coordinator: a fence already did that;
+/// otherwise InitProducerId with the current epoch waits out a commit still being completed
+/// (CONCURRENT_TRANSACTIONS) and aborts one the coordinator never got. Then, if every offset the
+/// transaction moved is committed, it committed; if none is there yet, it aborted (`Fenced` if the producer
+/// was fenced). Anything else, or a step that fails, leaves it `InDoubt`. Without `require_stable` (OffsetFetch
+/// v7) the read is only conclusive because the transaction is final first.
+priv fn settle(mut p: TransactionalProducer, mut g: GroupConsumer, done: Processed, move error: ClientError) -> TxnOutcome needs { Kafka } {
+    if !(p.state is .Fenced { .. }) {
+        let finished = try p.abort_failed()
+        if finished.is_err() && !(p.state is .Fenced { .. }) {
+            return .InDoubt { error }
+        }
+    }
+    let .Some(sent) = offsets_with(g, done) else { return .InDoubt { error } }
+    let moved = moved_offsets(g, sent)
+    if moved.is_empty() {
+        // Committed or aborted look the same to the group; without records either, they are the same.
+        if p.partitions.is_empty() {
+            return .Committed
+        }
+        return .InDoubt { error }
+    }
+    let read = try committed_now(mut g, moved)
+    let now = match move read {
+        .Ok(offsets) => offsets
+        .Err(_) => return .InDoubt { error }
+    }
+    let landed: u64 = 0
+    let missing: u64 = 0
+    for i in 0..moved.len() {
+        if now[i] == moved[i].offset {
+            landed += 1
+        } else if now[i] < moved[i].offset {
+            missing += 1
+        }
+    }
+    if landed == moved.len() {
+        return .Committed
+    }
+    if missing == moved.len() {
+        if p.state is .Fenced { .. } {
+            return .Fenced { error: fenced_error_of(p) }
+        }
+        return .Aborted { reason: error }
+    }
+    .InDoubt { error }
 }
 
 /// Aborts after `reason`, and says how the transaction ended.
@@ -387,18 +488,83 @@ priv fn TransactionalProducer.failed(mut p: TransactionalProducer, e: ClientErro
     }
 }
 
-priv fn TransactionalProducer.commit_txn(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
+/// How an EndTxn(commit) went.
+priv enum CommitEnd {
+    Done
+    /// It didn't commit: refused before any attempt could have reached the coordinator.
+    Failed { error: ClientError }
+    /// It may have committed: an attempt was lost on the way (its reply or the request itself), and the
+    /// retries didn't learn more.
+    Unknown { error: ClientError }
+}
+
+priv fn TransactionalProducer.commit_txn(mut p: TransactionalProducer) -> CommitEnd needs { Kafka } {
     if p.state == .MustAbort {
-        fail txn_config_error("the transaction failed and must be aborted")
+        return .Failed { error: txn_config_error("the transaction failed and must be aborted") }
     }
     if p.started {
-        let r = try p.end_txn(true)
-        if r is .Err(e) {
-            p.failed(e)
-            fail e
+        let r = p.end_commit()
+        match r {
+            .Done => {}
+            .Failed { error } | .Unknown { error } => p.failed(error)
+        }
+        if !(r is .Done) {
+            return r
         }
     }
     p.state = .Ready
+    .Done
+}
+
+/// EndTxn(commit), retried with the same producer id and epoch until `delivery_timeout` has passed, as the
+/// Java client's `TransactionManager` does: a coordinator that already committed answers a retry with
+/// success, one still completing the commit with CONCURRENT_TRANSACTIONS. Once an attempt's connection
+/// failed, the commit may have happened, so a failure after that is `Unknown` rather than `Failed`.
+priv fn TransactionalProducer.end_commit(mut p: TransactionalProducer) -> CommitEnd needs { Kafka } {
+    let deadline = instant_after(Kafka.now(), p.config.delivery_timeout)
+    let sent = false
+    let attempt: u32 = 0
+    loop {
+        let tid = p.transactional_id.clone()
+        let id = identity_id(p.identity)
+        let epoch = identity_epoch(p.identity)
+        let got = try p.request { h => kafka.protocol.encode_end_txn_request(h, tid, id, epoch, true) }
+        let code: kafka.protocol.ErrorCode = match move got {
+            .Ok(reply) => match move reply {
+                .Some(r) => {
+                    let decoded = try kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(r.body), r.version)
+                    match move decoded {
+                        .Ok(.None) => return .Done
+                        .Ok(.Some(c)) => c
+                        .Err(e) => return .Unknown { error: decode_error("end txn response", e.clone()) }
+                    }
+                }
+                .None => {
+                    sent = true
+                    .NetworkException
+                }
+            }
+            .Err(e) => {
+                if !e.is_retriable() || Kafka.now() >= deadline {
+                    return if sent { .Unknown { error: e } } else { .Failed { error: e } }
+                }
+                attempt += 1
+                Kafka.back_off(attempt, deadline)
+                continue
+            }
+        }
+        let failed = ClientError.Broker { context: "commit transaction for ${p.transactional_id}", error: code, message: .None }
+        match code.reaction() {
+            .Fence => p.state = .Fenced { code }
+            .RefreshCoordinator => p.coordinator = .None
+            .Retry | .RefreshMetadata | .Rejoin | .Abort | .Fail => {}
+        }
+        if !code.is_retriable() || Kafka.now() >= deadline {
+            return if sent { .Unknown { error: failed } } else { .Failed { error: failed } }
+        }
+        attempt += 1
+        Kafka.back_off(attempt, deadline)
+    }
 }
 
 priv fn TransactionalProducer.abort_txn(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
@@ -585,6 +751,8 @@ priv fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, group
     }
 }
 
+/// EndTxn with the request retries. Aborts use it; commits go through `end_commit`, which retries until the
+/// delivery deadline and tells a commit that may have happened from one that didn't.
 priv fn TransactionalProducer.end_txn(mut p: TransactionalProducer, committed: bool) needs { Kafka } fails { ClientError } {
     let what = if committed { "commit transaction" } else { "abort transaction" }
     let attempt: u32 = 0

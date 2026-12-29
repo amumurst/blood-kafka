@@ -333,6 +333,207 @@ test "memory faults: a lost EndTxn reply is retried, and the transaction commits
     }
 }
 
+/// One raw InitProducerId for `tid`, straight to node 1 (the transaction coordinator). Returns the
+/// producer id and epoch.
+fn raw_init(tid: str, producer_id: i64, epoch: i16) -> (i64, i16) needs { Kafka } fails { ClientError } {
+    let id: Option<str> = .Some(tid.clone())
+    let reply = call(MEMORY_NODE, default_options()) { h => kafka.protocol.encode_init_producer_id_request(h, id, 60_000, producer_id, epoch) }?
+    let r = try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail ClientError.Decode { context: "init producer id response", error: e }
+    }
+    (r.producer_id, r.producer_epoch)
+}
+
+/// One raw AddPartitionsToTxn of partition 0 of `t`, straight to node 1. Returns its error code.
+fn raw_add_partition(tid: str, producer_id: i64, epoch: i16) -> Option<kafka.protocol.ErrorCode> needs { Kafka } fails { ClientError } {
+    let topics: Vec<kafka.protocol.TxnTopic> = [kafka.protocol.TxnTopic { topic: "t", partitions: [0] }]
+    let reply = call(MEMORY_NODE, default_options()) { h => kafka.protocol.encode_add_partitions_to_txn_request(h, tid, producer_id, epoch, topics) }?
+    let r = try { kafka.protocol.decode_add_partitions_to_txn_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail ClientError.Decode { context: "add partitions to txn response", error: e }
+    }
+    r[0].error
+}
+
+/// One raw EndTxn, straight to node 1. Returns its error code.
+fn raw_end_txn(tid: str, producer_id: i64, epoch: i16, commit: bool) -> Option<kafka.protocol.ErrorCode> needs { Kafka } fails { ClientError } {
+    let reply = call(MEMORY_NODE, default_options()) { h => kafka.protocol.encode_end_txn_request(h, tid, producer_id, epoch, commit) }?
+    try { kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail ClientError.Decode { context: "end txn response", error: e }
+    }
+}
+
+test "memory faults: a retried EndTxn is answered as Kafka's transaction coordinator answers it" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let (id, epoch) = raw_init("raw", -1, -1)?
+            // Empty: nothing to end.
+            let empty = raw_end_txn("raw", id, epoch, true)?
+            assert raw_add_partition("raw", id, epoch)?.is_none()
+            let first = raw_end_txn("raw", id, epoch, true)?
+            // CompleteCommit: the same result again succeeds, the other one doesn't.
+            let again = raw_end_txn("raw", id, epoch, true)?
+            let other = raw_end_txn("raw", id, epoch, false)?
+            let (_, bumped) = raw_init("raw", id, epoch)?
+            let after_bump = raw_end_txn("raw", id, bumped, true)?
+            assert empty == .Some(kafka.protocol.ErrorCode.InvalidTxnState)
+            assert first.is_none()
+            assert again.is_none()
+            assert other == .Some(kafka.protocol.ErrorCode.InvalidTxnState)
+            assert after_bump == .Some(kafka.protocol.ErrorCode.InvalidTxnState)
+            // One commit marker: the retry wrote nothing.
+            assert MemoryControl.batch_count("t", 0) == 1
+        }
+    }
+}
+
+/// Polls `g` and maps what it gets from `t` to `out` in a transaction with its progress.
+fn map_to_out(mut p: TransactionalProducer, mut g: GroupConsumer) -> TxnOutcome needs { Kafka } fails { ClientError } {
+    let lease = g.poll()?
+    let outs: Vec<ProducerRecord> = []
+    for i in 0..lease.len() {
+        outs.push(ProducerRecord { topic: "out", partition: .Some(0), value: bytes("out-${text(lease.records[i].value)}") })
+    }
+    let done = lease.done()
+    p.transaction_with(mut g, done) { p, t => try {
+        let _ = p.send(t, outs)?
+    } }
+}
+
+test "memory faults: a commit whose EndTxn reply was lost and whose retry was refused is settled as committed by the group's offsets" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.create_topic("out", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = joined_consumer("settled")?
+            defer g.close()
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "settled" })?
+            defer p.close()
+            MemoryControl.drop_reply_next(kafka.protocol.END_TXN.key)
+            MemoryControl.error_next(kafka.protocol.END_TXN.key, .InvalidTxnState)
+            let first = map_to_out(mut p, mut g)?
+            let second = map_to_out(mut p, mut g)?
+            assert first is .Committed
+            assert second is .Committed
+            assert MemoryControl.committed("settled", "t", 0) == 1
+            let want: Vec<str> = ["out-a"]
+            assert values_in("out", Isolation.ReadCommitted)? == want
+        }
+    }
+}
+
+test "memory faults: a commit whose EndTxn never arrived and whose retry was refused is settled as aborted, and the input comes back" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.create_topic("out", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = joined_consumer("unsettled")?
+            defer g.close()
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "unsettled" })?
+            defer p.close()
+            MemoryControl.drop_next(kafka.protocol.END_TXN.key)
+            MemoryControl.error_next(kafka.protocol.END_TXN.key, .InvalidTxnState)
+            let first = map_to_out(mut p, mut g)?
+            let committed_after_first = MemoryControl.committed("unsettled", "t", 0)
+            let second = map_to_out(mut p, mut g)?
+            assert first is .Aborted { reason: ClientError.Broker { error: kafka.protocol.ErrorCode.InvalidTxnState, .. } }
+            assert committed_after_first == -1
+            assert second is .Committed
+            assert MemoryControl.committed("unsettled", "t", 0) == 1
+            let want: Vec<str> = ["out-a"]
+            assert values_in("out", Isolation.ReadCommitted)? == want
+        }
+    }
+}
+
+test "memory faults: a commit nothing can settle is in doubt, the consumer stops, and a restart resumes where the group's offsets say" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.create_topic("out", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = joined_consumer("doubt")?
+            let made = try TransactionalProducer.init(TxnConfig { transactional_id: "doubt" })
+            let p = match move made {
+                .Ok(p) => p
+                .Err(e) => {
+                    let _ = g.close()
+                    fail e
+                }
+            }
+            MemoryControl.drop_reply_next(kafka.protocol.END_TXN.key)
+            MemoryControl.error_next(kafka.protocol.END_TXN.key, .InvalidTxnState)
+            // Finishing the transaction with InitProducerId doesn't get through either.
+            for _ in 0..6 {
+                MemoryControl.drop_next(kafka.protocol.INIT_PRODUCER_ID.key)
+            }
+            let first = try map_to_out(mut p, mut g)
+            let stopped = try g.poll()
+            let poll_failed = match move stopped {
+                .Ok(l) => {
+                    let _ = g.retry(l.release())
+                    false
+                }
+                .Err(_) => true
+            }
+            let _ = g.close()
+            let _ = p.close()
+            // The restarted instance: the new producer's init finishes the transaction.
+            let p2 = TransactionalProducer.init(TxnConfig { transactional_id: "doubt" })?
+            defer p2.close()
+            let g2 = joined_consumer("doubt")?
+            defer g2.close()
+            let again = map_to_out(mut p2, mut g2)?
+            assert first is .Ok(TxnOutcome.InDoubt { .. })
+            assert poll_failed
+            assert again is .Committed
+            assert MemoryControl.committed("doubt", "t", 0) == 1
+            let want: Vec<str> = ["out-a"]
+            assert values_in("out", Isolation.ReadCommitted)? == want
+        }
+    }
+}
+
+test "memory faults: a plain transaction whose commit can't be confirmed is in doubt, not aborted" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "plain-doubt" })?
+            defer p.close()
+            MemoryControl.drop_reply_next(kafka.protocol.END_TXN.key)
+            MemoryControl.error_next(kafka.protocol.END_TXN.key, .InvalidTxnState)
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a")])?
+            } }
+            assert r is .InDoubt { error: ClientError.Broker { error: kafka.protocol.ErrorCode.InvalidTxnState, .. } }
+            assert p.state() == .MustAbort
+            // It did commit.
+            let want: Vec<str> = ["a"]
+            assert values_in("t", Isolation.ReadCommitted)? == want
+        }
+    }
+}
+
+test "memory faults: EndTxn retries outlast more lost connections than the request retries, until the delivery timeout" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "many-drops" })?
+            defer p.close()
+            for _ in 0..12 {
+                MemoryControl.drop_next(kafka.protocol.END_TXN.key)
+            }
+            let r = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "a")])?
+            } }
+            assert r is .Committed
+            assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 13
+        }
+    }
+}
+
 test "memory faults: a group member follows its coordinator to another node" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)

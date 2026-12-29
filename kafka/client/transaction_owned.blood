@@ -44,6 +44,12 @@ pub enum Ended {
     /// Another producer took over the transactional id. This one is gone; the coordinator has aborted
     /// the transaction.
     Fenced { error: ClientError }
+    /// Whether the commit took effect couldn't be learned (see `TxnOutcome.InDoubt`): it may have
+    /// committed or not. The producer is gone, as after a fence: stop and start the instance again, so
+    /// a new producer's `init` finishes the transaction and the group's committed offsets decide where
+    /// to resume. After `commit_with`, the progress is neither accepted nor retried, and the group
+    /// consumer's `poll` fails from then on.
+    InDoubt { error: ClientError }
 }
 
 /// Starts a transaction that owns the producer.
@@ -77,14 +83,14 @@ pub fn OwnedTxn.commit(move t: OwnedTxn) -> Ended needs { Kafka } {
 }
 
 /// As `TransactionalProducer.transaction_with`: commits `g`'s offsets with `done` in the transaction,
-/// then hands `done` back to `g` (`accept` after `.Committed`, `retry` otherwise). To abort instead,
-/// `g.retry(done)` and `abort`.
+/// then hands `done` back to `g` (`accept` after `.Committed`, `retry` after `.Aborted` or `.Fenced`,
+/// neither after `.InDoubt`). A commit whose EndTxn result is unknown is settled by the group's committed
+/// offsets first. To abort instead, `g.retry(done)` and `abort`.
 pub fn OwnedTxn.commit_with(move t: OwnedTxn, mut g: GroupConsumer, move done: Processed) -> Ended needs { Kafka } {
     let OwnedTxn { producer, txn } = t
     let p = producer
     let sent = txn_offsets(mut p, txn, g, done)
-    let outcome = finish_txn(mut p, txn, sent)
-    hand_back(mut g, done, outcome is .Committed)
+    let outcome = finish_txn_with(mut p, txn, sent, mut g, done)
     p.ended(outcome)
 }
 
@@ -110,6 +116,10 @@ priv fn TransactionalProducer.ended(move p: TransactionalProducer, move outcome:
         .Fenced { error } => {
             discard_producer(move p)
             .Fenced { error }
+        }
+        .InDoubt { error } => {
+            discard_producer(move p)
+            .InDoubt { error }
         }
     }
 }

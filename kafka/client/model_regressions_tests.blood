@@ -1,9 +1,9 @@
 namespace kafka
 
 // Client bugs the model tests (group_model_tests.blood, txn_model_tests.blood, idempotent_model_tests.blood,
-// two_members_tests.blood) found, each pinned as the smallest sequence that shows it. Tagged `known-bug`,
-// so the default run (`--skip-tag it --skip-tag known-bug`) leaves them out until the client is fixed:
-// `blood test --tag known-bug` runs them, and each fails until its bug is fixed. Then drop the tag.
+// two_members_tests.blood) found, each pinned as the smallest sequence that shows it. While a bug is open
+// its test is tagged `known-bug` (and fails; `blood test --tag known-bug` runs it, and the default run adds
+// `--skip-tag known-bug` meanwhile). Once the bug is fixed the tag goes, and the test guards the fix.
 
 /// Found by "model: group consumer ...": a JoinGroup that succeeded, followed by a SyncGroup whose
 /// connection dropped, forgets the member id the coordinator just handed out (`GroupConsumer.join`
@@ -78,8 +78,8 @@ fn committed_values(topic: str) -> Vec<str> needs { Kafka } fails { ClientError 
 /// `transaction_with` hands the progress back with `retry`, so the next poll delivers the input again
 /// and a second transaction writes it to the output a second time: exactly once is broken. A commit
 /// whose outcome is unknown must not be reported, or handed back, as aborted; the Java client refuses
-/// to abort after a commit timed out and makes the caller retry the commit.
-@tag("known-bug")
+/// to abort after a commit timed out and makes the caller retry the commit. Now EndTxn(commit) is
+/// retried until `delivery_timeout`, and a retry the coordinator already committed succeeds.
 test "model regression: a commit whose EndTxn reply was lost isn't reported aborted, so nothing is written twice" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("in", 1)

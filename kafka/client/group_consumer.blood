@@ -233,6 +233,9 @@ pub linear struct GroupConsumer {
     priv processed: Vec<PartitionOffset> = []
     /// Whether `processed` moved since the last commit.
     priv uncommitted: bool = false
+    /// Set when a transaction carrying this consumer's progress ended `InDoubt`: why. `poll` fails from
+    /// then on, since where to resume is known only to the group's committed offsets.
+    priv in_doubt: Option<str> = .None
 }
 
 /// A member of `group.group_id` for `group.topics`, not joined yet: the first `poll` joins. Fails if
@@ -264,8 +267,13 @@ pub fn GroupConsumer.processed(g: GroupConsumer) -> Vec<PartitionOffset> {
 
 /// Joins the group if needed, heartbeats when due, and lends out the next records. Returns an empty lease
 /// when nothing arrives within `max_wait` (shortened to keep heartbeats on time). Call it more often
-/// than the session timeout, or keep the member alive with `tick` or `Lease.keep_alive`.
+/// than the session timeout, or keep the member alive with `tick` or `Lease.keep_alive`. Fails, every
+/// time, after a transaction with this consumer's progress ended `TxnOutcome.InDoubt`: close the
+/// consumer and start again.
 pub fn GroupConsumer.poll(mut g: GroupConsumer) -> Lease from { g } needs { Kafka } fails { ClientError } {
+    if g.in_doubt is .Some(why) {
+        fail txn_config_error("a transaction with this consumer's progress is in doubt ($why): close the consumer and start again")
+    }
     g.settle()
     let rebalance = g.ensure_member()?
     if g.pending.is_empty() {
@@ -338,6 +346,60 @@ pub fn GroupConsumer.retry(mut g: GroupConsumer, move p: Processed) -> Progress 
         return .Rebalancing
     }
     .Recorded
+}
+
+/// `accept` for progress a transaction just committed with every accepted offset (`transaction_with`
+/// sends them all): nothing is left for `commit_accepted`, so `close` doesn't commit them again.
+priv fn accept_committed(mut g: GroupConsumer, move p: Processed) {
+    let recorded = g.accept(p)
+    if !(recorded is .Stale) {
+        g.uncommitted = false
+    }
+}
+
+/// Takes back progress whose transaction ended `InDoubt`: its records count neither as processed (no
+/// `accept`) nor as undone (no `retry`, which would have them processed again), and `poll` fails from now
+/// on with `error`. Nothing accepted is committed any more either (`close` included): if the transaction
+/// committed, the group's offsets are already past what was accepted, and committing that would move
+/// them back.
+priv fn doubt_progress(mut g: GroupConsumer, move p: Processed, error: ClientError) {
+    let Processed { seq, live, .. } = p
+    g.in_doubt = .Some(error.show())
+    g.uncommitted = false
+    if seq != g.seq || g.settled {
+        return
+    }
+    g.settled = true
+    g.live.merge(live)
+    g.leased.clear()
+    g.pending.clear()
+}
+
+/// Those of `offsets` that move past what this consumer had accepted: what a transaction carrying them
+/// changes in the group.
+priv fn moved_offsets(g: GroupConsumer, offsets: [PartitionOffset]) -> Vec<PartitionOffset> {
+    let out: Vec<PartitionOffset> = []
+    for o in offsets {
+        let known = for a in g.processed {
+            if a.topic == o.topic && a.partition == o.partition && a.offset == o.offset {
+                break true
+            }
+        } else { false }
+        if !known {
+            out.push(PartitionOffset { topic: o.topic.clone(), partition: o.partition, offset: o.offset })
+        }
+    }
+    out
+}
+
+/// The group's committed offset of each of `offsets`' partitions, in order (-1 for none), as its
+/// coordinator says now.
+priv fn committed_now(mut g: GroupConsumer, offsets: [PartitionOffset]) -> Vec<i64> needs { Kafka } fails { ClientError } {
+    let names = [o.topic.clone() for o in offsets]
+    let parts = [o.partition for o in offsets]
+    let fetch = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.OffsetFetchTopic { topic, partitions } }
+    let r = g.fetch_committed(fetch)?
+    [committed_in(r, o.topic, o.partition) for o in offsets]
 }
 
 /// The offsets `accept` would record for `p` on top of those already accepted, without recording them.

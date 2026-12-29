@@ -239,6 +239,10 @@ priv struct MemTxn {
     partitions: Vec<MemTxnPartition> = []
     groups: Vec<str> = []
     offsets: Vec<MemTxnOffset> = []
+    /// How the last transaction of this epoch ended (`.Some(true)`: committed), as Kafka's
+    /// `CompleteCommit` and `CompleteAbort` states remember it: a retried EndTxn with the same result
+    /// succeeds again. `.None` (the `Empty` state) after InitProducerId.
+    last: Option<bool> = .None
 }
 
 priv fn MemTxn.holds(t: MemTxn, topic: str, partition: i32) -> bool {
@@ -587,8 +591,12 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
             match move found {
                 .Some(t) => {
                     let tx = t
+                    let was_open = tx.is_open()
                     s.end_txn(mut tx, false)
                     tx.epoch += 1
+                    if was_open {
+                        tx.last = .Some(false)
+                    }
                     s.put_txn(tx)
                 }
                 .None => {}
@@ -1905,6 +1913,7 @@ priv fn MemState.init_producer_id(mut s: MemState, req: kafka.protocol.InitProdu
     }
     s.end_txn(mut t, false)
     t.epoch += 1
+    t.last = .None
     let r = kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error: .None, producer_id: t.producer_id, producer_epoch: t.epoch }
     s.put_txn(t)
     r
@@ -2001,7 +2010,17 @@ priv fn MemState.end_txn_request(mut s: MemState, req: kafka.protocol.EndTxnRequ
     }
     let found = s.txns.remove(req.transactional_id)
     let .Some(t) = found else { return .Some(.InvalidProducerIdMapping) }
+    // As `TransactionCoordinator.handleEndTransaction`: with nothing open, a retry of the result the
+    // last transaction ended with succeeds (CompleteCommit/CompleteAbort); the other result, or any
+    // EndTxn in the Empty state, is INVALID_TXN_STATE. Markers are written at once here, so there is
+    // no PrepareCommit to answer CONCURRENT_TRANSACTIONS from.
+    if !t.is_open() {
+        let code: Option<kafka.protocol.ErrorCode> = if t.last == .Some(req.committed) { .None } else { .Some(.InvalidTxnState) }
+        s.put_txn(t)
+        return code
+    }
     s.end_txn(mut t, req.committed)
+    t.last = .Some(req.committed)
     s.put_txn(t)
     .None
 }
