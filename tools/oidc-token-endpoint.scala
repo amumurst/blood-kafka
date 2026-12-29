@@ -22,9 +22,11 @@ val Lifetime = 3600L
 
 def b64url(s: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(s.getBytes(UTF_8))
 
+/** `iat` is a minute back: the broker's unsecured validator allows no clock skew by default, and the podman VM's
+  * clock may be behind the host's, which would put an `iat` of now in the broker's future (`invalid_token`). */
 def unsecuredJwt(sub: String): String =
   val now = System.currentTimeMillis / 1000
-  s"""${b64url("""{"alg":"none"}""")}.${b64url(s"""{"sub":"$sub","iat":$now,"exp":${now + Lifetime}}""")}."""
+  s"""${b64url("""{"alg":"none"}""")}.${b64url(s"""{"sub":"$sub","iat":${now - 60},"exp":${now + Lifetime}}""")}."""
 
 def form(body: String): Map[String, String] =
   body.split("&").filter(_.nonEmpty).map { kv =>
