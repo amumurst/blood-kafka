@@ -1,0 +1,72 @@
+/// Subscribing by pattern (Java's `subscribe(Pattern)`). There are no regular expressions in Blood's
+/// standard library, and a topic name only has letters, digits, `.`, `_` and `-`, so a pattern is a
+/// small closed set of matchers: prefixes, globs, and their unions and differences.
+namespace kafka
+
+/// Which topics a `GroupConsumer` subscribes to when `GroupConfig.pattern` is set. The consumer
+/// matches it against the cluster's topics (internal ones excluded, as Java's default
+/// `exclude.internal.topics` does) when it first joins, before every rejoin, and every
+/// `ClientConfig.metadata_max_age` (Java's `metadata.max.age.ms`) after that: a new topic that matches
+/// joins the subscription, and a deleted one leaves it, each with a rebalance.
+pub enum TopicPattern {
+    /// Topics whose name starts with `prefix` (Java: `Pattern.compile(Pattern.quote(prefix) + ".*")`).
+    Prefix { prefix: str }
+    /// A glob over the whole name: `*` matches any run of characters (none too), `?` exactly one, and
+    /// every other character itself. `orders.*` is every topic starting with `orders.`;
+    /// `*.dlt` every topic ending in `.dlt`.
+    Glob { glob: str }
+    /// Topics that match any of `patterns`.
+    AnyOf { patterns: Vec<TopicPattern> }
+    /// Topics that match `include` and not `exclude`.
+    Except { include: Box<TopicPattern>, exclude: Box<TopicPattern> }
+}
+
+/// Whether `topic` matches the pattern.
+pub fn TopicPattern.matches(p: TopicPattern, topic: str) -> bool {
+    match p {
+        .Prefix { prefix } => topic.starts_with(prefix)
+        .Glob { glob } => glob_matches(glob, topic)
+        .AnyOf { patterns } => patterns.any { q => q.matches(topic) }
+        .Except { include, exclude } => include.view().matches(topic) && !exclude.view().matches(topic)
+    }
+}
+
+/// Of `topics`, those that match, sorted.
+pub fn TopicPattern.select(p: TopicPattern, topics: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in topics {
+        if p.matches(t) && !out.contains(t) {
+            out.push(t.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `*` and `?` over the whole of `text`, byte by byte (topic names are ASCII). The usual linear
+/// matcher: on a mismatch after a `*`, that `*` takes one more byte.
+priv fn glob_matches(glob: str, text: str) -> bool {
+    let star = "*".byte(0)
+    let one = "?".byte(0)
+    loop (g: u64 = 0, t: u64 = 0, star_at: Option<u64> = .None, resume: u64 = 0) {
+        if t < text.len() {
+            if g < glob.len() && glob.byte(g) == star {
+                continue(g + 1, t, Option<u64>.Some(g), t)
+            }
+            if g < glob.len() && (glob.byte(g) == one || glob.byte(g) == text.byte(t)) {
+                continue(g + 1, t + 1, star_at, resume)
+            }
+            match star_at {
+                .Some(s) => continue(s + 1, resume + 1, star_at, resume + 1)
+                .None => break false
+            }
+        }
+        // The text is used up: only stars may be left.
+        let rest = for i in g..glob.len() {
+            if glob.byte(i) != star {
+                break false
+            }
+        } else { true }
+        break rest
+    }
+}

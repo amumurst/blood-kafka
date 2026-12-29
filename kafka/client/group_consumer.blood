@@ -1,4 +1,5 @@
-/// A consumer in a consumer group (the classic protocol, eager rebalancing, range assignment).
+/// A consumer in a consumer group (the classic protocol, with eager or cooperative rebalancing and the
+/// range, round robin, sticky or cooperative sticky assignor).
 ///
 /// `poll` lends the fetched records out as a linear `Lease`, borrowed from the consumer without
 /// copying. The compiler makes you finish every lease, on every path including errors: `done`,
@@ -37,12 +38,20 @@ pub fn GroupMembership.instance_id(m: GroupMembership) -> Option<str> {
 pub struct GroupConfig {
     /// `group.id`: must not be empty.
     pub group_id: str
-    /// The topics to subscribe to (Java's `subscribe(topics)`): fixed for the consumer's life.
-    pub topics: Vec<str>
+    /// The topics to subscribe to (Java's `subscribe(topics)`): fixed for the consumer's life. Leave it
+    /// empty when subscribing by `pattern`.
+    pub topics: Vec<str> = []
+    /// Subscribe to every topic that matches instead (Java's `subscribe(Pattern)`), as the topics come
+    /// and go. Set either this or `topics`.
+    pub pattern: Option<TopicPattern> = .None
     /// How the member fetches: sizes, wait, isolation and where to start without a committed offset.
     pub consumer: ConsumerConfig = ConsumerConfig {}
     /// `group.instance.id`, as a choice between a dynamic and a static member.
     pub membership: GroupMembership = .Dynamic
+    /// `partition.assignment.strategy`: eager rebalancing with assignors in order of preference, or
+    /// cooperative rebalancing (KIP-429). Java's default is `[range, cooperative-sticky]`, which runs
+    /// eager rebalancing with range; here the default is range alone.
+    pub rebalancing: Rebalancing = .Eager { assignors: [.Range] }
     /// `session.timeout.ms`: the coordinator removes a member it hasn't heard from for this long.
     pub session_timeout: std.time.Duration = std.time.seconds(45)
     /// `max.poll.interval.ms` (the JoinGroup rebalance timeout): how long the coordinator waits for
@@ -60,8 +69,22 @@ pub struct GroupConfig {
 /// other.
 priv fn check_group(g: GroupConfig) fails { ClientError } {
     require_id(g.group_id, "GroupConfig.group_id")?
-    if g.topics.is_empty() {
-        fail config_error("GroupConfig.topics must name at least one topic.")
+    if g.topics.is_empty() && g.pattern.is_none() {
+        fail config_error("GroupConfig.topics must name at least one topic, or GroupConfig.pattern be set.")
+    }
+    if !g.topics.is_empty() && g.pattern.is_some() {
+        fail config_error("Set GroupConfig.topics or GroupConfig.pattern, not both.")
+    }
+    let offered = g.rebalancing.assignors()
+    if offered.is_empty() {
+        fail config_error("Rebalancing.Eager must offer at least one assignor.")
+    }
+    for i in 0..offered.len() {
+        for j in (i + 1)..offered.len() {
+            if offered[i] == offered[j] {
+                fail config_error("Rebalancing.Eager offers ${offered[i].name()} twice.")
+            }
+        }
     }
     if g.membership is .Static { instance_id } {
         require_id(instance_id, "The static member's instance_id")?
@@ -118,9 +141,15 @@ pub struct TopicPartition {
     pub partition: i32
 }
 
-/// A change of this member's partitions, reported by the `poll` that rejoined the group.
+/// A change of this member's partitions, reported by the `poll` that rejoined the group. With eager
+/// rebalancing every partition is revoked and the whole new assignment assigned; with cooperative
+/// rebalancing only what moved: the partitions in neither list stayed, with their positions, fetched
+/// records and accepted progress.
 pub struct Rebalance {
+    /// The partitions this member no longer owns. Nothing of them can be committed any more: progress
+    /// accepted for them was committed (or dropped) before they went, and older `Processed` is stale.
     pub revoked: Vec<TopicPartition>
+    /// The partitions this member owns now and didn't before.
     pub assigned: Vec<TopicPartition>
     /// The revoked partitions were taken away (session timeout, fencing) rather than handed back, so
     /// other members may already have processed records past this member's commits.
@@ -238,6 +267,14 @@ pub linear struct GroupConsumer {
     /// Set when a transaction carrying this consumer's progress ended `InDoubt`: why. `poll` fails from
     /// then on, since where to resume is known only to the group's committed offsets.
     priv in_doubt: Option<str> = .None
+    /// The topics the member subscribes to: `GroupConfig.topics`, or what `pattern` last matched.
+    priv subscribed: Vec<str> = []
+    /// When `pattern` was last matched against the cluster's topics (a `Kafka.now` reading), if ever.
+    priv matched_at: Option<u64> = .None
+    /// The generation of the assignment the consumer's positions came from, -1 before the first.
+    priv assigned_generation: i32 = -1
+    /// The assignor the group chose at the last join.
+    priv chosen: Assignor = .Range
 }
 
 /// A member of `group.group_id` for `group.topics`, not joined yet: the first `poll` joins. Fails if
@@ -246,7 +283,14 @@ pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { Clien
     check_group(group)?
     let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval) }
     let consumer = Consumer.new(group.consumer.clone())
-    GroupConsumer { group, consumer, live }
+    let subscribed = group.topics.clone()
+    GroupConsumer { group, consumer, live, subscribed }
+}
+
+/// The topics the member subscribes to now: `GroupConfig.topics`, or those `GroupConfig.pattern`
+/// matched when it last looked (empty before the first `poll`).
+pub fn GroupConsumer.subscription(g: GroupConsumer) -> Vec<str> {
+    g.subscribed.clone()
 }
 
 /// The id the group coordinator gave this member when it joined (the first `poll` joins). Empty while it
@@ -655,21 +699,58 @@ priv fn Liveness.coordinator_node(mut lv: Liveness) -> kafka.protocol.NodeId nee
 
 /// Heartbeats when due and rejoins if needed, reporting a rejoin as a `Rebalance`.
 priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> needs { Kafka } fails { ClientError } {
+    g.match_pattern()?
     if g.live.member is .Joined { .. } {
         let _ = g.live.beat()?
     }
     if g.live.member is .Joined { .. } {
         return .None
     }
-    let revoked = g.owned()
+    let before = g.owned()
     let lost = g.live.member.was_lost()
-    if !revoked.is_empty() {
-        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: revoked.clone(), lost })
+    // Cooperative: the partitions assigned again stay; only those that move are revoked, after the join.
+    let incremental = g.group.rebalancing.is_cooperative() && !lost
+    if !incremental && !before.is_empty() {
+        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: before.clone(), lost })
     }
     g.join()?
-    let assigned = g.owned()
+    let after = g.owned()
+    if !incremental {
+        Kafka.event(.Assigned { group: g.group.group_id.clone(), partitions: after.clone() })
+        return .Some(Rebalance { revoked: before, assigned: after, lost })
+    }
+    let revoked = [tp.clone() for tp in before if !after.contains(tp)]
+    let assigned = [tp.clone() for tp in after if !before.contains(tp)]
+    if !revoked.is_empty() {
+        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: revoked.clone(), lost: false })
+    }
     Kafka.event(.Assigned { group: g.group.group_id.clone(), partitions: assigned.clone() })
-    .Some(Rebalance { revoked, assigned, lost })
+    .Some(Rebalance { revoked, assigned, lost: false })
+}
+
+/// With `GroupConfig.pattern`: matches it against the cluster's topics before a join, and every
+/// `metadata_max_age` otherwise. A changed subscription makes a joined member rejoin.
+priv fn GroupConsumer.match_pattern(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+    let .Some(pattern) = g.group.pattern else { return }
+    let now = Kafka.now()
+    let joined = g.live.member is .Joined { .. }
+    let due = match g.matched_at {
+        .None => true
+        .Some(at) => !joined || now - at >= duration_ns(Kafka.settings().metadata_max_age)
+    }
+    if !due {
+        return
+    }
+    let names = [t.name.clone() for t in Kafka.all_topics()?]
+    let matched = pattern.select(names)
+    g.matched_at = .Some(now)
+    if matched == g.subscribed {
+        return
+    }
+    g.subscribed = matched
+    if g.live.member is .Joined { id, generation } {
+        g.live.member = .Rebalancing { id: id.clone(), generation }
+    }
 }
 
 priv fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {
@@ -847,7 +928,10 @@ priv fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupCo
 /// coordinator hands out is kept from then on (`Member.Pending`), so a join that fails later (a dropped
 /// SyncGroup, say) is retried with it rather than as yet another member.
 priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
-    Kafka.ensure_topics(g.group.topics)?
+    // A pattern's topics were just listed; a named topic that doesn't exist (yet) fails the join.
+    if g.group.pattern.is_none() {
+        Kafka.ensure_topics(g.subscribed)?
+    }
     let attempts: u32 = 0
     loop {
         attempts += 1
@@ -867,12 +951,14 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
             }
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error, message: .None }
         }
-        if join.protocol_name != RANGE {
+        let .Some(chosen) = chosen_assignor(join.protocol_name, g.group.rebalancing.assignors()) else {
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.ErrorCode.InconsistentGroupProtocol, message: .Some("group chose ${join.protocol_name}") }
         }
+        g.chosen = chosen
         let member_id = join.member_id.clone()
         let generation = join.generation_id
-        g.live.member = .Pending { id: member_id.clone(), lost: g.live.member.was_lost() }
+        let lost = g.live.member.was_lost()
+        g.live.member = .Pending { id: member_id.clone(), lost }
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(join)? } else { [] }
         let sync = g.send_sync(member_id, generation, assignments)?
         if sync.error is .Some(error) {
@@ -884,16 +970,61 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         let assignment = try { kafka.protocol.decode_assignment(sync.assignment)? } catch {
             e => fail decode_error("group assignment", move e)
         }
-        g.take_assignment(assignment)?
+        let incremental = g.group.rebalancing.is_cooperative() && !lost
+        let revoked = if incremental { g.update_assignment(assignment)? } else {
+            g.take_assignment(assignment)?
+            Vec.new()
+        }
+        g.assigned_generation = generation
         g.live.member = .Joined { id: member_id.clone(), generation }
         g.live.last_heartbeat_ns = Kafka.now()
+        if !revoked.is_empty() {
+            g.release(revoked)
+            // KIP-429: having given partitions up, rejoin so the group can hand them on.
+            g.live.member = .Rebalancing { id: member_id.clone(), generation }
+        }
         break
     }
 }
 
+/// Cooperative: keeps the partitions assigned again as they are (positions, fetched records, accepted
+/// progress), stops fetching the revoked ones and drops what was fetched of them, and starts the new
+/// ones at their committed offsets. Returns the revoked partitions, whose accepted progress `release`
+/// settles once the member is in the new generation.
+priv fn GroupConsumer.update_assignment(mut g: GroupConsumer, assignment: kafka.protocol.Assignment) -> Vec<TopicPartition> needs { Kafka } fails { ClientError } {
+    let now = flatten_partitions(assignment.partitions)
+    let revoked: Vec<TopicPartition> = []
+    for tp in g.owned() {
+        if !now.contains(tp) {
+            g.drop_pending(tp.topic, tp.partition)
+            g.consumer.unassign(tp.topic, tp.partition)
+            revoked.push(tp.clone())
+        }
+    }
+    let owned = g.owned()
+    let added = [tp.clone() for tp in now if !owned.contains(tp)]
+    if !added.is_empty() {
+        g.start_partitions(group_partitions(added))?
+    }
+    revoked
+}
+
+/// Cooperative: commits the accepted progress (with the new generation, before anyone else is given
+/// the revoked partitions), then forgets the revoked partitions' progress. If the commit fails, that
+/// progress is dropped and the next owner fetches the records again.
+priv fn GroupConsumer.release(mut g: GroupConsumer, revoked: Vec<TopicPartition>) needs { Kafka } {
+    let _ = try g.commit_accepted()
+    g.processed.retain { o => !revoked.contains(TopicPartition { topic: o.topic.clone(), partition: o.partition }) }
+    if g.processed.is_empty() {
+        g.uncommitted = false
+    }
+}
+
 priv fn GroupConsumer.send_join(mut g: GroupConsumer, member_id: str) -> kafka.protocol.JoinGroupResponse needs { Kafka } fails { ClientError } {
-    let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.group.topics.clone() })
-    let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
+    let protocols: Vec<kafka.protocol.GroupProtocol> = []
+    for a in g.group.rebalancing.assignors() {
+        protocols.push(kafka.protocol.GroupProtocol { name: a.name(), metadata: kafka.protocol.encode_subscription(g.subscription_for(a)) })
+    }
     let req = kafka.protocol.JoinGroupRequest {
         group_id: g.group.group_id.clone(),
         session_timeout_ms: wire_ms(g.group.session_timeout),
@@ -915,7 +1046,7 @@ priv fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation
         member_id: member_id.clone(),
         group_instance_id: g.group.membership.instance_id(),
         protocol_type: .Some("consumer"),
-        protocol_name: .Some(RANGE),
+        protocol_name: .Some(g.chosen.name()),
         assignments,
     }
     let reply = g.call_coordinator { h => kafka.protocol.encode_sync_group_request(h, req) }?
@@ -924,7 +1055,7 @@ priv fn GroupConsumer.send_sync(mut g: GroupConsumer, member_id: str, generation
     }
 }
 
-/// As leader: decode every member's subscription and compute the range assignment.
+/// As leader: decode every member's subscription and run the assignor the group chose.
 priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGroupResponse) -> Vec<kafka.protocol.SyncGroupAssignment> needs { Kafka } fails { ClientError } {
     let members: Vec<MemberSubscription> = []
     let all_topics: Vec<str> = []
@@ -937,7 +1068,7 @@ priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGrou
                 all_topics.push(t.clone())
             }
         }
-        members.push(MemberSubscription { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), topics: s.topics.clone() })
+        members.push(member_subscription(g.chosen, m.member_id, m.group_instance_id, s))
     }
     Kafka.refresh_metadata(all_topics)?
     let counts: Vec<TopicPartitionCount> = []
@@ -947,7 +1078,7 @@ priv fn GroupConsumer.assign(mut g: GroupConsumer, join: kafka.protocol.JoinGrou
         }
     }
     let out: Vec<kafka.protocol.SyncGroupAssignment> = []
-    for a in range_assign(members, counts) {
+    for a in assign(g.chosen, members, counts) {
         let bytes = kafka.protocol.encode_assignment(kafka.protocol.Assignment { partitions: a.partitions.clone() })
         out.push(kafka.protocol.SyncGroupAssignment { member_id: a.member_id.clone(), assignment: bytes })
     }
@@ -964,8 +1095,14 @@ priv fn GroupConsumer.take_assignment(mut g: GroupConsumer, assignment: kafka.pr
     if assignment.partitions.is_empty() {
         return
     }
+    g.start_partitions(assignment.partitions)?
+}
+
+/// Assigns `partitions` to the consumer, each at the group's committed offset or else per the reset
+/// policy.
+priv fn GroupConsumer.start_partitions(mut g: GroupConsumer, partitions: [kafka.protocol.TopicPartitions]) needs { Kafka } fails { ClientError } {
     let fetch: Vec<kafka.protocol.OffsetFetchTopic> = []
-    for tp in assignment.partitions {
+    for tp in partitions {
         fetch.push(kafka.protocol.OffsetFetchTopic { topic: tp.topic.clone(), partitions: tp.partitions.clone() })
     }
     let committed = g.fetch_committed(fetch)?
@@ -973,14 +1110,12 @@ priv fn GroupConsumer.take_assignment(mut g: GroupConsumer, assignment: kafka.pr
         .Latest => .Latest
         .Earliest | .Fail => .Earliest
     }
-    for tp in assignment.partitions {
-        let parts: Vec<i32> = []
+    for tp in partitions {
         for p in tp.partitions {
             let offset = committed_in(committed, tp.topic, p)
             let start: StartFrom = if offset >= 0 { .Offset { offset } } else { reset }
             let one: Vec<i32> = [p]
             g.consumer.assign(tp.topic, .Some(one), start)?
-            parts.push(p)
         }
     }
 }
@@ -1070,4 +1205,21 @@ pub fn committed_offset(group_id: str, topic: str, partition: i32) -> i64 needs 
         fail ClientError.Broker { context: "fetch committed offsets of $group_id", error, message: .None }
     }
     committed_in(r, topic, partition)
+}
+
+/// What this member sends for `assignor` in JoinGroup: its topics, rack, and generation; with
+/// cooperative rebalancing the partitions it owns (an eager member has given them up); and the
+/// assignor's user data, as the Java assignors write it.
+priv fn GroupConsumer.subscription_for(g: GroupConsumer, assignor: Assignor) -> kafka.protocol.Subscription {
+    let lost = g.live.member.was_lost()
+    let generation = if lost { -1 } else { g.assigned_generation }
+    let owned = if g.group.rebalancing.is_cooperative() && !lost { group_partitions(g.owned()) } else { Vec.new() }
+    let rack: Option<str> = if g.consumer.config.rack.is_empty() { .None } else { .Some(g.consumer.config.rack.clone()) }
+    let user_data: Option<Vec<u8>> = match assignor {
+        .Range | .RoundRobin => .None
+        // Java's StickyAssignor sends nothing until its first assignment, then that assignment.
+        .Sticky => if g.assigned_generation < 0 { .None } else { .Some(kafka.protocol.encode_sticky_user_data(group_partitions(g.owned()), g.assigned_generation)) }
+        .CooperativeSticky => .Some(kafka.protocol.encode_cooperative_user_data(g.assigned_generation))
+    }
+    kafka.protocol.Subscription { topics: g.subscribed.clone(), user_data, owned_partitions: owned, generation_id: generation, rack_id: rack }
 }

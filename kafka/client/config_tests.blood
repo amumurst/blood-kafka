@@ -78,11 +78,17 @@ test "config: a producer whose ack timeout isn't shorter than the request timeou
     }
 }
 
-test "config: a group consumer refuses an empty group id, no topics and contradictory timings" {
+test "config: a group consumer refuses an empty group id, no topics, a bad assignor list and contradictory timings" {
     let empty = try GroupConsumer.new(GroupConfig { group_id: "", topics: ["t"] })
     assert closed_reason(empty) == "GroupConfig.group_id must not be empty."
     let no_topics = try GroupConsumer.new(GroupConfig { group_id: "g", topics: [] })
-    assert closed_reason(no_topics) == "GroupConfig.topics must name at least one topic."
+    assert closed_reason(no_topics) == "GroupConfig.topics must name at least one topic, or GroupConfig.pattern be set."
+    let both = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], pattern: .Some(.Prefix { prefix: "t" }) })
+    assert closed_reason(both) == "Set GroupConfig.topics or GroupConfig.pattern, not both."
+    let none = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], rebalancing: .Eager { assignors: [] } })
+    assert closed_reason(none) == "Rebalancing.Eager must offer at least one assignor."
+    let twice = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], rebalancing: .Eager { assignors: [.Sticky, .Range, .Sticky] } })
+    assert closed_reason(twice) == "Rebalancing.Eager offers sticky twice."
     let static_empty = try GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "" }, topics: ["t"] })
     assert closed_reason(static_empty) == "The static member's instance_id must not be empty."
     let slow = try GroupConsumer.new(GroupConfig { group_id: "g", heartbeat_interval: std.time.seconds(45), topics: ["t"] })
