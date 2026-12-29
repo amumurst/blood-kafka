@@ -11,7 +11,7 @@ Package {
     ]
     grants: [
         Grant { via: ["kafka", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["kafka", "tls.io", "tls"], caps: [.Fs] }
+        Grant { via: ["kafka", "tls"], caps: [.Fs] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

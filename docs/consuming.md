@@ -23,7 +23,7 @@ pub fn work(mut g: kafka.GroupConsumer, want: u64) -> Summary needs { kafka.Kafk
             summary.assigned = r.assigned.clone()        // also r.revoked, and r.lost if they were taken away
         }
         let failed_at = for i in 0..lease.len() {
-            let value = examples.text(lease.records[i].value.clone())
+            let value = examples.text(lease.records()[i].value.clone())
             if value.starts_with("slow") {
                 let alive = try lease.keep_alive()       // heartbeat during long work
                 if alive is .Ok(.Rebalancing) { break Option<u64>.Some(i) }   // finish up: hand back the rest

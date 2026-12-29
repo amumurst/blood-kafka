@@ -70,7 +70,7 @@ lease marked done:
 pub fn sort_out(lease: kafka.Lease, mut handled: Vec<Order>) -> Vec<kafka.ProducerRecord> {
     let dead: Vec<kafka.ProducerRecord> = []
     for i in 0..lease.len() {
-        match orders().decode(lease.records[i]) {
+        match orders().decode(lease.records()[i]) {
             .Ok(r) => if r.value is .Some(json) { handled.push(json.value) }   // .None: a tombstone
             .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // headers say where it came from, and why
         }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compile-fail tests. Each folder holds code that must not compile, one `pub fn` per case, and the
 # refusal `blood check` must give for it:
-#   sealed/   writes fields that `kafka` seals                 -> sealed_field_write
+#   sealed/   reads or writes fields that `kafka` seals        -> sealed_field_write or sealed_field_read
 #   refined/  writes counts that `kafka` refines to be positive -> contract_violation_static
 #   hidden/   uses items `kafka` keeps private                   -> unbound_name
 #   methods/  calls methods `kafka` keeps private                -> dot_call
@@ -25,8 +25,8 @@ run_case() {
     shift 2
     work=$(mktemp -d)
     members='"kafka"'
-    # `kafka` reaches `tls` through `tls.io`, and `schedule` through `http`.
-    grants='Grant { via: ["tls.io", "tls"], caps: [.Fs] }, Grant { via: ["http", "schedule"], caps: [.Clock] }'
+    # `kafka` reaches `schedule` through `http`.
+    grants='Grant { via: ["http", "schedule"], caps: [.Clock] }'
     cp -R "$root/kafka" "$work/kafka"
     for dir in "$@"; do
         cp -R "$root/$dir" "$work/$dir"
@@ -61,7 +61,7 @@ WS
     fi
     echo "compile-fail: all $expected $name cases refused with $code"
 }
-run_case sealed sealed_field_write || fail=1
+run_case sealed 'sealed_field_[a-z]*' || fail=1
 run_case refined contract_violation_static || fail=1
 run_case hidden unbound_name || fail=1
 run_case methods dot_call || fail=1

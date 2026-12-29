@@ -5,7 +5,7 @@ namespace examples.docs.connecting
 @derive(std.Json)
 struct Order { id: i64, item: str }
 
-priv fn main() fails { kafka.ClientError } {
+pub fn main() fails { kafka.ClientError } {
     provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
         publish(Order { id: 1, item: "lamp" })?
     }
@@ -28,7 +28,7 @@ priv fn mirror(move source: kafka.ClientConfig, target: kafka.ClientConfig, runn
             let lease = g.poll()?
             let copies: Vec<kafka.ProducerRecord> = []
             for i in 0..lease.len() {
-                let r = lease.records[i]
+                let r = lease.records()[i]
                 copies.push(kafka.ProducerRecord { topic: r.topic.clone(), key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
             }
             let done = lease.done()

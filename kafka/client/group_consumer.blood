@@ -672,6 +672,11 @@ pub fn GroupConsumer.close(move g: GroupConsumer) -> Option<ClientError> needs {
     }
 }
 
+/// The records lent, in offset order per partition, borrowed from the consumer: read them, don't keep them.
+pub fn Lease.records(l: Lease) -> view Vec<ConsumerRecord> from { l } {
+    l.records
+}
+
 /// The number of records lent.
 pub fn Lease.len(l: Lease) -> u64 {
     l.records.len()

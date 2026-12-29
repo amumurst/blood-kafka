@@ -50,7 +50,7 @@ pub fn enrich_orders(want: u64) -> u64 needs { kafka.Kafka } fails { kafka.Clien
 fn enrich(lease: kafka.Lease) -> Vec<kafka.ProducerRecord> {
     let out: Vec<kafka.ProducerRecord> = []
     for i in 0..lease.len() {
-        let r = lease.records[i]
+        let r = lease.records()[i]
         let value = std.text.upper(examples.text(r.value))
         out.push(kafka.ProducerRecord { topic: "orders.enriched", key: r.key.clone(), value: .Some(std.bytes.of_str(value)) })
     }

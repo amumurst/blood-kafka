@@ -142,7 +142,7 @@ test "end to end: a producer on the old schema, a group consumer on the new one,
             let seen: Vec<str> = []
             let decoded = try {
                 for i in 0..l.len() {
-                    match decode(orders, l.records[i])? {
+                    match decode(orders, l.records()[i])? {
                         .Ok(r) => {
                             let key = r.key ?? "-"
                             match r.value {
