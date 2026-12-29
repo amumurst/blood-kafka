@@ -1,0 +1,292 @@
+/// ACLs: DescribeAcls (key 29), CreateAcls (key 30) and DeleteAcls (key 31), v1 to v3 each. Resource
+/// types, pattern types, operations and permissions are the wire's codes here; `kafka.AclBinding` and
+/// `kafka.AclFilter` are the typed side. Each message has the client's encoder and decoder and, for the
+/// memory broker, the broker's.
+namespace kafka.protocol
+
+/// One ACL: a pattern of resources, and who may (or may not) do what to them from where.
+pub struct AclBindingData {
+    pub resource_type: i8
+    pub resource_name: str
+    pub pattern_type: i8
+    pub principal: str
+    pub host: str
+    pub operation: i8
+    pub permission: i8
+}
+
+/// Which ACLs to describe or delete. A null string matches any value; the codes for "any" match any.
+pub struct AclFilterData {
+    pub resource_type: i8
+    pub resource_name: Option<str>
+    pub pattern_type: i8
+    pub principal: Option<str>
+    pub host: Option<str>
+    pub operation: i8
+    pub permission: i8
+}
+
+priv fn write_acl_filter(mut e: kafka.wire.Encoder, f: AclFilterData) {
+    e.i8(f.resource_type)
+    e.opt_str(f.resource_name)
+    e.i8(f.pattern_type)
+    e.opt_str(f.principal)
+    e.opt_str(f.host)
+    e.i8(f.operation)
+    e.i8(f.permission)
+}
+
+priv fn read_acl_filter(mut d: kafka.wire.Decoder) -> AclFilterData fails { kafka.wire.Error } {
+    let resource_type = d.i8()?
+    let resource_name = d.opt_str()?
+    let pattern_type = d.i8()?
+    let principal = d.opt_str()?
+    let host = d.opt_str()?
+    let operation = d.i8()?
+    let permission = d.i8()?
+    AclFilterData { resource_type, resource_name, pattern_type, principal, host, operation, permission }
+}
+
+priv fn write_acl_binding(mut e: kafka.wire.Encoder, b: AclBindingData) {
+    e.i8(b.resource_type)
+    e.str(b.resource_name)
+    e.i8(b.pattern_type)
+    e.str(b.principal)
+    e.str(b.host)
+    e.i8(b.operation)
+    e.i8(b.permission)
+}
+
+priv fn read_acl_binding(mut d: kafka.wire.Decoder) -> AclBindingData fails { kafka.wire.Error } {
+    let resource_type = d.i8()?
+    let resource_name = d.str()?
+    let pattern_type = d.i8()?
+    let principal = d.str()?
+    let host = d.str()?
+    let operation = d.i8()?
+    let permission = d.i8()?
+    AclBindingData { resource_type, resource_name, pattern_type, principal, host, operation, permission }
+}
+
+/// An error and its message, one per ACL created or per filter of a delete.
+pub struct AclResult {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+}
+
+// ---------------------------------------------------------------- DescribeAcls
+
+pub struct DescribeAclsResponse {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+    /// The matching ACLs, those of one resource pattern next to each other.
+    pub acls: Vec<AclBindingData>
+}
+
+pub fn encode_describe_acls_request(h: Header<DescribeAclsApi>, f: AclFilterData) -> Vec<u8> {
+    let e = begin_request(h)
+    write_acl_filter(mut e, f)
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_describe_acls_response(mut d: kafka.wire.Decoder, v: Version<DescribeAclsApi>) -> DescribeAclsResponse fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let error = read_error(mut d)?
+    let error_message = d.opt_str()?
+    let acls: Vec<AclBindingData> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let resource_type = d.i8()?
+        let resource_name = d.str()?
+        let pattern_type = d.i8()?
+        for _ in 0..(d.count()? ?? 0) {
+            let principal = d.str()?
+            let host = d.str()?
+            let operation = d.i8()?
+            let permission = d.i8()?
+            d.tags()?
+            acls.push(AclBindingData { resource_type, resource_name: resource_name.clone(), pattern_type, principal, host, operation, permission })
+        }
+        d.tags()?
+    }
+    d.tags()?
+    DescribeAclsResponse { error, error_message, acls }
+}
+
+pub fn decode_describe_acls_request(mut d: kafka.wire.Decoder, v: Version<DescribeAclsApi>) -> AclFilterData fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let f = read_acl_filter(mut d)?
+    d.tags()?
+    f
+}
+
+/// Neighbouring ACLs of the same resource pattern go out as one resource.
+pub fn encode_describe_acls_response(v: Version<DescribeAclsApi>, correlation_id: i32, r: DescribeAclsResponse) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    write_error(mut e, r.error)
+    e.opt_str(r.error_message)
+    let starts: Vec<u64> = []
+    for i in 0..r.acls.len() {
+        if i == 0 || !same_resource(r.acls[i - 1], r.acls[i]) {
+            starts.push(i)
+        }
+    }
+    e.count(starts.len())
+    for k in 0..starts.len() {
+        let first = starts[k]
+        let end = if k + 1 < starts.len() { starts[k + 1] } else { r.acls.len() }
+        let a = r.acls[first]
+        e.i8(a.resource_type)
+        e.str(a.resource_name)
+        e.i8(a.pattern_type)
+        e.count(end - first)
+        for i in first..end {
+            let b = r.acls[i]
+            e.str(b.principal)
+            e.str(b.host)
+            e.i8(b.operation)
+            e.i8(b.permission)
+            e.tags()
+        }
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+priv fn same_resource(a: AclBindingData, b: AclBindingData) -> bool {
+    a.resource_type == b.resource_type && a.resource_name == b.resource_name && a.pattern_type == b.pattern_type
+}
+
+// ---------------------------------------------------------------- CreateAcls
+
+pub fn encode_create_acls_request(h: Header<CreateAclsApi>, acls: [AclBindingData]) -> Vec<u8> {
+    let e = begin_request(h)
+    e.count(acls.len())
+    for a in acls {
+        write_acl_binding(mut e, a)
+        e.tags()
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_create_acls_response(mut d: kafka.wire.Decoder, v: Version<CreateAclsApi>) -> Vec<AclResult> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<AclResult> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let error = read_error(mut d)?
+        let error_message = d.opt_str()?
+        d.tags()?
+        out.push(AclResult { error, error_message })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_create_acls_request(mut d: kafka.wire.Decoder, v: Version<CreateAclsApi>) -> Vec<AclBindingData> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let out: Vec<AclBindingData> = []
+    for _ in 0..(d.count()? ?? 0) {
+        out.push(read_acl_binding(mut d)?)
+        d.tags()?
+    }
+    d.tags()?
+    out
+}
+
+pub fn encode_create_acls_response(v: Version<CreateAclsApi>, correlation_id: i32, results: [AclResult]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        write_error(mut e, r.error)
+        e.opt_str(r.error_message)
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- DeleteAcls
+
+/// An ACL a delete filter matched, with its own error.
+pub struct DeletedAcl {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+    pub acl: AclBindingData
+}
+
+/// What one delete filter did.
+pub struct DeleteAclsResult {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+    pub matching: Vec<DeletedAcl>
+}
+
+pub fn encode_delete_acls_request(h: Header<DeleteAclsApi>, filters: [AclFilterData]) -> Vec<u8> {
+    let e = begin_request(h)
+    e.count(filters.len())
+    for f in filters {
+        write_acl_filter(mut e, f)
+        e.tags()
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_delete_acls_response(mut d: kafka.wire.Decoder, v: Version<DeleteAclsApi>) -> Vec<DeleteAclsResult> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<DeleteAclsResult> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let error = read_error(mut d)?
+        let error_message = d.opt_str()?
+        let matching: Vec<DeletedAcl> = []
+        for _ in 0..(d.count()? ?? 0) {
+            let merror = read_error(mut d)?
+            let mmessage = d.opt_str()?
+            let acl = read_acl_binding(mut d)?
+            d.tags()?
+            matching.push(DeletedAcl { error: merror, error_message: mmessage, acl })
+        }
+        d.tags()?
+        out.push(DeleteAclsResult { error, error_message, matching })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_delete_acls_request(mut d: kafka.wire.Decoder, v: Version<DeleteAclsApi>) -> Vec<AclFilterData> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let out: Vec<AclFilterData> = []
+    for _ in 0..(d.count()? ?? 0) {
+        out.push(read_acl_filter(mut d)?)
+        d.tags()?
+    }
+    d.tags()?
+    out
+}
+
+pub fn encode_delete_acls_response(v: Version<DeleteAclsApi>, correlation_id: i32, results: [DeleteAclsResult]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        write_error(mut e, r.error)
+        e.opt_str(r.error_message)
+        e.count(r.matching.len())
+        for m in r.matching {
+            write_error(mut e, m.error)
+            e.opt_str(m.error_message)
+            write_acl_binding(mut e, m.acl)
+            e.tags()
+        }
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}

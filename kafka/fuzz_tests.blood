@@ -53,6 +53,36 @@ fn decode_messages(bytes: [u8]) -> bool {
     for n in DELETE_TOPICS.min..=DELETE_TOPICS.max {
         let _ = try decode_delete_topics_response(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
+    for n in DESCRIBE_GROUPS.min..=DESCRIBE_GROUPS.max {
+        let _ = try decode_describe_groups_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LIST_GROUPS.min..=LIST_GROUPS.max {
+        let _ = try decode_list_groups_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DESCRIBE_ACLS.min..=DESCRIBE_ACLS.max {
+        let _ = try decode_describe_acls_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in CREATE_ACLS.min..=CREATE_ACLS.max {
+        let _ = try decode_create_acls_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_ACLS.min..=DELETE_ACLS.max {
+        let _ = try decode_delete_acls_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DESCRIBE_CONFIGS.min..=DESCRIBE_CONFIGS.max {
+        let _ = try decode_describe_configs_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in CREATE_PARTITIONS.min..=CREATE_PARTITIONS.max {
+        let _ = try decode_create_partitions_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_GROUPS.min..=DELETE_GROUPS.max {
+        let _ = try decode_delete_groups_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in INCREMENTAL_ALTER_CONFIGS.min..=INCREMENTAL_ALTER_CONFIGS.max {
+        let _ = try decode_incremental_alter_configs_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_DELETE.min..=OFFSET_DELETE.max {
+        let _ = try decode_offset_delete_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
     for n in INIT_PRODUCER_ID.min..=INIT_PRODUCER_ID.max {
         let _ = try decode_init_producer_id_response(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
@@ -134,6 +164,36 @@ fn decode_messages(bytes: [u8]) -> bool {
     }
     for n in DELETE_TOPICS.min..=DELETE_TOPICS.max {
         let _ = try decode_delete_topics_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DESCRIBE_GROUPS.min..=DESCRIBE_GROUPS.max {
+        let _ = try decode_describe_groups_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LIST_GROUPS.min..=LIST_GROUPS.max {
+        let _ = try decode_list_groups_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DESCRIBE_ACLS.min..=DESCRIBE_ACLS.max {
+        let _ = try decode_describe_acls_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in CREATE_ACLS.min..=CREATE_ACLS.max {
+        let _ = try decode_create_acls_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_ACLS.min..=DELETE_ACLS.max {
+        let _ = try decode_delete_acls_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DESCRIBE_CONFIGS.min..=DESCRIBE_CONFIGS.max {
+        let _ = try decode_describe_configs_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in CREATE_PARTITIONS.min..=CREATE_PARTITIONS.max {
+        let _ = try decode_create_partitions_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_GROUPS.min..=DELETE_GROUPS.max {
+        let _ = try decode_delete_groups_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in INCREMENTAL_ALTER_CONFIGS.min..=INCREMENTAL_ALTER_CONFIGS.max {
+        let _ = try decode_incremental_alter_configs_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in OFFSET_DELETE.min..=OFFSET_DELETE.max {
+        let _ = try decode_offset_delete_request(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
     true
 }

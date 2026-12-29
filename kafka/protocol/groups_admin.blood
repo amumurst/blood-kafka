@@ -1,0 +1,351 @@
+/// Consumer group administration: ListGroups (key 16) v2 to v4, DescribeGroups (key 15) v2 to v5,
+/// DeleteGroups (key 42) v1 to v2 and OffsetDelete (key 47) v0. Each message has the client's encoder
+/// and decoder and, for the memory broker, the broker's.
+namespace kafka.protocol
+
+/// OffsetDelete (Kafka 2.4), which a broker that doesn't offer it can't take at all.
+pub const OFFSET_DELETE_FEATURE: Feature<OffsetDeleteApi> = Feature { from: 0, name: "deleting a group's committed offsets (OffsetDelete, Kafka 2.4)" }
+
+/// ListGroups with a state filter (Kafka 2.6).
+pub const LIST_GROUPS_STATES: Feature<ListGroupsApi> = Feature { from: 4, name: "listing groups by state" }
+
+/// What DescribeGroups v3 and newer say when authorized operations weren't asked for.
+pub const AUTHORIZED_OPERATIONS_UNKNOWN: i32 = std.i32.MIN
+
+// ---------------------------------------------------------------- ListGroups
+
+pub struct ListGroupsRequest {
+    /// Only groups in these states (from v4 on); empty for all.
+    pub states: Vec<str> = []
+}
+
+pub struct ListedGroup {
+    pub group_id: str
+    pub protocol_type: str
+    /// From v4 on; empty before.
+    pub state: str = ""
+}
+
+pub struct ListGroupsResponse {
+    pub error: Option<ErrorCode>
+    pub groups: Vec<ListedGroup>
+}
+
+pub fn encode_list_groups_request(h: Header<ListGroupsApi>, r: ListGroupsRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    if v >= 4 {
+        e.count(r.states.len())
+        for s in r.states {
+            e.str(s)
+        }
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_list_groups_response(mut d: kafka.wire.Decoder, v: Version<ListGroupsApi>) -> ListGroupsResponse fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let error = read_error(mut d)?
+    let groups: Vec<ListedGroup> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let group_id = d.str()?
+        let protocol_type = d.str()?
+        let state = if v.number >= 4 { d.str()? } else { "" }
+        d.tags()?
+        groups.push(ListedGroup { group_id, protocol_type, state })
+    }
+    d.tags()?
+    ListGroupsResponse { error, groups }
+}
+
+pub fn decode_list_groups_request(mut d: kafka.wire.Decoder, v: Version<ListGroupsApi>) -> ListGroupsRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let states: Vec<str> = []
+    if v.number >= 4 {
+        for _ in 0..(d.count()? ?? 0) {
+            states.push(d.str()?)
+        }
+    }
+    d.tags()?
+    ListGroupsRequest { states }
+}
+
+pub fn encode_list_groups_response(v: Version<ListGroupsApi>, correlation_id: i32, r: ListGroupsResponse) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    write_error(mut e, r.error)
+    e.count(r.groups.len())
+    for g in r.groups {
+        e.str(g.group_id)
+        e.str(g.protocol_type)
+        if v.number >= 4 {
+            e.str(g.state)
+        }
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- DescribeGroups
+
+pub struct DescribeGroupsRequest {
+    pub groups: Vec<str>
+    /// Sent from v3 on.
+    pub include_authorized_operations: bool = false
+}
+
+pub struct DescribedMember {
+    pub member_id: str
+    /// From v4 on.
+    pub group_instance_id: Option<str> = .None
+    pub client_id: str
+    pub client_host: str
+    /// The member's protocol metadata (a consumer's subscription).
+    pub metadata: Vec<u8>
+    /// The member's assignment (a consumer's partitions).
+    pub assignment: Vec<u8>
+}
+
+pub struct DescribedGroup {
+    pub error: Option<ErrorCode>
+    pub group_id: str
+    pub state: str
+    pub protocol_type: str
+    /// The protocol the group agreed on: for consumers, the assignor's name.
+    pub protocol: str
+    pub members: Vec<DescribedMember>
+    /// From v3 on.
+    pub authorized_operations: i32 = AUTHORIZED_OPERATIONS_UNKNOWN
+}
+
+pub fn encode_describe_groups_request(h: Header<DescribeGroupsApi>, r: DescribeGroupsRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.count(r.groups.len())
+    for g in r.groups {
+        e.str(g)
+    }
+    if v >= 3 {
+        e.bool(r.include_authorized_operations)
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_describe_groups_response(mut d: kafka.wire.Decoder, v: Version<DescribeGroupsApi>) -> Vec<DescribedGroup> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<DescribedGroup> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let error = read_error(mut d)?
+        let group_id = d.str()?
+        let state = d.str()?
+        let protocol_type = d.str()?
+        let protocol = d.str()?
+        let members: Vec<DescribedMember> = []
+        for _ in 0..(d.count()? ?? 0) {
+            let member_id = d.str()?
+            let group_instance_id: Option<str> = if v.number >= 4 { d.opt_str()? } else { .None }
+            let client_id = d.str()?
+            let client_host = d.str()?
+            let metadata = d.blob()?
+            let assignment = d.blob()?
+            d.tags()?
+            members.push(DescribedMember { member_id, group_instance_id, client_id, client_host, metadata, assignment })
+        }
+        let authorized_operations = if v.number >= 3 { d.i32()? } else { AUTHORIZED_OPERATIONS_UNKNOWN }
+        d.tags()?
+        out.push(DescribedGroup { error, group_id, state, protocol_type, protocol, members, authorized_operations })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_describe_groups_request(mut d: kafka.wire.Decoder, v: Version<DescribeGroupsApi>) -> DescribeGroupsRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let groups: Vec<str> = []
+    for _ in 0..(d.count()? ?? 0) {
+        groups.push(d.str()?)
+    }
+    let include_authorized_operations = if v.number >= 3 { d.bool()? } else { false }
+    d.tags()?
+    DescribeGroupsRequest { groups, include_authorized_operations }
+}
+
+pub fn encode_describe_groups_response(v: Version<DescribeGroupsApi>, correlation_id: i32, groups: [DescribedGroup]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(groups.len())
+    for g in groups {
+        write_error(mut e, g.error)
+        e.str(g.group_id)
+        e.str(g.state)
+        e.str(g.protocol_type)
+        e.str(g.protocol)
+        e.count(g.members.len())
+        for m in g.members {
+            e.str(m.member_id)
+            if v.number >= 4 {
+                e.opt_str(m.group_instance_id)
+            }
+            e.str(m.client_id)
+            e.str(m.client_host)
+            e.blob(m.metadata)
+            e.blob(m.assignment)
+            e.tags()
+        }
+        if v.number >= 3 {
+            e.i32(g.authorized_operations)
+        }
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- DeleteGroups
+
+pub struct DeletedGroup {
+    pub group_id: str
+    pub error: Option<ErrorCode>
+}
+
+pub fn encode_delete_groups_request(h: Header<DeleteGroupsApi>, groups: [str]) -> Vec<u8> {
+    let e = begin_request(h)
+    e.count(groups.len())
+    for g in groups {
+        e.str(g)
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_delete_groups_response(mut d: kafka.wire.Decoder, v: Version<DeleteGroupsApi>) -> Vec<DeletedGroup> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<DeletedGroup> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let group_id = d.str()?
+        let error = read_error(mut d)?
+        d.tags()?
+        out.push(DeletedGroup { group_id, error })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_delete_groups_request(mut d: kafka.wire.Decoder, v: Version<DeleteGroupsApi>) -> Vec<str> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let groups: Vec<str> = []
+    for _ in 0..(d.count()? ?? 0) {
+        groups.push(d.str()?)
+    }
+    d.tags()?
+    groups
+}
+
+pub fn encode_delete_groups_response(v: Version<DeleteGroupsApi>, correlation_id: i32, results: [DeletedGroup]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        e.str(r.group_id)
+        write_error(mut e, r.error)
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- OffsetDelete
+
+pub struct OffsetDeleteRequest {
+    pub group_id: str
+    pub topics: Vec<OffsetFetchTopic>
+}
+
+pub struct OffsetDeleteResponse {
+    /// The group's error (an unknown group, one still subscribed to everything asked for).
+    pub error: Option<ErrorCode>
+    /// One per partition, in the order they came back.
+    pub partitions: Vec<PartitionError>
+}
+
+pub fn encode_offset_delete_request(h: Header<OffsetDeleteApi>, r: OffsetDeleteRequest) -> Vec<u8> {
+    let e = begin_request(h)
+    e.str(r.group_id)
+    e.count(r.topics.len())
+    for t in r.topics {
+        e.str(t.topic)
+        e.count(t.partitions.len())
+        for p in t.partitions {
+            e.i32(p)
+        }
+    }
+    finish_request(move e)
+}
+
+pub fn decode_offset_delete_response(mut d: kafka.wire.Decoder, v: Version<OffsetDeleteApi>) -> OffsetDeleteResponse fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let error = read_error(mut d)?
+    let _throttle_time_ms = d.i32()?
+    let partitions: Vec<PartitionError> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let topic = d.str()?
+        for _ in 0..(d.count()? ?? 0) {
+            let partition = d.i32()?
+            let perror = read_error(mut d)?
+            partitions.push(PartitionError { topic: topic.clone(), partition, error: perror })
+        }
+    }
+    OffsetDeleteResponse { error, partitions }
+}
+
+pub fn decode_offset_delete_request(mut d: kafka.wire.Decoder, v: Version<OffsetDeleteApi>) -> OffsetDeleteRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let group_id = d.str()?
+    let topics: Vec<OffsetFetchTopic> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let topic = d.str()?
+        let partitions: Vec<i32> = []
+        for _ in 0..(d.count()? ?? 0) {
+            partitions.push(d.i32()?)
+        }
+        topics.push(OffsetFetchTopic { topic, partitions })
+    }
+    OffsetDeleteRequest { group_id, topics }
+}
+
+/// Partitions of one topic go out together, topics in the order they first appear.
+pub fn encode_offset_delete_response(v: Version<OffsetDeleteApi>, correlation_id: i32, r: OffsetDeleteResponse) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    write_error(mut e, r.error)
+    e.i32(0)
+    let topics: Vec<str> = []
+    for p in r.partitions {
+        if !topics.contains(p.topic) {
+            topics.push(p.topic.clone())
+        }
+    }
+    e.count(topics.len())
+    for t in topics {
+        e.str(t)
+        let n: u64 = 0
+        for p in r.partitions {
+            if p.topic == t {
+                n += 1
+            }
+        }
+        e.count(n)
+        for p in r.partitions {
+            if p.topic == t {
+                e.i32(p.partition)
+                write_error(mut e, p.error)
+            }
+        }
+    }
+    finish_response(move e)
+}

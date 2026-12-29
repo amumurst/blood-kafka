@@ -1,0 +1,395 @@
+/// Configs and partitions: DescribeConfigs (key 32) v2 to v4, IncrementalAlterConfigs (key 44) v0 to v1
+/// and CreatePartitions (key 37) v1 to v3. Each message has the client's encoder and decoder and, for
+/// the memory broker, the broker's.
+namespace kafka.protocol
+
+/// The resource types configs belong to, as the wire writes them.
+pub const CONFIG_RESOURCE_TOPIC: i8 = 2
+pub const CONFIG_RESOURCE_BROKER: i8 = 4
+
+/// IncrementalAlterConfigs (Kafka 2.3), which a broker that doesn't offer it can't take at all.
+pub const INCREMENTAL_ALTER_CONFIGS_FEATURE: Feature<IncrementalAlterConfigsApi> = Feature { from: 0, name: "altering configs (IncrementalAlterConfigs, Kafka 2.3)" }
+
+// ---------------------------------------------------------------- DescribeConfigs
+
+/// One resource to describe.
+pub struct DescribeConfigsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    /// The configs to describe; `.None` for all of them.
+    pub keys: Option<Vec<str>> = .None
+}
+
+pub struct DescribeConfigsRequest {
+    pub resources: Vec<DescribeConfigsResource>
+    pub include_synonyms: bool = false
+    /// Sent from v3 on.
+    pub include_documentation: bool = false
+}
+
+/// A synonym of a config: the same setting at another level (a broker default, a static setting).
+pub struct ConfigSynonymData {
+    pub name: str
+    pub value: Option<str>
+    pub source: i8
+}
+
+/// One config of a described resource.
+pub struct DescribedConfig {
+    pub name: str
+    /// Null for a sensitive config.
+    pub value: Option<str>
+    pub read_only: bool
+    pub source: i8
+    pub sensitive: bool
+    pub synonyms: Vec<ConfigSynonymData> = []
+    /// From v3 on; 0 (unknown) before.
+    pub config_type: i8 = 0
+    /// From v3 on.
+    pub documentation: Option<str> = .None
+}
+
+pub struct DescribeConfigsResult {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+    pub resource_type: i8
+    pub resource_name: str
+    pub configs: Vec<DescribedConfig>
+}
+
+pub fn encode_describe_configs_request(h: Header<DescribeConfigsApi>, r: DescribeConfigsRequest) -> Vec<u8> {
+    let v = h.version.number
+    let e = begin_request(h)
+    e.count(r.resources.len())
+    for res in r.resources {
+        e.i8(res.resource_type)
+        e.str(res.resource_name)
+        match res.keys {
+            .Some(keys) => {
+                e.count(keys.len())
+                for k in keys {
+                    e.str(k)
+                }
+            }
+            .None => e.null_count()
+        }
+        e.tags()
+    }
+    e.bool(r.include_synonyms)
+    if v >= 3 {
+        e.bool(r.include_documentation)
+    }
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_describe_configs_response(mut d: kafka.wire.Decoder, v: Version<DescribeConfigsApi>) -> Vec<DescribeConfigsResult> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<DescribeConfigsResult> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let error = read_error(mut d)?
+        let error_message = d.opt_str()?
+        let resource_type = d.i8()?
+        let resource_name = d.str()?
+        let configs: Vec<DescribedConfig> = []
+        for _ in 0..(d.count()? ?? 0) {
+            let name = d.str()?
+            let value = d.opt_str()?
+            let read_only = d.bool()?
+            let source = d.i8()?
+            let sensitive = d.bool()?
+            let synonyms: Vec<ConfigSynonymData> = []
+            for _ in 0..(d.count()? ?? 0) {
+                let sname = d.str()?
+                let svalue = d.opt_str()?
+                let ssource = d.i8()?
+                d.tags()?
+                synonyms.push(ConfigSynonymData { name: sname, value: svalue, source: ssource })
+            }
+            let config_type: i8 = if v.number >= 3 { d.i8()? } else { 0 }
+            let documentation: Option<str> = if v.number >= 3 { d.opt_str()? } else { .None }
+            d.tags()?
+            configs.push(DescribedConfig { name, value, read_only, source, sensitive, synonyms, config_type, documentation })
+        }
+        d.tags()?
+        out.push(DescribeConfigsResult { error, error_message, resource_type, resource_name, configs })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_describe_configs_request(mut d: kafka.wire.Decoder, v: Version<DescribeConfigsApi>) -> DescribeConfigsRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let resources: Vec<DescribeConfigsResource> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let resource_type = d.i8()?
+        let resource_name = d.str()?
+        let keys: Option<Vec<str>> = match d.count()? {
+            .Some(n) => {
+                let ks: Vec<str> = []
+                for _ in 0..n {
+                    ks.push(d.str()?)
+                }
+                .Some(ks)
+            }
+            .None => .None
+        }
+        d.tags()?
+        resources.push(DescribeConfigsResource { resource_type, resource_name, keys })
+    }
+    let include_synonyms = d.bool()?
+    let include_documentation = if v.number >= 3 { d.bool()? } else { false }
+    d.tags()?
+    DescribeConfigsRequest { resources, include_synonyms, include_documentation }
+}
+
+/// The config type and documentation go out from v3 on.
+pub fn encode_describe_configs_response(v: Version<DescribeConfigsApi>, correlation_id: i32, results: [DescribeConfigsResult]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        write_error(mut e, r.error)
+        e.opt_str(r.error_message)
+        e.i8(r.resource_type)
+        e.str(r.resource_name)
+        e.count(r.configs.len())
+        for c in r.configs {
+            e.str(c.name)
+            e.opt_str(c.value)
+            e.bool(c.read_only)
+            e.i8(c.source)
+            e.bool(c.sensitive)
+            e.count(c.synonyms.len())
+            for s in c.synonyms {
+                e.str(s.name)
+                e.opt_str(s.value)
+                e.i8(s.source)
+                e.tags()
+            }
+            if v.number >= 3 {
+                e.i8(c.config_type)
+                e.opt_str(c.documentation)
+            }
+            e.tags()
+        }
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- IncrementalAlterConfigs
+
+/// The operations of IncrementalAlterConfigs.
+pub const CONFIG_OP_SET: i8 = 0
+pub const CONFIG_OP_DELETE: i8 = 1
+pub const CONFIG_OP_APPEND: i8 = 2
+pub const CONFIG_OP_SUBTRACT: i8 = 3
+
+pub struct AlterableConfig {
+    pub name: str
+    pub op: i8
+    /// Null for a delete.
+    pub value: Option<str>
+}
+
+pub struct AlterConfigsResource {
+    pub resource_type: i8
+    pub resource_name: str
+    pub configs: Vec<AlterableConfig>
+}
+
+pub struct IncrementalAlterConfigsRequest {
+    pub resources: Vec<AlterConfigsResource>
+    pub validate_only: bool = false
+}
+
+pub struct AlterConfigsResult {
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+    pub resource_type: i8
+    pub resource_name: str
+}
+
+pub fn encode_incremental_alter_configs_request(h: Header<IncrementalAlterConfigsApi>, r: IncrementalAlterConfigsRequest) -> Vec<u8> {
+    let e = begin_request(h)
+    e.count(r.resources.len())
+    for res in r.resources {
+        e.i8(res.resource_type)
+        e.str(res.resource_name)
+        e.count(res.configs.len())
+        for c in res.configs {
+            e.str(c.name)
+            e.i8(c.op)
+            e.opt_str(c.value)
+            e.tags()
+        }
+        e.tags()
+    }
+    e.bool(r.validate_only)
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_incremental_alter_configs_response(mut d: kafka.wire.Decoder, v: Version<IncrementalAlterConfigsApi>) -> Vec<AlterConfigsResult> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<AlterConfigsResult> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let error = read_error(mut d)?
+        let error_message = d.opt_str()?
+        let resource_type = d.i8()?
+        let resource_name = d.str()?
+        d.tags()?
+        out.push(AlterConfigsResult { error, error_message, resource_type, resource_name })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_incremental_alter_configs_request(mut d: kafka.wire.Decoder, v: Version<IncrementalAlterConfigsApi>) -> IncrementalAlterConfigsRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let resources: Vec<AlterConfigsResource> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let resource_type = d.i8()?
+        let resource_name = d.str()?
+        let configs: Vec<AlterableConfig> = []
+        for _ in 0..(d.count()? ?? 0) {
+            let name = d.str()?
+            let op = d.i8()?
+            let value = d.opt_str()?
+            d.tags()?
+            configs.push(AlterableConfig { name, op, value })
+        }
+        d.tags()?
+        resources.push(AlterConfigsResource { resource_type, resource_name, configs })
+    }
+    let validate_only = d.bool()?
+    d.tags()?
+    IncrementalAlterConfigsRequest { resources, validate_only }
+}
+
+pub fn encode_incremental_alter_configs_response(v: Version<IncrementalAlterConfigsApi>, correlation_id: i32, results: [AlterConfigsResult]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        write_error(mut e, r.error)
+        e.opt_str(r.error_message)
+        e.i8(r.resource_type)
+        e.str(r.resource_name)
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}
+
+// ---------------------------------------------------------------- CreatePartitions
+
+pub struct CreatePartitionsTopic {
+    pub name: str
+    /// The new total number of partitions.
+    pub count: i32
+    /// The brokers of each new partition; `.None` lets the controller place them.
+    pub assignments: Option<Vec<Vec<i32>>> = .None
+}
+
+pub struct CreatePartitionsRequest {
+    pub topics: Vec<CreatePartitionsTopic>
+    pub timeout_ms: i32
+    pub validate_only: bool = false
+}
+
+pub struct CreatePartitionsResult {
+    pub name: str
+    pub error: Option<ErrorCode>
+    pub error_message: Option<str>
+}
+
+pub fn encode_create_partitions_request(h: Header<CreatePartitionsApi>, r: CreatePartitionsRequest) -> Vec<u8> {
+    let e = begin_request(h)
+    e.count(r.topics.len())
+    for t in r.topics {
+        e.str(t.name)
+        e.i32(t.count)
+        match t.assignments {
+            .Some(rows) => {
+                e.count(rows.len())
+                for row in rows {
+                    e.count(row.len())
+                    for b in row {
+                        e.i32(b)
+                    }
+                    e.tags()
+                }
+            }
+            .None => e.null_count()
+        }
+        e.tags()
+    }
+    e.i32(r.timeout_ms)
+    e.bool(r.validate_only)
+    e.tags()
+    finish_request(move e)
+}
+
+pub fn decode_create_partitions_response(mut d: kafka.wire.Decoder, v: Version<CreatePartitionsApi>) -> Vec<CreatePartitionsResult> fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let _throttle_time_ms = d.i32()?
+    let out: Vec<CreatePartitionsResult> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let name = d.str()?
+        let error = read_error(mut d)?
+        let error_message = d.opt_str()?
+        d.tags()?
+        out.push(CreatePartitionsResult { name, error, error_message })
+    }
+    d.tags()?
+    out
+}
+
+pub fn decode_create_partitions_request(mut d: kafka.wire.Decoder, v: Version<CreatePartitionsApi>) -> CreatePartitionsRequest fails { kafka.wire.Error } {
+    reading(mut d, v)
+    let topics: Vec<CreatePartitionsTopic> = []
+    for _ in 0..(d.count()? ?? 0) {
+        let name = d.str()?
+        let count = d.i32()?
+        let assignments: Option<Vec<Vec<i32>>> = match d.count()? {
+            .Some(n) => {
+                let rows: Vec<Vec<i32>> = []
+                for _ in 0..n {
+                    let row: Vec<i32> = []
+                    for _ in 0..(d.count()? ?? 0) {
+                        row.push(d.i32()?)
+                    }
+                    d.tags()?
+                    rows.push(row)
+                }
+                .Some(rows)
+            }
+            .None => .None
+        }
+        d.tags()?
+        topics.push(CreatePartitionsTopic { name, count, assignments })
+    }
+    let timeout_ms = d.i32()?
+    let validate_only = d.bool()?
+    d.tags()?
+    CreatePartitionsRequest { topics, timeout_ms, validate_only }
+}
+
+pub fn encode_create_partitions_response(v: Version<CreatePartitionsApi>, correlation_id: i32, results: [CreatePartitionsResult]) -> Vec<u8> {
+    let e = begin_response(v, correlation_id)
+    e.i32(0)
+    e.count(results.len())
+    for r in results {
+        e.str(r.name)
+        write_error(mut e, r.error)
+        e.opt_str(r.error_message)
+        e.tags()
+    }
+    e.tags()
+    finish_response(move e)
+}

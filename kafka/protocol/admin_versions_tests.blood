@@ -1,0 +1,243 @@
+namespace kafka.protocol
+
+// The admin APIs beyond topics (configs, partitions, groups, ACLs) in every version, against the Java
+// client's bytes (java_vectors_tests.blood): the client's request encoder writes Java's bytes, the
+// broker's request decoder reads them back, the client's response decoder reads Java's response, and
+// the broker's response encoder writes Java's bytes again.
+
+test "DescribeConfigs v2 to v4 match the Java client" {
+    for n in DESCRIBE_CONFIGS.min..=DESCRIBE_CONFIGS.max {
+        let keys: Vec<str> = ["cleanup.policy", "retention.ms"]
+        let req = DescribeConfigsRequest {
+            resources: [
+                DescribeConfigsResource { resource_type: CONFIG_RESOURCE_TOPIC, resource_name: "orders", keys: .Some(keys) },
+                DescribeConfigsResource { resource_type: CONFIG_RESOURCE_BROKER, resource_name: "1" },
+            ],
+            include_synonyms: true,
+            include_documentation: true,
+        }
+        let frame = encode_describe_configs_request(hdr(n, 7), req)
+        assert frame == java_at(java_describe_configs_req(), DESCRIBE_CONFIGS, n)
+        let d = request_body(frame, DESCRIBE_CONFIGS, n)?
+        let back = decode_describe_configs_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.include_synonyms
+        assert back.include_documentation == (n >= 3)
+        assert back.resources[0].keys is .Some(ks) && ks.len() == 2
+        assert back.resources[1].keys.is_none()
+
+        let body = java_at(java_describe_configs_resp(), DESCRIBE_CONFIGS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_describe_configs_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r.len() == 3
+        assert r[0].configs[0].name == "cleanup.policy"
+        assert r[0].configs[0].source == 1
+        assert r[0].configs[0].synonyms[1].name == "log.cleanup.policy"
+        assert r[0].configs[0].synonyms[1].source == 5
+        assert r[0].configs[0].config_type == (if n >= 3 { 7 } else { 0 })
+        assert r[0].configs[0].documentation.is_some() == (n >= 3)
+        assert r[0].configs[1].value == .Some("604800000")
+        assert r[1].configs[0].sensitive && r[1].configs[0].value.is_none()
+        assert r[2].error == .Some(.UnknownTopicOrPartition)
+        assert r[2].error_message == .Some("unknown")
+        assert response_body(encode_describe_configs_response(ver(n), 7, r), ver<DescribeConfigsApi>(n))? == body
+    }
+}
+
+test "IncrementalAlterConfigs v0 to v1 match the Java client" {
+    for n in INCREMENTAL_ALTER_CONFIGS.min..=INCREMENTAL_ALTER_CONFIGS.max {
+        let req = IncrementalAlterConfigsRequest {
+            resources: [
+                AlterConfigsResource { resource_type: CONFIG_RESOURCE_TOPIC, resource_name: "orders", configs: [
+                    AlterableConfig { name: "cleanup.policy", op: CONFIG_OP_SET, value: .Some("compact,delete") },
+                    AlterableConfig { name: "retention.ms", op: CONFIG_OP_DELETE, value: .None },
+                ] },
+                AlterConfigsResource { resource_type: CONFIG_RESOURCE_BROKER, resource_name: "1", configs: [
+                    AlterableConfig { name: "log.cleaner.threads", op: CONFIG_OP_SET, value: .Some("2") },
+                ] },
+            ],
+            validate_only: true,
+        }
+        let frame = encode_incremental_alter_configs_request(hdr(n, 7), req)
+        assert frame == java_at(java_incremental_alter_configs_req(), INCREMENTAL_ALTER_CONFIGS, n)
+        let d = request_body(frame, INCREMENTAL_ALTER_CONFIGS, n)?
+        let back = decode_incremental_alter_configs_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.validate_only
+        assert back.resources[0].configs[1].op == CONFIG_OP_DELETE
+        assert back.resources[0].configs[1].value.is_none()
+
+        let body = java_at(java_incremental_alter_configs_resp(), INCREMENTAL_ALTER_CONFIGS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_incremental_alter_configs_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].error.is_none() && r[0].resource_name == "orders"
+        assert r[1].error == .Some(.InvalidConfig) && r[1].error_message == .Some("bad value")
+        assert response_body(encode_incremental_alter_configs_response(ver(n), 7, r), ver<IncrementalAlterConfigsApi>(n))? == body
+    }
+}
+
+test "CreatePartitions v1 to v3 match the Java client" {
+    for n in CREATE_PARTITIONS.min..=CREATE_PARTITIONS.max {
+        let rows: Vec<Vec<i32>> = [[1, 2], [2, 3]]
+        let req = CreatePartitionsRequest {
+            topics: [CreatePartitionsTopic { name: "orders", count: 6 }, CreatePartitionsTopic { name: "users", count: 4, assignments: .Some(rows) }],
+            timeout_ms: 10000,
+        }
+        let frame = encode_create_partitions_request(hdr(n, 7), req)
+        assert frame == java_at(java_create_partitions_req(), CREATE_PARTITIONS, n)
+        let d = request_body(frame, CREATE_PARTITIONS, n)?
+        let back = decode_create_partitions_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.topics[0].count == 6 && back.topics[0].assignments.is_none()
+        assert back.topics[1].assignments is .Some(a) && a[1] == [2, 3]
+
+        let body = java_at(java_create_partitions_resp(), CREATE_PARTITIONS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_create_partitions_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].error.is_none()
+        assert r[1].error == .Some(.InvalidPartitions) && r[1].error_message == .Some("bad count")
+        assert response_body(encode_create_partitions_response(ver(n), 7, r), ver<CreatePartitionsApi>(n))? == body
+    }
+}
+
+test "ListGroups v2 to v4 match the Java client" {
+    for n in LIST_GROUPS.min..=LIST_GROUPS.max {
+        let frame = encode_list_groups_request(hdr(n, 7), ListGroupsRequest { states: ["Stable", "Empty"] })
+        assert frame == java_at(java_list_groups_req(), LIST_GROUPS, n)
+        let d = request_body(frame, LIST_GROUPS, n)?
+        let back = decode_list_groups_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.states.len() == (if n >= 4 { 2 } else { 0 })
+
+        let body = java_at(java_list_groups_resp(), LIST_GROUPS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_list_groups_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r.error.is_none()
+        assert r.groups[0].group_id == "g1" && r.groups[0].protocol_type == "consumer"
+        assert r.groups[1].state == (if n >= 4 { "Empty" } else { "" })
+        assert response_body(encode_list_groups_response(ver(n), 7, r), ver<ListGroupsApi>(n))? == body
+    }
+}
+
+test "DescribeGroups v2 to v5 match the Java client" {
+    for n in DESCRIBE_GROUPS.min..=DESCRIBE_GROUPS.max {
+        let frame = encode_describe_groups_request(hdr(n, 7), DescribeGroupsRequest { groups: ["g1", "g2"], include_authorized_operations: true })
+        assert frame == java_at(java_describe_groups_req(), DESCRIBE_GROUPS, n)
+        let d = request_body(frame, DESCRIBE_GROUPS, n)?
+        let back = decode_describe_groups_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.groups == ["g1", "g2"]
+        assert back.include_authorized_operations == (n >= 3)
+
+        let body = java_at(java_describe_groups_resp(), DESCRIBE_GROUPS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_describe_groups_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].state == "Stable" && r[0].protocol == "range"
+        let m = r[0].members[0]
+        assert m.member_id == "m-1" && m.client_host == "/10.0.0.1"
+        assert m.group_instance_id == (if n >= 4 { Option<str>.Some("i-1") } else { .None })
+        let sub = decode_subscription(m.metadata)?
+        assert sub.topics == ["orders"]
+        let a = decode_assignment(m.assignment)?
+        assert a.partitions[0].topic == "orders" && a.partitions[0].partitions == [0, 1]
+        assert r[0].authorized_operations == (if n >= 3 { 2296 } else { AUTHORIZED_OPERATIONS_UNKNOWN })
+        assert r[1].error == .Some(.GroupIdNotFound)
+        assert response_body(encode_describe_groups_response(ver(n), 7, r), ver<DescribeGroupsApi>(n))? == body
+    }
+}
+
+test "DeleteGroups v1 to v2 and OffsetDelete v0 match the Java client" {
+    for n in DELETE_GROUPS.min..=DELETE_GROUPS.max {
+        let groups: Vec<str> = ["g1", "g2"]
+        let frame = encode_delete_groups_request(hdr(n, 7), groups)
+        assert frame == java_at(java_delete_groups_req(), DELETE_GROUPS, n)
+        let d = request_body(frame, DELETE_GROUPS, n)?
+        assert decode_delete_groups_request(mut d, ver(n))? == groups
+        assert d.is_empty()
+        let body = java_at(java_delete_groups_resp(), DELETE_GROUPS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_delete_groups_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].error.is_none()
+        assert r[1].group_id == "g2" && r[1].error == .Some(.NonEmptyGroup)
+        assert response_body(encode_delete_groups_response(ver(n), 7, r), ver<DeleteGroupsApi>(n))? == body
+    }
+    let req = OffsetDeleteRequest { group_id: "g1", topics: [OffsetFetchTopic { topic: "orders", partitions: [0, 1] }] }
+    let frame = encode_offset_delete_request(hdr(0, 7), req)
+    assert frame == java_at(java_offset_delete_req(), OFFSET_DELETE, 0)
+    let d = request_body(frame, OFFSET_DELETE, 0)?
+    let back = decode_offset_delete_request(mut d, ver(0))?
+    assert d.is_empty()
+    assert back.group_id == "g1" && back.topics[0].partitions == [0, 1]
+    let body = java_at(java_offset_delete_resp(), OFFSET_DELETE, 0)
+    let rd = kafka.wire.Decoder.new(body)
+    let r = decode_offset_delete_response(mut rd, ver(0))?
+    assert rd.is_empty()
+    assert r.error.is_none()
+    assert r.partitions[0].error.is_none()
+    assert r.partitions[1].partition == 1 && r.partitions[1].error == .Some(.GroupSubscribedToTopic)
+    assert response_body(encode_offset_delete_response(ver(0), 7, r), ver<OffsetDeleteApi>(0))? == body
+}
+
+test "DescribeAcls, CreateAcls and DeleteAcls v1 to v3 match the Java client" {
+    for n in DESCRIBE_ACLS.min..=DESCRIBE_ACLS.max {
+        let f = AclFilterData { resource_type: 2, resource_name: .Some("orders"), pattern_type: 1, principal: .Some("User:alice"), host: .None, operation: 1, permission: 3 }
+        let frame = encode_describe_acls_request(hdr(n, 7), f)
+        assert frame == java_at(java_describe_acls_req(), DESCRIBE_ACLS, n)
+        let d = request_body(frame, DESCRIBE_ACLS, n)?
+        let back = decode_describe_acls_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back.principal == .Some("User:alice") && back.host.is_none() && back.permission == 3
+        let body = java_at(java_describe_acls_resp(), DESCRIBE_ACLS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_describe_acls_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r.acls.len() == 3
+        assert r.acls[1].principal == "User:bob" && r.acls[1].host == "10.0.0.1" && r.acls[1].permission == 2
+        assert r.acls[2].resource_name == "app-" && r.acls[2].pattern_type == 4
+        assert response_body(encode_describe_acls_response(ver(n), 7, r), ver<DescribeAclsApi>(n))? == body
+    }
+    for n in CREATE_ACLS.min..=CREATE_ACLS.max {
+        let acls: Vec<AclBindingData> = [
+            AclBindingData { resource_type: 2, resource_name: "orders", pattern_type: 3, principal: "User:alice", host: "*", operation: 3, permission: 3 },
+            AclBindingData { resource_type: 3, resource_name: "app-", pattern_type: 4, principal: "User:alice", host: "*", operation: 3, permission: 3 },
+        ]
+        let frame = encode_create_acls_request(hdr(n, 7), acls)
+        assert frame == java_at(java_create_acls_req(), CREATE_ACLS, n)
+        let d = request_body(frame, CREATE_ACLS, n)?
+        let back = decode_create_acls_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back[1].resource_name == "app-" && back[1].pattern_type == 4
+        let body = java_at(java_create_acls_resp(), CREATE_ACLS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_create_acls_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].error.is_none()
+        assert r[1].error == .Some(.SecurityDisabled)
+        assert response_body(encode_create_acls_response(ver(n), 7, r), ver<CreateAclsApi>(n))? == body
+    }
+    for n in DELETE_ACLS.min..=DELETE_ACLS.max {
+        let filters: Vec<AclFilterData> = [
+            AclFilterData { resource_type: 2, resource_name: .Some("orders"), pattern_type: 3, principal: .Some("User:alice"), host: .None, operation: 1, permission: 1 },
+            AclFilterData { resource_type: 1, resource_name: .None, pattern_type: 1, principal: .None, host: .None, operation: 1, permission: 1 },
+        ]
+        let frame = encode_delete_acls_request(hdr(n, 7), filters)
+        assert frame == java_at(java_delete_acls_req(), DELETE_ACLS, n)
+        let d = request_body(frame, DELETE_ACLS, n)?
+        let back = decode_delete_acls_request(mut d, ver(n))?
+        assert d.is_empty()
+        assert back[1].resource_name.is_none()
+        let body = java_at(java_delete_acls_resp(), DELETE_ACLS, n)
+        let rd = kafka.wire.Decoder.new(body)
+        let r = decode_delete_acls_response(mut rd, ver(n))?
+        assert rd.is_empty()
+        assert r[0].matching[0].acl.resource_name == "orders"
+        assert r[1].error == .Some(.SecurityDisabled) && r[1].matching.is_empty()
+        assert response_body(encode_delete_acls_response(ver(n), 7, r), ver<DeleteAclsApi>(n))? == body
+    }
+}

@@ -37,6 +37,8 @@ def ints(xs: Int*) = xs.map(Integer.valueOf).asJava
 val recs = Array[Byte](1, 2, 3)
 def records = MemoryRecords.readableRecords(ByteBuffer.wrap(recs))
 val sub = Array[Byte](0, 0, 0, 0, 0, 1, 0, 6, 'o', 'r', 'd', 'e', 'r', 's', -1, -1, -1, -1)
+// A consumer assignment: version 0, orders partitions 0 and 1, no user data.
+val asg = Array[Byte](0, 0, 0, 0, 0, 1, 0, 6, 'o', 'r', 'd', 'e', 'r', 's', 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, -1, -1, -1, -1)
 
 @main def versions(path: String): Unit =
   emit("api_versions_req", 0 to 3) { v =>
@@ -325,6 +327,182 @@ val sub = Array[Byte](0, 0, 0, 0, 0, 1, 0, 6, 'o', 'r', 'd', 'e', 'r', 's', -1, 
     resp(v, new TxnOffsetCommitResponseData().setThrottleTimeMs(0).setTopics(List(
       new TxnOffsetCommitResponseData.TxnOffsetCommitResponseTopic().setName("orders").setPartitions(List(
         new TxnOffsetCommitResponseData.TxnOffsetCommitResponsePartition().setPartitionIndex(1).setErrorCode(0)).asJava)).asJava))
+  }
+
+
+  // ---- configs and partitions
+  emit("describe_configs_req", 2 to 4) { v =>
+    val d = new DescribeConfigsRequestData().setIncludeSynonyms(true).setResources(List(
+      new DescribeConfigsRequestData.DescribeConfigsResource().setResourceType(2).setResourceName("orders")
+        .setConfigurationKeys(List("cleanup.policy", "retention.ms").asJava),
+      new DescribeConfigsRequestData.DescribeConfigsResource().setResourceType(4).setResourceName("1").setConfigurationKeys(null),
+    ).asJava)
+    if v >= 3 then d.setIncludeDocumentation(true)
+    req(ApiKeys.DESCRIBE_CONFIGS, v, d)
+  }
+  emit("describe_configs_resp", 2 to 4) { v =>
+    val policy = new DescribeConfigsResponseData.DescribeConfigsResourceResult().setName("cleanup.policy").setValue("compact")
+      .setReadOnly(false).setConfigSource(1).setIsSensitive(false).setSynonyms(List(
+        new DescribeConfigsResponseData.DescribeConfigsSynonym().setName("cleanup.policy").setValue("compact").setSource(1),
+        new DescribeConfigsResponseData.DescribeConfigsSynonym().setName("log.cleanup.policy").setValue("delete").setSource(5),
+      ).asJava)
+    val retention = new DescribeConfigsResponseData.DescribeConfigsResourceResult().setName("retention.ms").setValue("604800000")
+      .setReadOnly(false).setConfigSource(5).setIsSensitive(false).setSynonyms(List().asJava)
+    val jaas = new DescribeConfigsResponseData.DescribeConfigsResourceResult().setName("sasl.jaas.config").setValue(null)
+      .setReadOnly(true).setConfigSource(4).setIsSensitive(true).setSynonyms(List().asJava)
+    if v >= 3 then
+      policy.setConfigType(7).setDocumentation("Designates the retention policy to use on old log segments.")
+      retention.setConfigType(5).setDocumentation(null)
+      jaas.setConfigType(9).setDocumentation(null)
+    resp(v, new DescribeConfigsResponseData().setThrottleTimeMs(0).setResults(List(
+      new DescribeConfigsResponseData.DescribeConfigsResult().setErrorCode(0).setErrorMessage(null).setResourceType(2)
+        .setResourceName("orders").setConfigs(List(policy, retention).asJava),
+      new DescribeConfigsResponseData.DescribeConfigsResult().setErrorCode(0).setErrorMessage(null).setResourceType(4)
+        .setResourceName("1").setConfigs(List(jaas).asJava),
+      new DescribeConfigsResponseData.DescribeConfigsResult().setErrorCode(3).setErrorMessage("unknown").setResourceType(2)
+        .setResourceName("gone").setConfigs(List().asJava),
+    ).asJava))
+  }
+
+  emit("incremental_alter_configs_req", 0 to 1) { v =>
+    val orders = new IncrementalAlterConfigsRequestData.AlterableConfigCollection()
+    orders.add(new IncrementalAlterConfigsRequestData.AlterableConfig().setName("cleanup.policy").setConfigOperation(0).setValue("compact,delete"))
+    orders.add(new IncrementalAlterConfigsRequestData.AlterableConfig().setName("retention.ms").setConfigOperation(1).setValue(null))
+    val broker = new IncrementalAlterConfigsRequestData.AlterableConfigCollection()
+    broker.add(new IncrementalAlterConfigsRequestData.AlterableConfig().setName("log.cleaner.threads").setConfigOperation(0).setValue("2"))
+    val rs = new IncrementalAlterConfigsRequestData.AlterConfigsResourceCollection()
+    rs.add(new IncrementalAlterConfigsRequestData.AlterConfigsResource().setResourceType(2).setResourceName("orders").setConfigs(orders))
+    rs.add(new IncrementalAlterConfigsRequestData.AlterConfigsResource().setResourceType(4).setResourceName("1").setConfigs(broker))
+    req(ApiKeys.INCREMENTAL_ALTER_CONFIGS, v, new IncrementalAlterConfigsRequestData().setResources(rs).setValidateOnly(true))
+  }
+  emit("incremental_alter_configs_resp", 0 to 1) { v =>
+    resp(v, new IncrementalAlterConfigsResponseData().setThrottleTimeMs(0).setResponses(List(
+      new IncrementalAlterConfigsResponseData.AlterConfigsResourceResponse().setErrorCode(0).setErrorMessage(null).setResourceType(2).setResourceName("orders"),
+      new IncrementalAlterConfigsResponseData.AlterConfigsResourceResponse().setErrorCode(40).setErrorMessage("bad value").setResourceType(4).setResourceName("1"),
+    ).asJava))
+  }
+
+  emit("create_partitions_req", 1 to 3) { v =>
+    val ts = new CreatePartitionsRequestData.CreatePartitionsTopicCollection()
+    ts.add(new CreatePartitionsRequestData.CreatePartitionsTopic().setName("orders").setCount(6).setAssignments(null))
+    ts.add(new CreatePartitionsRequestData.CreatePartitionsTopic().setName("users").setCount(4).setAssignments(List(
+      new CreatePartitionsRequestData.CreatePartitionsAssignment().setBrokerIds(ints(1, 2)),
+      new CreatePartitionsRequestData.CreatePartitionsAssignment().setBrokerIds(ints(2, 3)),
+    ).asJava))
+    req(ApiKeys.CREATE_PARTITIONS, v, new CreatePartitionsRequestData().setTopics(ts).setTimeoutMs(10000).setValidateOnly(false))
+  }
+  emit("create_partitions_resp", 1 to 3) { v =>
+    resp(v, new CreatePartitionsResponseData().setThrottleTimeMs(0).setResults(List(
+      new CreatePartitionsResponseData.CreatePartitionsTopicResult().setName("orders").setErrorCode(0).setErrorMessage(null),
+      new CreatePartitionsResponseData.CreatePartitionsTopicResult().setName("users").setErrorCode(37).setErrorMessage("bad count"),
+    ).asJava))
+  }
+
+  // ---- consumer groups
+  emit("list_groups_req", 2 to 4) { v =>
+    val d = new ListGroupsRequestData()
+    if v >= 4 then d.setStatesFilter(List("Stable", "Empty").asJava)
+    req(ApiKeys.LIST_GROUPS, v, d)
+  }
+  emit("list_groups_resp", 2 to 4) { v =>
+    val a = new ListGroupsResponseData.ListedGroup().setGroupId("g1").setProtocolType("consumer")
+    val b = new ListGroupsResponseData.ListedGroup().setGroupId("connect-x").setProtocolType("connect")
+    if v >= 4 then
+      a.setGroupState("Stable")
+      b.setGroupState("Empty")
+    resp(v, new ListGroupsResponseData().setThrottleTimeMs(0).setErrorCode(0).setGroups(List(a, b).asJava))
+  }
+
+  emit("describe_groups_req", 2 to 5) { v =>
+    val d = new DescribeGroupsRequestData().setGroups(List("g1", "g2").asJava)
+    if v >= 3 then d.setIncludeAuthorizedOperations(true)
+    req(ApiKeys.DESCRIBE_GROUPS, v, d)
+  }
+  emit("describe_groups_resp", 2 to 5) { v =>
+    val m = new DescribeGroupsResponseData.DescribedGroupMember().setMemberId("m-1").setClientId("app").setClientHost("/10.0.0.1")
+      .setMemberMetadata(sub).setMemberAssignment(asg)
+    if v >= 4 then m.setGroupInstanceId("i-1")
+    val g1 = new DescribeGroupsResponseData.DescribedGroup().setErrorCode(0).setGroupId("g1").setGroupState("Stable")
+      .setProtocolType("consumer").setProtocolData("range").setMembers(List(m).asJava)
+    if v >= 3 then g1.setAuthorizedOperations(2296)
+    val g2 = new DescribeGroupsResponseData.DescribedGroup().setErrorCode(69).setGroupId("g2").setGroupState("Dead")
+      .setProtocolType("").setProtocolData("").setMembers(List().asJava)
+    resp(v, new DescribeGroupsResponseData().setThrottleTimeMs(0).setGroups(List(g1, g2).asJava))
+  }
+
+  emit("delete_groups_req", 1 to 2) { v =>
+    req(ApiKeys.DELETE_GROUPS, v, new DeleteGroupsRequestData().setGroupsNames(List("g1", "g2").asJava))
+  }
+  emit("delete_groups_resp", 1 to 2) { v =>
+    val rs = new DeleteGroupsResponseData.DeletableGroupResultCollection()
+    rs.add(new DeleteGroupsResponseData.DeletableGroupResult().setGroupId("g1").setErrorCode(0))
+    rs.add(new DeleteGroupsResponseData.DeletableGroupResult().setGroupId("g2").setErrorCode(68))
+    resp(v, new DeleteGroupsResponseData().setThrottleTimeMs(0).setResults(rs))
+  }
+
+  emit("offset_delete_req", 0 to 0) { v =>
+    val ts = new OffsetDeleteRequestData.OffsetDeleteRequestTopicCollection()
+    ts.add(new OffsetDeleteRequestData.OffsetDeleteRequestTopic().setName("orders").setPartitions(List(
+      new OffsetDeleteRequestData.OffsetDeleteRequestPartition().setPartitionIndex(0),
+      new OffsetDeleteRequestData.OffsetDeleteRequestPartition().setPartitionIndex(1),
+    ).asJava))
+    req(ApiKeys.OFFSET_DELETE, v, new OffsetDeleteRequestData().setGroupId("g1").setTopics(ts))
+  }
+  emit("offset_delete_resp", 0 to 0) { v =>
+    val ps = new OffsetDeleteResponseData.OffsetDeleteResponsePartitionCollection()
+    ps.add(new OffsetDeleteResponseData.OffsetDeleteResponsePartition().setPartitionIndex(0).setErrorCode(0))
+    ps.add(new OffsetDeleteResponseData.OffsetDeleteResponsePartition().setPartitionIndex(1).setErrorCode(86))
+    val ts = new OffsetDeleteResponseData.OffsetDeleteResponseTopicCollection()
+    ts.add(new OffsetDeleteResponseData.OffsetDeleteResponseTopic().setName("orders").setPartitions(ps))
+    resp(v, new OffsetDeleteResponseData().setErrorCode(0).setThrottleTimeMs(0).setTopics(ts))
+  }
+
+  // ---- ACLs
+  emit("describe_acls_req", 1 to 3) { v =>
+    req(ApiKeys.DESCRIBE_ACLS, v, new DescribeAclsRequestData().setResourceTypeFilter(2).setResourceNameFilter("orders")
+      .setPatternTypeFilter(1).setPrincipalFilter("User:alice").setHostFilter(null).setOperation(1).setPermissionType(3))
+  }
+  emit("describe_acls_resp", 1 to 3) { v =>
+    resp(v, new DescribeAclsResponseData().setThrottleTimeMs(0).setErrorCode(0).setErrorMessage(null).setResources(List(
+      new DescribeAclsResponseData.DescribeAclsResource().setResourceType(2).setResourceName("orders").setPatternType(3).setAcls(List(
+        new DescribeAclsResponseData.AclDescription().setPrincipal("User:alice").setHost("*").setOperation(3).setPermissionType(3),
+        new DescribeAclsResponseData.AclDescription().setPrincipal("User:bob").setHost("10.0.0.1").setOperation(4).setPermissionType(2),
+      ).asJava),
+      new DescribeAclsResponseData.DescribeAclsResource().setResourceType(3).setResourceName("app-").setPatternType(4).setAcls(List(
+        new DescribeAclsResponseData.AclDescription().setPrincipal("User:alice").setHost("*").setOperation(3).setPermissionType(3),
+      ).asJava),
+    ).asJava))
+  }
+  emit("create_acls_req", 1 to 3) { v =>
+    req(ApiKeys.CREATE_ACLS, v, new CreateAclsRequestData().setCreations(List(
+      new CreateAclsRequestData.AclCreation().setResourceType(2).setResourceName("orders").setResourcePatternType(3)
+        .setPrincipal("User:alice").setHost("*").setOperation(3).setPermissionType(3),
+      new CreateAclsRequestData.AclCreation().setResourceType(3).setResourceName("app-").setResourcePatternType(4)
+        .setPrincipal("User:alice").setHost("*").setOperation(3).setPermissionType(3),
+    ).asJava))
+  }
+  emit("create_acls_resp", 1 to 3) { v =>
+    resp(v, new CreateAclsResponseData().setThrottleTimeMs(0).setResults(List(
+      new CreateAclsResponseData.AclCreationResult().setErrorCode(0).setErrorMessage(null),
+      new CreateAclsResponseData.AclCreationResult().setErrorCode(54).setErrorMessage("No Authorizer is configured."),
+    ).asJava))
+  }
+  emit("delete_acls_req", 1 to 3) { v =>
+    req(ApiKeys.DELETE_ACLS, v, new DeleteAclsRequestData().setFilters(List(
+      new DeleteAclsRequestData.DeleteAclsFilter().setResourceTypeFilter(2).setResourceNameFilter("orders").setPatternTypeFilter(3)
+        .setPrincipalFilter("User:alice").setHostFilter(null).setOperation(1).setPermissionType(1),
+      new DeleteAclsRequestData.DeleteAclsFilter().setResourceTypeFilter(1).setResourceNameFilter(null).setPatternTypeFilter(1)
+        .setPrincipalFilter(null).setHostFilter(null).setOperation(1).setPermissionType(1),
+    ).asJava))
+  }
+  emit("delete_acls_resp", 1 to 3) { v =>
+    resp(v, new DeleteAclsResponseData().setThrottleTimeMs(0).setFilterResults(List(
+      new DeleteAclsResponseData.DeleteAclsFilterResult().setErrorCode(0).setErrorMessage(null).setMatchingAcls(List(
+        new DeleteAclsResponseData.DeleteAclsMatchingAcl().setErrorCode(0).setErrorMessage(null).setResourceType(2)
+          .setResourceName("orders").setPatternType(3).setPrincipal("User:alice").setHost("*").setOperation(3).setPermissionType(3),
+      ).asJava),
+      new DeleteAclsResponseData.DeleteAclsFilterResult().setErrorCode(54).setErrorMessage("No Authorizer is configured.").setMatchingAcls(List().asJava),
+    ).asJava))
   }
 
   val header = "namespace kafka.protocol\n\n// Generated by tools/java-reference/versions.scala from org.apache.kafka:kafka-clients 3.9.0: every\n// version of every message this client speaks, as hex, the oldest version first. Don't edit by hand.\n\n"

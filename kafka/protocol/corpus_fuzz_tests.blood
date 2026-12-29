@@ -63,6 +63,26 @@ fn corpus_seeds() -> Vec<CorpusSeeds> {
         CorpusSeeds { api: END_TXN, request: false, first: 1, vectors: java_end_txn_resp() },
         CorpusSeeds { api: TXN_OFFSET_COMMIT, request: true, first: 2, vectors: java_txn_offset_commit_req() },
         CorpusSeeds { api: TXN_OFFSET_COMMIT, request: false, first: 2, vectors: java_txn_offset_commit_resp() },
+        CorpusSeeds { api: DESCRIBE_GROUPS, request: true, first: 2, vectors: java_describe_groups_req() },
+        CorpusSeeds { api: DESCRIBE_GROUPS, request: false, first: 2, vectors: java_describe_groups_resp() },
+        CorpusSeeds { api: LIST_GROUPS, request: true, first: 2, vectors: java_list_groups_req() },
+        CorpusSeeds { api: LIST_GROUPS, request: false, first: 2, vectors: java_list_groups_resp() },
+        CorpusSeeds { api: DESCRIBE_ACLS, request: true, first: 1, vectors: java_describe_acls_req() },
+        CorpusSeeds { api: DESCRIBE_ACLS, request: false, first: 1, vectors: java_describe_acls_resp() },
+        CorpusSeeds { api: CREATE_ACLS, request: true, first: 1, vectors: java_create_acls_req() },
+        CorpusSeeds { api: CREATE_ACLS, request: false, first: 1, vectors: java_create_acls_resp() },
+        CorpusSeeds { api: DELETE_ACLS, request: true, first: 1, vectors: java_delete_acls_req() },
+        CorpusSeeds { api: DELETE_ACLS, request: false, first: 1, vectors: java_delete_acls_resp() },
+        CorpusSeeds { api: DESCRIBE_CONFIGS, request: true, first: 2, vectors: java_describe_configs_req() },
+        CorpusSeeds { api: DESCRIBE_CONFIGS, request: false, first: 2, vectors: java_describe_configs_resp() },
+        CorpusSeeds { api: CREATE_PARTITIONS, request: true, first: 1, vectors: java_create_partitions_req() },
+        CorpusSeeds { api: CREATE_PARTITIONS, request: false, first: 1, vectors: java_create_partitions_resp() },
+        CorpusSeeds { api: DELETE_GROUPS, request: true, first: 1, vectors: java_delete_groups_req() },
+        CorpusSeeds { api: DELETE_GROUPS, request: false, first: 1, vectors: java_delete_groups_resp() },
+        CorpusSeeds { api: INCREMENTAL_ALTER_CONFIGS, request: true, first: 0, vectors: java_incremental_alter_configs_req() },
+        CorpusSeeds { api: INCREMENTAL_ALTER_CONFIGS, request: false, first: 0, vectors: java_incremental_alter_configs_resp() },
+        CorpusSeeds { api: OFFSET_DELETE, request: true, first: 0, vectors: java_offset_delete_req() },
+        CorpusSeeds { api: OFFSET_DELETE, request: false, first: 0, vectors: java_offset_delete_resp() },
     ]
 }
 
@@ -152,6 +172,86 @@ fn stable(b1: [u8], again: Option<Vec<u8>>) -> bool {
 /// encoder taking the decoded struct, checks the round trip. True unless the round trip breaks.
 fn request_holds(key: i16, n: i16, body: [u8]) -> bool {
     let d = kafka.wire.Decoder.new(body)
+    if key == DESCRIBE_GROUPS.key {
+        let r = try decode_describe_groups_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_describe_groups_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_groups_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_describe_groups_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == LIST_GROUPS.key {
+        let r = try decode_list_groups_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_list_groups_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_list_groups_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_list_groups_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == DESCRIBE_ACLS.key {
+        let r = try decode_describe_acls_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_describe_acls_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_acls_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_describe_acls_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == CREATE_ACLS.key {
+        let r = try decode_create_acls_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_create_acls_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_acls_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_create_acls_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == DELETE_ACLS.key {
+        let r = try decode_delete_acls_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_delete_acls_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_delete_acls_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_delete_acls_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == DESCRIBE_CONFIGS.key {
+        let r = try decode_describe_configs_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_describe_configs_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_configs_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_describe_configs_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == CREATE_PARTITIONS.key {
+        let r = try decode_create_partitions_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_create_partitions_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_partitions_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_create_partitions_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == DELETE_GROUPS.key {
+        let r = try decode_delete_groups_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_delete_groups_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_delete_groups_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_delete_groups_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == INCREMENTAL_ALTER_CONFIGS.key {
+        let r = try decode_incremental_alter_configs_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_incremental_alter_configs_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_incremental_alter_configs_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_incremental_alter_configs_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    if key == OFFSET_DELETE.key {
+        let r = try decode_offset_delete_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_offset_delete_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_offset_delete_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_offset_delete_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
     if key == API_VERSIONS.key {
         let _ = try decode_api_versions_request(mut d, ver(n))
     } else if key == METADATA.key {
@@ -402,6 +502,96 @@ fn response_holds(key: i16, n: i16, body: [u8]) -> bool {
         let d2 = kafka.wire.Decoder.new(b1)
         let again = try decode_txn_error_response(mut d2, v)
         return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_txn_error_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DESCRIBE_GROUPS.key {
+        let v = ver<DescribeGroupsApi>(n)
+        let r = try decode_describe_groups_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_describe_groups_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_groups_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_describe_groups_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == LIST_GROUPS.key {
+        let v = ver<ListGroupsApi>(n)
+        let r = try decode_list_groups_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_list_groups_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_list_groups_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_list_groups_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DESCRIBE_ACLS.key {
+        let v = ver<DescribeAclsApi>(n)
+        let r = try decode_describe_acls_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_describe_acls_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_acls_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_describe_acls_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == CREATE_ACLS.key {
+        let v = ver<CreateAclsApi>(n)
+        let r = try decode_create_acls_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_create_acls_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_acls_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_create_acls_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DELETE_ACLS.key {
+        let v = ver<DeleteAclsApi>(n)
+        let r = try decode_delete_acls_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_delete_acls_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_delete_acls_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_delete_acls_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DESCRIBE_CONFIGS.key {
+        let v = ver<DescribeConfigsApi>(n)
+        let r = try decode_describe_configs_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_describe_configs_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_describe_configs_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_describe_configs_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == CREATE_PARTITIONS.key {
+        let v = ver<CreatePartitionsApi>(n)
+        let r = try decode_create_partitions_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_create_partitions_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_partitions_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_create_partitions_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DELETE_GROUPS.key {
+        let v = ver<DeleteGroupsApi>(n)
+        let r = try decode_delete_groups_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_delete_groups_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_delete_groups_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_delete_groups_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == INCREMENTAL_ALTER_CONFIGS.key {
+        let v = ver<IncrementalAlterConfigsApi>(n)
+        let r = try decode_incremental_alter_configs_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_incremental_alter_configs_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_incremental_alter_configs_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_incremental_alter_configs_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == OFFSET_DELETE.key {
+        let v = ver<OffsetDeleteApi>(n)
+        let r = try decode_offset_delete_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_offset_delete_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_offset_delete_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_offset_delete_response(v, 7, y), v)), .Err(_) => .None })
     }
     if key == TXN_OFFSET_COMMIT.key {
         let v = ver<TxnOffsetCommitApi>(n)

@@ -33,6 +33,8 @@ pub const JOIN_GROUP: Api = Api { key: 11, min: 3, max: 6, first_flexible: 6 }
 pub const HEARTBEAT: Api = Api { key: 12, min: 2, max: 4, first_flexible: 4 }
 pub const LEAVE_GROUP: Api = Api { key: 13, min: 2, max: 5, first_flexible: 4 }
 pub const SYNC_GROUP: Api = Api { key: 14, min: 2, max: 5, first_flexible: 4 }
+pub const DESCRIBE_GROUPS: Api = Api { key: 15, min: 2, max: 5, first_flexible: 5 }
+pub const LIST_GROUPS: Api = Api { key: 16, min: 2, max: 4, first_flexible: 3 }
 pub const SASL_HANDSHAKE: Api = Api { key: 17, min: 1, max: 1, first_flexible: NEVER_FLEXIBLE }
 pub const API_VERSIONS: Api = Api { key: 18, min: 0, max: 3, first_flexible: 3 }
 pub const CREATE_TOPICS: Api = Api { key: 19, min: 3, max: 7, first_flexible: 5 }
@@ -42,7 +44,17 @@ pub const ADD_PARTITIONS_TO_TXN: Api = Api { key: 24, min: 1, max: 3, first_flex
 pub const ADD_OFFSETS_TO_TXN: Api = Api { key: 25, min: 1, max: 3, first_flexible: 3 }
 pub const END_TXN: Api = Api { key: 26, min: 1, max: 3, first_flexible: 3 }
 pub const TXN_OFFSET_COMMIT: Api = Api { key: 28, min: 2, max: 3, first_flexible: 3 }
+pub const DESCRIBE_ACLS: Api = Api { key: 29, min: 1, max: 3, first_flexible: 2 }
+pub const CREATE_ACLS: Api = Api { key: 30, min: 1, max: 3, first_flexible: 2 }
+pub const DELETE_ACLS: Api = Api { key: 31, min: 1, max: 3, first_flexible: 2 }
+pub const DESCRIBE_CONFIGS: Api = Api { key: 32, min: 2, max: 4, first_flexible: 4 }
 pub const SASL_AUTHENTICATE: Api = Api { key: 36, min: 0, max: 2, first_flexible: 2 }
+pub const CREATE_PARTITIONS: Api = Api { key: 37, min: 1, max: 3, first_flexible: 2 }
+pub const DELETE_GROUPS: Api = Api { key: 42, min: 1, max: 2, first_flexible: 2 }
+/// Kafka 2.3 and newer; older brokers don't offer it at all.
+pub const INCREMENTAL_ALTER_CONFIGS: Api = Api { key: 44, min: 0, max: 1, first_flexible: 1 }
+/// Kafka 2.4 and newer; older brokers don't offer it at all.
+pub const OFFSET_DELETE: Api = Api { key: 47, min: 0, max: 0, first_flexible: NEVER_FLEXIBLE }
 
 /// One row of the API table: an API this client speaks and its name in the Kafka protocol guide.
 pub struct ApiRow {
@@ -51,7 +63,7 @@ pub struct ApiRow {
 }
 
 /// Every API this client speaks, in key order.
-pub const CLIENT_APIS: [ApiRow; 21] = [
+pub const CLIENT_APIS: [ApiRow; 31] = [
     ApiRow { api: PRODUCE, name: "Produce" },
     ApiRow { api: FETCH, name: "Fetch" },
     ApiRow { api: LIST_OFFSETS, name: "ListOffsets" },
@@ -63,6 +75,8 @@ pub const CLIENT_APIS: [ApiRow; 21] = [
     ApiRow { api: HEARTBEAT, name: "Heartbeat" },
     ApiRow { api: LEAVE_GROUP, name: "LeaveGroup" },
     ApiRow { api: SYNC_GROUP, name: "SyncGroup" },
+    ApiRow { api: DESCRIBE_GROUPS, name: "DescribeGroups" },
+    ApiRow { api: LIST_GROUPS, name: "ListGroups" },
     ApiRow { api: SASL_HANDSHAKE, name: "SaslHandshake" },
     ApiRow { api: API_VERSIONS, name: "ApiVersions" },
     ApiRow { api: CREATE_TOPICS, name: "CreateTopics" },
@@ -72,7 +86,15 @@ pub const CLIENT_APIS: [ApiRow; 21] = [
     ApiRow { api: ADD_OFFSETS_TO_TXN, name: "AddOffsetsToTxn" },
     ApiRow { api: END_TXN, name: "EndTxn" },
     ApiRow { api: TXN_OFFSET_COMMIT, name: "TxnOffsetCommit" },
+    ApiRow { api: DESCRIBE_ACLS, name: "DescribeAcls" },
+    ApiRow { api: CREATE_ACLS, name: "CreateAcls" },
+    ApiRow { api: DELETE_ACLS, name: "DeleteAcls" },
+    ApiRow { api: DESCRIBE_CONFIGS, name: "DescribeConfigs" },
     ApiRow { api: SASL_AUTHENTICATE, name: "SaslAuthenticate" },
+    ApiRow { api: CREATE_PARTITIONS, name: "CreatePartitions" },
+    ApiRow { api: DELETE_GROUPS, name: "DeleteGroups" },
+    ApiRow { api: INCREMENTAL_ALTER_CONFIGS, name: "IncrementalAlterConfigs" },
+    ApiRow { api: OFFSET_DELETE, name: "OffsetDelete" },
 ]
 
 /// The API with this key, if the client speaks it.
@@ -130,6 +152,10 @@ pub struct LeaveGroupApi {}
 @derive(Copy)
 pub struct SyncGroupApi {}
 @derive(Copy)
+pub struct DescribeGroupsApi {}
+@derive(Copy)
+pub struct ListGroupsApi {}
+@derive(Copy)
 pub struct SaslHandshakeApi {}
 @derive(Copy)
 pub struct ApiVersionsApi {}
@@ -148,7 +174,23 @@ pub struct EndTxnApi {}
 @derive(Copy)
 pub struct TxnOffsetCommitApi {}
 @derive(Copy)
+pub struct DescribeAclsApi {}
+@derive(Copy)
+pub struct CreateAclsApi {}
+@derive(Copy)
+pub struct DeleteAclsApi {}
+@derive(Copy)
+pub struct DescribeConfigsApi {}
+@derive(Copy)
 pub struct SaslAuthenticateApi {}
+@derive(Copy)
+pub struct CreatePartitionsApi {}
+@derive(Copy)
+pub struct DeleteGroupsApi {}
+@derive(Copy)
+pub struct IncrementalAlterConfigsApi {}
+@derive(Copy)
+pub struct OffsetDeleteApi {}
 
 impl ApiKind for ProduceApi { fn api() -> Api { PRODUCE } }
 impl ApiKind for FetchApi { fn api() -> Api { FETCH } }
@@ -161,6 +203,8 @@ impl ApiKind for JoinGroupApi { fn api() -> Api { JOIN_GROUP } }
 impl ApiKind for HeartbeatApi { fn api() -> Api { HEARTBEAT } }
 impl ApiKind for LeaveGroupApi { fn api() -> Api { LEAVE_GROUP } }
 impl ApiKind for SyncGroupApi { fn api() -> Api { SYNC_GROUP } }
+impl ApiKind for DescribeGroupsApi { fn api() -> Api { DESCRIBE_GROUPS } }
+impl ApiKind for ListGroupsApi { fn api() -> Api { LIST_GROUPS } }
 impl ApiKind for SaslHandshakeApi { fn api() -> Api { SASL_HANDSHAKE } }
 impl ApiKind for ApiVersionsApi { fn api() -> Api { API_VERSIONS } }
 impl ApiKind for CreateTopicsApi { fn api() -> Api { CREATE_TOPICS } }
@@ -170,7 +214,15 @@ impl ApiKind for AddPartitionsToTxnApi { fn api() -> Api { ADD_PARTITIONS_TO_TXN
 impl ApiKind for AddOffsetsToTxnApi { fn api() -> Api { ADD_OFFSETS_TO_TXN } }
 impl ApiKind for EndTxnApi { fn api() -> Api { END_TXN } }
 impl ApiKind for TxnOffsetCommitApi { fn api() -> Api { TXN_OFFSET_COMMIT } }
+impl ApiKind for DescribeAclsApi { fn api() -> Api { DESCRIBE_ACLS } }
+impl ApiKind for CreateAclsApi { fn api() -> Api { CREATE_ACLS } }
+impl ApiKind for DeleteAclsApi { fn api() -> Api { DELETE_ACLS } }
+impl ApiKind for DescribeConfigsApi { fn api() -> Api { DESCRIBE_CONFIGS } }
 impl ApiKind for SaslAuthenticateApi { fn api() -> Api { SASL_AUTHENTICATE } }
+impl ApiKind for CreatePartitionsApi { fn api() -> Api { CREATE_PARTITIONS } }
+impl ApiKind for DeleteGroupsApi { fn api() -> Api { DELETE_GROUPS } }
+impl ApiKind for IncrementalAlterConfigsApi { fn api() -> Api { INCREMENTAL_ALTER_CONFIGS } }
+impl ApiKind for OffsetDeleteApi { fn api() -> Api { OFFSET_DELETE } }
 
 /// A version of API `A` that both ends of a connection speak. Other packages can't build one: it
 /// comes from `Versions.get` (the client's side of a handshake), `RequestHeader.version` (the broker's
