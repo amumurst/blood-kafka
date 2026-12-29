@@ -497,7 +497,7 @@ priv fn mem_describe_groups(s: MemState, node: kafka.protocol.NodeId, req: kafka
         let stable = mem_group_state(g) == "Stable"
         for m in g.members {
             // Kafka sends metadata and assignments only once the group is stable.
-            members.push(kafka.protocol.DescribedMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: "/$MEMORY_HOST", metadata: if stable { m.metadata.clone() } else { [] }, assignment: if stable { m.assignment.clone() } else { [] } })
+            members.push(kafka.protocol.DescribedMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), client_host: "/$MEMORY_HOST", metadata: if stable { member_metadata(m, g.protocol) } else { [] }, assignment: if stable { m.assignment.clone() } else { [] } })
         }
         let protocol = if g.members.is_empty() { "" } else { g.protocol.clone() }
         out.push(kafka.protocol.DescribedGroup { error: .None, group_id: id.clone(), state: mem_group_state(g), protocol_type: g.protocol_type.clone(), protocol, members })
@@ -541,7 +541,7 @@ priv fn mem_offset_delete(mut s: MemState, node: kafka.protocol.NodeId, req: kaf
     let subscribed: Vec<str> = []
     for m in g.members {
         if g.protocol_type == "consumer" {
-            if (try kafka.protocol.decode_subscription(m.metadata)) is .Ok(sub) {
+            if (try kafka.protocol.decode_subscription(member_metadata(m, g.protocol))) is .Ok(sub) {
                 for t in sub.topics {
                     if !subscribed.contains(t) {
                         subscribed.push(t.clone())

@@ -93,7 +93,9 @@ pub service MemoryControl {
     fn early_requests() -> u64;
     /// Faults scripted and not fired yet.
     fn pending_faults() -> u64;
-    /// A member that only exists to be assigned partitions. Starts a rebalance.
+    /// A member that only exists to be assigned partitions. Starts a rebalance. It takes whichever
+    /// protocol (assignor) the group runs, says it owns what it was last assigned, and gives partitions
+    /// up at once: with `cooperative-sticky`, a ghost that loses some starts the second round.
     fn add_member(group_id: str, member_id: str, topics: Vec<str>);
     /// Starts a rebalance: heartbeats answer REBALANCE_IN_PROGRESS until the member rejoins.
     fn rebalance(group_id: str);
@@ -278,10 +280,16 @@ priv struct MemTopic {
 priv struct MemMember {
     member_id: str
     group_instance_id: Option<str> = .None
-    metadata: Vec<u8>
+    /// The protocols (assignors) the member offered in its last JoinGroup, in its order of preference,
+    /// with its metadata for each. A ghost offers none and takes whichever the group runs.
+    protocols: Vec<kafka.protocol.GroupProtocol> = []
+    /// A ghost's topics: its metadata is made up from them for whichever protocol the group runs.
+    topics: Vec<str> = []
     ghost: bool = false
-    /// The generation this member last joined.
+    /// The generation this member last joined, or was counted into (see `MemState.join`).
     joined: i32 = -1
+    /// The generation this member last sent a JoinGroup in itself.
+    rejoined: i32 = -1
     assignment: Vec<u8> = []
     /// The generation whose assignment (from the leader's SyncGroup) this member was given.
     synced_at: i32 = -1
@@ -303,8 +311,11 @@ priv struct MemGroup {
     pending: Vec<str> = []
     /// Whether the leader has handed out the current generation's assignment.
     synced: bool = false
-    /// The protocol type its members joined with ("consumer"), and the protocol (assignor) chosen.
+    /// The protocol type its members joined with ("consumer").
     protocol_type: str = ""
+    /// The generation `leader` was chosen for: once every real member has joined it.
+    leader_at: i32 = -1
+    /// The protocol (assignor) the group runs, chosen by the members' votes.
     protocol: str = ""
 }
 
@@ -504,10 +515,9 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
     }
 
     fn add_member(group_id: str, member_id: str, topics: Vec<str>) {
-        let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: topics.clone() })
         state.with_mutex { s =>
             let g = s.take_group(group_id)
-            g.members.push(MemMember { member_id: member_id.clone(), metadata: metadata.clone(), ghost: true })
+            g.members.push(MemMember { member_id: member_id.clone(), topics: topics.clone(), ghost: true })
             if g.protocol_type == "" {
                 g.protocol_type = "consumer"
                 g.protocol = "range"
@@ -1394,7 +1404,14 @@ priv fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> fro
     .None
 }
 
-/// JoinGroup completes at once: a new generation with every member, led by the first real one.
+/// JoinGroup completes at once; the generation's assignment waits for the last member to join it.
+/// With one real member every join starts a generation, which it leads. With more, a join counts the
+/// other members in with what they last sent, a member that hasn't got the current generation's
+/// assignment yet joins that generation instead of starting another, and the first member to join
+/// once every real member has joined the generation leads it, so the leader sees every member's
+/// current subscription, as on a real broker. A member that joins before that is told no leader yet.
+/// The group runs the protocol every real member offers that most of them prefer; a member that
+/// shares none with the others is refused with INCONSISTENT_GROUP_PROTOCOL.
 priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.JoinGroupResponse {
     let fresh_id = "member-${s.next_member}"
     s.heard_from(req.group_id, req.member_id)
@@ -1406,15 +1423,21 @@ priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err
         s.next_member += 1
         return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error: err, generation_id: -1, protocol_name: "", leader: "", member_id: fresh_id, members: [] }
     }
-    if err.is_some() {
-        s.put_group(g)
-        return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error: err, generation_id: -1, protocol_name: "", leader: "", member_id: req.member_id.clone(), members: [] }
-    }
     let known = for m in g.members {
         if m.member_id == req.member_id && !m.ghost {
             break true
         }
     } else { false }
+    let shared = for m in g.members {
+        if !m.ghost && m.member_id != req.member_id && !shares_protocol(m.protocols, req.protocols) {
+            break false
+        }
+    } else { true }
+    let code: Option<kafka.protocol.ErrorCode> = if err.is_some() { err } else if !shared { .Some(.InconsistentGroupProtocol) } else { .None }
+    if code.is_some() {
+        s.put_group(g)
+        return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error: code, generation_id: -1, protocol_name: "", leader: "", member_id: req.member_id.clone(), members: [] }
+    }
     let own_synced = for m in g.members {
         if m.member_id == req.member_id && !m.ghost {
             break m.synced_at
@@ -1423,43 +1446,44 @@ priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err
     let handed_out = req.member_id != "" && g.pending.contains(req.member_id)
     g.pending.retain { id => id != req.member_id }
     let member_id = if req.member_id != "" && (known || handed_out) { req.member_id.clone() } else { fresh_id }
-    let metadata: Vec<u8> = if req.protocols.is_empty() { [] } else { req.protocols[0].metadata.clone() }
-    let protocol_name = if req.protocols.is_empty() { "" } else { req.protocols[0].name.clone() }
     let session_ns: u64 = if req.session_timeout_ms > 0 { req.session_timeout_ms.to_u64() * 1_000_000 } else { 0 }
     if known {
         for m in mut g.members {
             if m.member_id == member_id {
-                m.metadata = metadata.clone()
+                m.protocols = req.protocols.clone()
                 m.session_ns = session_ns
             }
         }
     } else {
-        g.members.push(MemMember { member_id: member_id.clone(), group_instance_id: req.group_instance_id.clone(), metadata: metadata.clone(), seen_ns: s.now_ns, session_ns })
+        g.members.push(MemMember { member_id: member_id.clone(), group_instance_id: req.group_instance_id.clone(), protocols: req.protocols.clone(), seen_ns: s.now_ns, session_ns })
     }
-    // JoinGroup completes at once. With one real member every join starts a generation. With more,
-    // the coordinator acts as if the others rejoined right away with what they last sent: a known
-    // member that hasn't got the current generation's assignment yet joins that generation instead
-    // of starting another, so members rejoining one after the other settle on one generation.
     let bump = g.real_members() < 2 || !known || g.rebalancing || own_synced == g.generation
     if bump {
         g.generation += 1
         g.rebalancing = false
         g.synced = false
     }
-    let leader = for m in g.members {
-        if !m.ghost {
-            break m.member_id.clone()
-        }
-    } else { member_id.clone() }
-    g.leader = leader.clone()
     let generation = g.generation
-    let members: Vec<kafka.protocol.JoinGroupMember> = []
     for m in mut g.members {
         if bump || m.member_id == member_id {
             m.joined = generation
         }
-        if leader == member_id {
-            members.push(kafka.protocol.JoinGroupMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), metadata: m.metadata.clone() })
+        if m.member_id == member_id {
+            m.rejoined = generation
+        }
+    }
+    let everyone = g.members.all { m => m.ghost || m.rejoined == generation }
+    if g.leader_at != generation && everyone {
+        g.leader = member_id.clone()
+        g.leader_at = generation
+        g.protocol = chosen_protocol(g.members)
+    }
+    let protocol_name = if g.leader_at == generation { g.protocol.clone() } else { chosen_protocol(g.members) }
+    let leader = if g.leader_at == generation { g.leader.clone() } else { "" }
+    let members: Vec<kafka.protocol.JoinGroupMember> = []
+    if leader == member_id {
+        for m in g.members {
+            members.push(kafka.protocol.JoinGroupMember { member_id: m.member_id.clone(), group_instance_id: m.group_instance_id.clone(), metadata: member_metadata(m, protocol_name) })
         }
     }
     g.protocol_type = req.protocol_type.clone()
@@ -1472,26 +1496,114 @@ priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err
     r
 }
 
+/// Whether two members offer a protocol in common.
+priv fn shares_protocol(a: [kafka.protocol.GroupProtocol], b: [kafka.protocol.GroupProtocol]) -> bool {
+    a.any { x => b.any { y => x.name == y.name } }
+}
+
+/// The protocol the group runs: of those every real member offers, the one most members list first
+/// among them (Kafka's vote); a tie goes to the first member's order.
+priv fn chosen_protocol(members: [MemMember]) -> str {
+    let real: Vec<MemMember> = [m.clone() for m in members if !m.ghost]
+    if real.is_empty() {
+        return ""
+    }
+    let candidates: Vec<str> = []
+    for p in real[0].protocols {
+        if (real.all { m => m.protocols.any { q => q.name == p.name } }) {
+            candidates.push(p.name.clone())
+        }
+    }
+    let best = ""
+    let best_votes: u64 = 0
+    for c in candidates {
+        let votes: u64 = 0
+        for m in real {
+            let first = for p in m.protocols {
+                if candidates.contains(p.name) {
+                    break p.name.clone()
+                }
+            } else { "" }
+            if first == c {
+                votes += 1
+            }
+        }
+        if votes > best_votes {
+            best = c.clone()
+            best_votes = votes
+        }
+    }
+    best
+}
+
+/// What the leader sees of `m` for `protocol`: what it sent, or for a ghost a subscription to its
+/// topics owning what it was last assigned, in the generation it was assigned that.
+fn member_metadata(m: MemMember, protocol: str) -> Vec<u8> {
+    if !m.ghost {
+        for p in m.protocols {
+            if p.name == protocol {
+                return p.metadata.clone()
+            }
+        }
+        return Vec.new()
+    }
+    let owned = (try kafka.protocol.decode_assignment(m.assignment)).ok()
+    let partitions: Vec<kafka.protocol.TopicPartitions> = match owned {
+        .Some(a) => a.partitions.clone()
+        .None => []
+    }
+    kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: m.topics.clone(), owned_partitions: partitions, generation_id: m.synced_at })
+}
+
+/// The partitions `m` says it owns in its subscription for `protocol` (the cooperative protocol's
+/// owned partitions; an eager member says none).
+priv fn claimed(m: MemMember, protocol: str) -> Vec<kafka.protocol.TopicPartitions> {
+    let raw = member_metadata(m, protocol)
+    match (try kafka.protocol.decode_subscription(raw)).ok() {
+        .Some(sub) => sub.owned_partitions.clone()
+        .None => []
+    }
+}
+
 /// The leader's SyncGroup hands out the generation's assignment. A follower that syncs before the
-/// leader has gets nothing for now; its next heartbeat tells it to rejoin and pick its share up.
+/// leader has keeps, for now, what its subscription says it owns (nothing for an eager member), as a
+/// member waiting on a real broker would; its next heartbeat tells it to rejoin and pick its share up.
+/// With `cooperative-sticky`, a ghost the leader took partitions from rejoins at once, which starts the
+/// second round.
 priv fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.SyncGroupResponse {
     let code = if err.is_some() { err } else { s.membership_error(req.group_id, req.member_id, req.generation_id, false) }
     if code.is_some() {
         return kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error: code, assignment: [] }
     }
     let g = s.take_group(req.group_id)
-    if req.member_id == g.leader {
+    let generation = g.generation
+    if req.member_id == g.leader && g.leader_at == generation {
+        let cooperative = g.protocol == "cooperative-sticky"
+        let gave_up = false
         for a in req.assignments {
             for m in mut g.members {
                 if m.member_id == a.member_id {
+                    if m.ghost {
+                        gave_up = gave_up || (cooperative && loses_partitions(m.assignment, a.assignment))
+                        m.synced_at = generation
+                    }
                     m.assignment = a.assignment.clone()
                 }
             }
         }
         g.synced = true
+        if gave_up {
+            g.rebalancing = true
+        }
     }
-    let generation = g.generation
-    let mine: Vec<u8> = if !g.synced { Vec.new() } else {
+    let mine: Vec<u8> = if !g.synced {
+        let interim = for m in g.members {
+            if m.member_id == req.member_id {
+                break claimed(m, g.protocol)
+            }
+        } else { Vec.new() }
+        if interim.is_empty() { Vec.new() } else { kafka.protocol.encode_assignment(kafka.protocol.Assignment { partitions: interim }) }
+    } else {
         for m in mut g.members {
             if m.member_id == req.member_id {
                 m.synced_at = generation
@@ -1501,6 +1613,21 @@ priv fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err
     }
     s.put_group(g)
     kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error: .None, protocol_type: req.protocol_type.clone(), protocol_name: req.protocol_name.clone(), assignment: mine }
+}
+
+/// Whether the assignment `after` lacks a partition `before` had.
+priv fn loses_partitions(before: [u8], after: [u8]) -> bool {
+    let .Some(old) = (try kafka.protocol.decode_assignment(before)).ok() else { return false }
+    let .Some(new) = (try kafka.protocol.decode_assignment(after)).ok() else { return true }
+    for tp in old.partitions {
+        for p in tp.partitions {
+            let kept = new.partitions.any { n => n.topic == tp.topic && n.partitions.contains(p) }
+            if !kept {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// The coordinator heard from `member_id`. With more than one real member, members whose session timed

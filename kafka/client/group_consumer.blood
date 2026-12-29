@@ -979,9 +979,10 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         g.live.member = .Joined { id: member_id.clone(), generation }
         g.live.last_heartbeat_ns = Kafka.now()
         if !revoked.is_empty() {
-            g.release(revoked)
-            // KIP-429: having given partitions up, rejoin so the group can hand them on.
+            // KIP-429: having given partitions up, rejoin so the group can hand them on. A failed commit
+            // fails this poll, once the revoked partitions are gone; the next one rejoins.
             g.live.member = .Rebalancing { id: member_id.clone(), generation }
+            g.release(revoked)?
         }
         break
     }
@@ -1010,13 +1011,16 @@ priv fn GroupConsumer.update_assignment(mut g: GroupConsumer, assignment: kafka.
 }
 
 /// Cooperative: commits the accepted progress (with the new generation, before anyone else is given
-/// the revoked partitions), then forgets the revoked partitions' progress. If the commit fails, that
-/// progress is dropped and the next owner fetches the records again.
-priv fn GroupConsumer.release(mut g: GroupConsumer, revoked: Vec<TopicPartition>) needs { Kafka } {
-    let _ = try g.commit_accepted()
+/// the revoked partitions), then forgets the revoked partitions' progress either way: if the commit
+/// fails (and the failure is returned), their next owner fetches those records again.
+priv fn GroupConsumer.release(mut g: GroupConsumer, revoked: Vec<TopicPartition>) needs { Kafka } fails { ClientError } {
+    let committed = try g.commit_accepted()
     g.processed.retain { o => !revoked.contains(TopicPartition { topic: o.topic.clone(), partition: o.partition }) }
     if g.processed.is_empty() {
         g.uncommitted = false
+    }
+    if committed is .Err(e) {
+        fail e
     }
 }
 
