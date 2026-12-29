@@ -212,7 +212,7 @@ line) with the Java client.
 
 | Folder | What the cases do | Refusal |
 |---|---|---|
-| `sealed/` | write fields `kafka` seals | `sealed_field_write` |
+| `sealed/` | write fields `kafka` seals, or call its package-private service operations | `sealed_field_write` |
 | `refined/` | write counts `kafka` refines to be positive | `contract_violation_static` |
 | `hidden/` | use items `kafka` keeps private | `unbound_name` |
 | `methods/` | call methods `kafka` keeps private | `dot_call` |

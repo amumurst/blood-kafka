@@ -61,3 +61,9 @@ pub fn forge_event() needs { kafka.Kafka } {
 pub fn take_observed_events() -> Vec<kafka.Event> needs { kafka.Kafka } {
     kafka.Kafka.take_events()
 }
+
+/// Tokens reach a connection only through `Network.Tokens`, from the `TokenSource` provided with it;
+/// reading them back from the network (or overriding the op in a layer of your own) is refused.
+pub fn token_by_hand() needs { kafka.Network } {
+    let _ = try kafka.Network.oauth_token()
+}
