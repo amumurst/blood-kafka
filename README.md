@@ -941,6 +941,15 @@ same bytes), an idempotent produce takes `DUPLICATE_SEQUENCE_NUMBER` as already 
 with `MESSAGE_TOO_LARGE` or `RECORD_LIST_TOO_LARGE`, a join retries
 `MEMBER_ID_REQUIRED` with the id it was given, and `create_topics(.., .CreateIfMissing)` accepts `TOPIC_ALREADY_EXISTS`.
 
+## Quotas and throttling
+
+A broker over a client quota answers at once and asks the client, with the response's `throttle_time_ms`, to
+send nothing more on that connection for a while (KIP-219). The client honours it as the Java client does,
+which mutes the connection: the next request to that broker waits until the time is up, on the layer's clock.
+Requests to other brokers don't wait. In every version this client speaks, every response but ApiVersions and
+the SASL ones carries the field, so a throttle from any of them holds the broker (a `Produce` with acks=0 gets no
+response, so it can't be throttled this way).
+
 ## Protocol versions
 
 Each connection starts with ApiVersions. Then, for every API, the client uses the newest version that both it and
@@ -1093,8 +1102,11 @@ versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as th
 - `delay_next(api, by)` applies and answers the next one, but the reply takes `by` of `std.sys.Clock` time.
   Under `std.sys.Clock.Test` the wait is instant and moves the test clock; past the client's request timeout
   the client sees a timeout (and the write still happened).
+- `throttle_next(api, by)` applies and answers the next one with `throttle_time_ms` set to `by`, and holds the
+  connection that long, as a broker over a quota does. `early_requests()` counts requests that arrived on a
+  held connection, which a client honouring the throttle never sends.
 - `fault_after(api, skip, fault)` hits a later request: `skip` requests for that API pass untouched first.
-  `fault` is a `MemoryFault` (`.Drop`, `.DropReply`, `.Error { code }`, `.Delay { ms }`). Faults for one API
+  `fault` is a `MemoryFault` (`.Drop`, `.DropReply`, `.Error { code }`, `.Delay { ms }`, `.Throttle { ms }`). Faults for one API
   queue up in the order scripted and each fires once; `pending_faults()` counts those not fired yet.
 - `add_node()` adds a node (node `n` listens on `memory_port(n)`); `move_leader(topic, partition, node)` and
   `move_coordinator(group_or_transactional_id, node)` move work to it. Metadata and FindCoordinator show the

@@ -177,6 +177,9 @@ priv linear struct Cluster {
     controller: Option<kafka.protocol.NodeId>
     /// Jitter for retry backoffs, seeded from `Network.entropy` when the layer starts.
     rng: std.rand.Rng
+    /// Brokers that asked for a pause (KIP-219), with the `Clock.now` reading it ends at: no request goes
+    /// to them before then.
+    throttled: Map<kafka.protocol.NodeId, u64>
 }
 
 
@@ -261,7 +264,7 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
 }
 
 /// Connects (see `Cluster.connect`) and puts the cluster behind a lock.
-priv fn connect_cell(move config: ClientConfig) -> std.sync.Shared<std.sync.Mutex<Cluster>> needs { Network } fails { ClientError } {
+priv fn connect_cell(move config: ClientConfig) -> std.sync.Shared<std.sync.Mutex<Cluster>> needs { Network, std.sys.Clock } fails { ClientError } {
     let c = Cluster.connect(move config)?
     std.sync.Shared.new_mutex(c)
 }
@@ -281,11 +284,11 @@ priv fn sleep_until(wait: u64, deadline: u64) needs { std.sys.Clock } {
 }
 
 /// Connects to the first reachable bootstrap server and loads the broker list.
-priv fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network } fails { ClientError } {
+priv fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network, std.sys.Clock } fails { ClientError } {
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
-    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng }
+    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new() }
     errdefer c.close()
     let empty: Vec<str> = []
     c.refresh_metadata(empty)?
@@ -407,7 +410,7 @@ priv fn retry_wait(attempt: u32) needs { Kafka } {
 }
 
 /// `call_target` inside the layer, for the requests the cluster makes itself (metadata).
-priv fn Cluster.call_target<A: kafka.protocol.ApiKind>(mut c: Cluster, target: Target, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn Cluster.call_target<A: kafka.protocol.ApiKind>(mut c: Cluster, target: Target, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Clock } fails { ClientError } {
     let p = c.prepare(target)?
     let version = pick_version<A>(p.versions, .None)?
     let frame = encode(header_of(version, p))
@@ -416,7 +419,7 @@ priv fn Cluster.call_target<A: kafka.protocol.ApiKind>(mut c: Cluster, target: T
 }
 
 /// `call_any` inside the layer.
-priv fn Cluster.call_any<A: kafka.protocol.ApiKind>(mut c: Cluster, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn Cluster.call_any<A: kafka.protocol.ApiKind>(mut c: Cluster, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Clock } fails { ClientError } {
     let last: Option<ClientError> = .None
     for target in c.targets() {
         let r = try c.call_target(target, encode)
@@ -479,12 +482,14 @@ priv fn Cluster.release(mut c: Cluster, target: Target, move conn: Link) needs {
     }
 }
 
-priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
+priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock } fails { ClientError } {
+    c.wait_out_throttle(target)
     let taken = c.take_connection(target)?
     let conn = c.check_speaks(move taken, sent)?
     let result = try conn.round_trip(sent.header, sent.correlation_id, frame, sent.timeout_ms)
     match move result {
         .Ok(body) => {
+            c.note_throttle(target, sent, body)
             c.release(target, move conn)
             body
         }
@@ -495,7 +500,8 @@ priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]
     }
 }
 
-priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) needs { Network } fails { ClientError } {
+priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) needs { Network, std.sys.Clock } fails { ClientError } {
+    c.wait_out_throttle(target)
     let taken = c.take_connection(target)?
     let conn = c.check_speaks(move taken, sent)?
     let result = try Network.send(mut conn, frame)
@@ -518,7 +524,7 @@ priv fn Cluster.exchange_on<A: kafka.protocol.ApiKind>(mut c: Cluster, mut conn:
 }
 
 /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
-priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network } fails { ClientError } {
+priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network, std.sys.Clock } fails { ClientError } {
     let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
     let reply = c.call_any { h => kafka.protocol.encode_metadata_request(h, names, false) }?
     let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
@@ -548,7 +554,7 @@ priv fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network 
 }
 
 /// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
-priv fn Cluster.ensure_topics(mut c: Cluster, topics: [str]) needs { Network } fails { ClientError } {
+priv fn Cluster.ensure_topics(mut c: Cluster, topics: [str]) needs { Network, std.sys.Clock } fails { ClientError } {
     let missing: Vec<str> = []
     for t in topics {
         if !c.topics.contains(t) && !missing.contains(t) {
@@ -806,5 +812,25 @@ priv fn Cluster.retry_backoff_ns(mut c: Cluster, attempt: u32) -> u64 {
 priv fn Cluster.remember_broker(mut c: Cluster, node: kafka.protocol.NodeId, host: str, port: u16) {
     if !c.brokers.contains(node) {
         c.brokers.insert(node, BrokerAddress { host: host.clone(), port })
+    }
+}
+
+/// Waits until `target` no longer throttles this client, if it asked to (KIP-219): the Java client mutes
+/// the connection for that long, and a request sent sooner would only wait on the broker's side.
+priv fn Cluster.wait_out_throttle(mut c: Cluster, target: Target) needs { std.sys.Clock } {
+    let .Node(node) = target else { return }
+    let .Some(until) = c.throttled.remove(node) else { return }
+    let now = std.sys.Clock.now()
+    if until > now {
+        std.sys.Clock.sleep(std.time.nanos(until - now))
+    }
+}
+
+/// Remembers the pause a response from `target` asked for, if any.
+priv fn Cluster.note_throttle(mut c: Cluster, target: Target, sent: Sent, body: [u8]) needs { std.sys.Clock } {
+    let .Node(node) = target else { return }
+    let ms = kafka.protocol.throttle_time_ms(sent.key, sent.version, body)
+    if ms > 0 {
+        c.throttled.insert(node, std.sys.Clock.now() + ms * 1_000_000)
     }
 }

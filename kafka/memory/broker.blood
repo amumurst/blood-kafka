@@ -53,6 +53,10 @@ pub enum MemoryFault {
     /// Apply the request and answer, but the reply takes `ms` of `std.sys.Clock` time to arrive. Past
     /// the client's request timeout the client sees a timeout and the reply is lost.
     Delay { ms: u64 }
+    /// Apply the request and answer with `throttle_time_ms` set to `ms`, then hold the connection for that
+    /// long, as a broker over a quota does (KIP-219). A request sent on it sooner counts as early
+    /// (`MemoryControl.early_requests`).
+    Throttle { ms: u64 }
 }
 
 /// Scripts the memory broker. Only meaningful under `provide { Network.Memory }`.
@@ -76,6 +80,12 @@ pub service MemoryControl {
     fn delay_next(api_key: i16, by: std.time.Duration);
     /// `fault` hits a later request for `api_key`: `skip` requests pass untouched first.
     fn fault_after(api_key: i16, skip: u64, fault: MemoryFault);
+    /// The next request for `api_key` is applied and answered with `throttle_time_ms` set to `by`, and the
+    /// connection is held for that long (KIP-219).
+    fn throttle_next(api_key: i16, by: std.time.Duration);
+    /// How many requests arrived on a connection the broker was still holding after a throttled reply:
+    /// requests a client that honours `throttle_time_ms` doesn't send.
+    fn early_requests() -> u64;
     /// Faults scripted and not fired yet.
     fn pending_faults() -> u64;
     /// A member that only exists to be assigned partitions. Starts a rebalance.
@@ -316,6 +326,10 @@ priv struct MemState {
     coordinators: Map<str, kafka.protocol.NodeId> = Map.new()
     /// The broker's `message.max.bytes`: a bigger batch is refused with MESSAGE_TOO_LARGE.
     max_message_bytes: u64 = 1_048_588
+    /// Links held after a throttled reply, with the `Clock.now` reading the hold ends at.
+    muted: Map<u64, u64> = Map.new()
+    /// Requests that arrived on a held link.
+    early: u64 = 0
 }
 
 /// The seed of the next `Network.entropy` draw.
@@ -353,7 +367,7 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
         let now = std.sys.Clock.now()
         let outcome = state.with_mutex { s =>
             s.now_ns = now
-            s.serve(id, frame)
+            s.serve(id, frame, now)
         }
         match move outcome {
             .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
@@ -428,6 +442,15 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
 
     fn pending_faults() -> u64 {
         state.with_mutex { s => s.faults.len() }
+    }
+
+    fn throttle_next(api_key: i16, by: std.time.Duration) {
+        let ms: u64 = if by.ns <= 0 { 0 } else { by.ns.to_u64() / 1_000_000 }
+        state.with_mutex { s => s.faults.push(MemFault { api_key, skip: 0, fault: .Throttle { ms } }) }
+    }
+
+    fn early_requests() -> u64 {
+        state.with_mutex { s => s.early }
     }
 
     fn add_member(group_id: str, member_id: str, topics: Vec<str>) {
@@ -890,13 +913,16 @@ priv fn MemState.fault(mut s: MemState, api_key: i16) -> Option<MemoryFault> {
     .Some(fault)
 }
 
-priv fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
+priv fn MemState.serve(mut s: MemState, link: u64, frame: [u8], now: u64) -> MemOutcome {
     if s.closed.contains(link) || frame.len() < 4 {
         return .Drop
     }
+    if (s.muted.lookup(link) ?? 0) > now {
+        s.early += 1
+    }
     let node = s.links.lookup(link) ?? MEMORY_NODE
     let d = kafka.wire.Decoder.new(frame[4..frame.len()])
-    let r = try s.dispatch(node, mut d)
+    let r = try s.dispatch(node, mut d, link, now)
     match move r {
         .Ok(outcome) => outcome
         // A request this broker can't parse: a real broker would close the connection too.
@@ -905,7 +931,7 @@ priv fn MemState.serve(mut s: MemState, link: u64, frame: [u8]) -> MemOutcome {
 }
 
 /// Counts the request, applies the fault scripted for it (if any) and serves it on `node`.
-priv fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder) -> MemOutcome fails { kafka.wire.Error } {
+priv fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: kafka.wire.Decoder, link: u64, now: u64) -> MemOutcome fails { kafka.wire.Error } {
     let h = kafka.protocol.decode_request_header(mut d)?
     let count = (s.counts.lookup(h.api_key) ?? 0) + 1
     s.counts.insert(h.api_key, count)
@@ -924,6 +950,14 @@ priv fn MemState.dispatch(mut s: MemState, node: kafka.protocol.NodeId, mut d: k
             let outcome = s.answer(node, h, mut d, .None)?
             match move outcome {
                 .Reply { frame } => .Delayed { frame, delay_ms: ms }
+                other => other
+            }
+        }
+        .Some(MemoryFault.Throttle { ms }) => {
+            let outcome = s.answer(node, h, mut d, .None)?
+            s.muted.insert(link, now + ms * 1_000_000)
+            match move outcome {
+                .Reply { frame } => .Reply { frame: with_throttle(frame, h, ms) }
                 other => other
             }
         }
@@ -1944,4 +1978,23 @@ priv fn offset_for_time(mp: MemPartition, at: i64, end: i64) -> (i64, i64) {
         }
     }
     (-1, -1)
+}
+
+/// A response frame (size, header, body) to request `h` with its `throttle_time_ms` set to `ms`: the
+/// first field of the body, or for Produce the last before the tagged fields.
+priv fn with_throttle(move frame: Vec<u8>, h: kafka.protocol.RequestHeader, ms: u64) -> Vec<u8> {
+    let .Some(api) = kafka.protocol.api_of(h.api_key) else { return frame }
+    let flexible = api.is_flexible(h.api_version)
+    let header: u64 = if flexible && h.api_key != kafka.protocol.API_VERSIONS.key { 5 } else { 4 }
+    let at: u64 = if h.api_key == kafka.protocol.PRODUCE.key {
+        frame.len() - (if flexible { 5 } else { 4 })
+    } else {
+        4 + header
+    }
+    if at + 4 > frame.len() {
+        return frame
+    }
+    let out = frame
+    out.put_u32_be(at, std.num.min(ms, std.i32.MAX.to_u64()).to_u32())
+    out
 }

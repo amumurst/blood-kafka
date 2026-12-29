@@ -1,0 +1,25 @@
+/// Broker throttling (KIP-219): a response's `throttle_time_ms`, wherever its API keeps it.
+namespace kafka.protocol
+
+/// The `throttle_time_ms` of a response body of API `key` in `version`, in milliseconds: how long the
+/// broker asks the client to send nothing more on the connection (KIP-219). 0 when the response carries
+/// none (ApiVersions, the SASL APIs), when it is negative, or when the body is too short to hold it.
+///
+/// Every version this client speaks puts it first in the body, except Produce, which puts it after the
+/// partitions, so a Produce body is decoded to find it.
+pub fn throttle_time_ms(key: i16, version: i16, body: [u8]) -> u64 {
+    if key == API_VERSIONS.key || key == SASL_HANDSHAKE.key || key == SASL_AUTHENTICATE.key {
+        return 0
+    }
+    let d = kafka.wire.Decoder.new(body)
+    let ms: i32 = if key == PRODUCE.key {
+        let decoded = try decode_produce_response(mut d, Version<ProduceApi> { number: version })
+        match decoded {
+            .Ok(r) => r.throttle_time_ms
+            .Err(_) => 0
+        }
+    } else {
+        d.i32() ?? 0
+    }
+    if ms <= 0 { 0 } else { ms.to_u64() }
+}

@@ -1,0 +1,89 @@
+namespace kafka
+
+// Broker throttling (KIP-219) against the memory broker: a response's throttle_time_ms holds the next
+// request to that broker, on the test clock, and only that broker.
+
+/// Has the broker throttle its reply to the next request for `api_key` by two seconds, and checks the
+/// request after it waits that out, so the broker sees no early request.
+fn scenario_throttle_holds_the_next_request(api_key: i16) needs { Kafka, MemoryControl, std.sys.Clock } fails { ClientError } {
+    let _ = send_plain([memory_record(0, "warm-up")])?
+    MemoryControl.throttle_next(api_key, std.time.seconds(2))
+    let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(10) })
+    cons.assign("t", .Some([0]), .Earliest)?
+    // A produce, then a poll (ListOffsets and Fetch), then a produce: whichever reply is throttled, the
+    // request after it goes to the same broker and waits.
+    let started = std.sys.Clock.now()
+    let _ = send_plain([memory_record(0, "throttled")])?
+    let _ = cons.poll()?
+    let _ = send_plain([memory_record(0, "after")])?
+    let waited = std.sys.Clock.now() - started
+    check(waited >= 2_000_000_000, "the request after the throttled reply waited two seconds, not ${waited / 1_000_000} ms")?
+    check(MemoryControl.early_requests() == 0, "no request arrived while the broker held the connection")?
+}
+
+test "memory: a throttled Produce reply holds the next request to that broker" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            scenario_throttle_holds_the_next_request(kafka.protocol.PRODUCE.key)?
+        }
+    }
+}
+
+test "memory: a throttled Produce reply in a classic version (Kafka 2.1) holds the next request too" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.offer_versions(kafka_2_1_versions())
+        provide { Kafka.Live(memory_config()) } {
+            scenario_throttle_holds_the_next_request(kafka.protocol.PRODUCE.key)?
+            assert MemoryControl.version_used(kafka.protocol.PRODUCE.key) == 7
+        }
+    }
+}
+
+test "memory: a throttled Fetch or ListOffsets reply holds the next request to that broker" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            scenario_throttle_holds_the_next_request(kafka.protocol.LIST_OFFSETS.key)?
+        }
+    }
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            scenario_throttle_holds_the_next_request(kafka.protocol.FETCH.key)?
+        }
+    }
+}
+
+test "memory: a throttle holds only the broker that asked for it" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let other = MemoryControl.add_node()
+        MemoryControl.move_leader("t", 1, other)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(1, "b")])?
+            MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(5))
+            let _ = send_plain([memory_record(0, "throttled")])?
+            let started = std.sys.Clock.now()
+            let _ = send_plain([memory_record(1, "free")])?
+            assert std.sys.Clock.now() == started
+            let _ = send_plain([memory_record(0, "held")])?
+            assert std.sys.Clock.now() - started >= 5_000_000_000
+            assert MemoryControl.early_requests() == 0
+        }
+    }
+}
+
+test "memory: without a throttle nothing waits" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let started = std.sys.Clock.now()
+            for i in 0..5 {
+                let _ = send_plain([memory_record(0, "r$i")])?
+            }
+            assert std.sys.Clock.now() == started
+        }
+    }
+}
