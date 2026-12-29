@@ -63,7 +63,7 @@ test "tls broker: produces and consumes over TLS" {
         c.create_topics([NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
         // A large value spans several TLS records (16 KiB each).
         let big: Vec<u8> = Vec.filled(100_000, 0x61u8)
-        let sent = c.produce(ProduceConfig {}, [ProducerRecord { topic: topic.clone(), value: .Some(big.clone()) }])?
+        let sent = send_plain(mut c, [ProducerRecord { topic: topic.clone(), value: .Some(big.clone()) }])?
         assert sent.len() == 1
         let consumer = Consumer.new(ConsumerConfig {})
         consumer.assign(mut c, topic, .Some([0]), .Offset { offset: sent[0].offset })?

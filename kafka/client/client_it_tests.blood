@@ -80,7 +80,7 @@ fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) ne
         ProducerRecord { topic: t.produce.clone(), key: bytes("foobar"), value: bytes("three") },
         ProducerRecord { topic: t.produce.clone(), value: bytes("no key") },
     ]
-    let meta = c.produce(ProduceConfig { compression: .Lz4 }, records)?
+    let meta = send_records(mut c, ProducerConfig { delivery: .AllReplicas, compression: .Lz4 }, records)?
     check(meta.len() == 4, "one result per record")?
     check(meta[0].partition == partition_for_key(std.bytes.of_str("foobar"), 3).to_i32(), "foobar on its murmur2 partition")?
     check(meta[1].partition == partition_for_key(std.bytes.of_str("k"), 3).to_i32(), "k on its murmur2 partition")?
@@ -98,7 +98,7 @@ test "broker: producing to a missing topic fails with UnknownTopic after max_blo
         // A fresh name each run: a broker that auto-creates topics would leave a fixed one behind.
         let missing = "it-does-not-exist-${std.sys.Clock.now()}"
         let records: Vec<ProducerRecord> = [ProducerRecord { topic: missing.clone(), value: bytes("x") }]
-        let got = try { c.produce(ProduceConfig { max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
+        let got = try { send_records(mut c, ProducerConfig { delivery: .AllReplicas, max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
         assert got == missing
     }
 }
@@ -127,7 +127,7 @@ fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) n
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("b") },
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("c") },
     ]
-    let meta = c.produce(ProduceConfig { compression: .Zstd }, records)?
+    let meta = send_records(mut c, ProducerConfig { delivery: .AllReplicas, compression: .Zstd }, records)?
     let partition = meta[0].partition
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(200) })
     let parts: Vec<i32> = [partition]
@@ -167,7 +167,7 @@ test "memory: Latest starts after existing records, Earliest at the log start" {
 
 fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
     let seed: Vec<ProducerRecord> = [ProducerRecord { topic: t.offsets.clone(), value: bytes("seed") }]
-    let _ = c.produce(ProduceConfig {}, seed)?
+    let _ = send_plain(mut c, seed)?
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
     let parts: Vec<i32> = [0]
     cons.assign(mut c, t.offsets, .Some(parts.clone()), .Latest)?
@@ -238,7 +238,7 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
     let group = "it-group-${std.sys.Clock.now()}"
     let marker = "group-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics.clone())?
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
     defer g.close(mut c)
     let first = g.poll(mut c)?
     let joined = first.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty() && !r.lost
@@ -250,7 +250,7 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("first") },
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("second") },
     ]
-    let meta = c.produce(ProduceConfig {}, records)?
+    let meta = send_plain(mut c, records)?
     // Process only the first of the two: the commit covers it, and the second comes back.
     let seen: Vec<str> = []
     let deadline = deadline_in(30)
@@ -299,7 +299,7 @@ fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { N
     let group = "it-lease-${std.sys.Clock.now()}"
     let marker = "lease-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1 }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics)?
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1, topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
     defer g.close(mut c)
     let joined = g.poll(mut c)?
     let _ = g.commit(mut c, joined.release())?
@@ -307,7 +307,7 @@ fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { N
         ProducerRecord { topic: t.produce.clone(), partition: .Some(1), key: bytes(marker), value: bytes("a") },
         ProducerRecord { topic: t.produce.clone(), partition: .Some(1), key: bytes(marker), value: bytes("b") },
     ]
-    let meta = c.produce(ProduceConfig {}, records)?
+    let meta = send_plain(mut c, records)?
     // max_poll_records 1, so "a" comes alone. Released, it comes back before "b".
     let deliveries: Vec<str> = []
     let sizes_ok = true
@@ -353,7 +353,7 @@ test "broker: shares a group with a Java consumer" {
         defer c.close()
         let t = it_names()
         let topics: Vec<str> = [t.produce.clone()]
-        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1) }, ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest }, topics)?
+        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
         defer g.close(mut c)
         let start = std.sys.Clock.now()
         let last: str = ""
@@ -381,13 +381,13 @@ test "broker: shares a group with a Java consumer" {
 
 /// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
 fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network } fails { ClientError } {
-    let node = c.leader(topic, partition)?
+    let node = partition_leader(c, topic, partition)?
     let req = kafka.protocol.FetchRequest {
         max_wait_ms: 100,
         topics: [kafka.protocol.FetchTopic { topic: topic.clone(), partitions: [kafka.protocol.FetchPartition { partition, fetch_offset: offset }] }],
     }
-    let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
-    let r = try { kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)? } catch { e => fail decode_error("fetch", move e) }
+    let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    let r = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch { e => fail decode_error("fetch", move e) }
     try { kafka.records.decode_batches(r.topics[0].partitions[0].records)? } catch { e => fail ClientError.Records { error: e } }
 }
 
@@ -488,11 +488,11 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
         // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
         let idempotent = Producer.new(c, ProducerConfig {})?
         let _ = idempotent.send(mut c, [w.record("k1", "a")?])?
-        let _ = c.produce(ProduceConfig {}, [w.record("k2", "b")?])?
-        let _ = c.produce(ProduceConfig {}, [w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
+        let _ = send_plain(mut c, [w.record("k2", "b")?])?
+        let _ = send_plain(mut c, [w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
         // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
         std.sys.Clock.sleep(std.time.millis(300))
-        let _ = c.produce(ProduceConfig {}, [w.record("roll", "r")?])?
+        let _ = send_plain(mut c, [w.record("roll", "r")?])?
 
         // The cleaner runs every 15 s by default.
         let deadline = deadline_in(90)
@@ -514,7 +514,7 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
         assert batches.len() >= 1 && batches[0].base_offset == 0 && batches[0].records.is_empty()
 
         // A group reads the same, decodes the tombstone as a key without a value, and commits past the gaps.
-        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}" }, ConsumerConfig { max_wait: std.time.millis(100) }, [topic.clone()])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}", topics: [topic.clone()], consumer: ConsumerConfig { max_wait: std.time.millis(100) } })?
         defer g.close(mut c)
         let seen: Vec<str> = []
         let group_deadline = deadline_in(30)

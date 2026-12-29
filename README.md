@@ -92,10 +92,12 @@ for up to `max_block`. Records for other partitions go out meanwhile.
 | `ClientConfig.retry_backoff` | 100 ms | `retry.backoff.ms` |
 | `ClientConfig.retry_backoff_max` | 1 s | `retry.backoff.max.ms` |
 
-`ProduceConfig` and `TxnConfig` have the same `delivery_timeout` and `max_block`. Producing doesn't count retries,
-so `ClientConfig.retries` doesn't apply to it. The stateless `Client.produce` fails with the cause alone: without
-producer state, a retry after a failure can duplicate. In a transaction a failed `send` fails the transaction, and
-the abort hides whatever part of it was written from read_committed consumers.
+`TxnConfig` has the same `delivery_timeout` and `max_block`. Producing doesn't count retries, so
+`ClientConfig.retries` doesn't apply to it. `Producer` is the only way to produce outside a transaction:
+`delivery: .FireAndForget`, `.Leader` or `.AllReplicas` gives acks=0, 1 or all without idempotence, where a retry
+after a lost response can write a batch twice, and `SendError.in_doubt` says which records that may have happened
+to. In a transaction a failed `send` fails the transaction, and the abort hides whatever part of it was written
+from read_committed consumers.
 
 ## Consuming in a group
 
@@ -103,7 +105,7 @@ the abort hides whatever part of it was written from read_committed consumers.
 consumer's buffer without copying, and the compiler checks how you use it:
 
 ```blood
-let g = GroupConsumer.new(GroupConfig { group_id: "orders" }, ConsumerConfig {}, ["orders"])?
+let g = GroupConsumer.new(GroupConfig { group_id: "orders", topics: ["orders"] })?
 defer g.close(mut c)                        // linear too: commits accepted progress and leaves, or it won't compile
 loop {
     let lease = g.poll(mut c)?
@@ -712,11 +714,12 @@ The types make it impossible to send a version the broker didn't agree to:
   one: from the ranges agreed on a connection (`Versions.get<A>()`) or, on the serving side, from a request header
   checked against the offered range. A `Version<FetchApi>` can't be handed to the Produce encoder.
 - Encoders take a `Header<A>`, and decoders take the `Version<A>` the request went out in. The client hands the
-  header to the encoder through a closure, so library code never picks a version itself:
+  header to the encoder through a closure, so library code never picks a version itself. Inside the package
+  every request goes through one private `call`:
 
   ```blood
-  let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
-  let resp = kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)?
+  let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+  let resp = kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?
   ```
 - A connection's `Versions` is empty until the handshake has filled it, so before that nothing but ApiVersions
   can be encoded.
@@ -728,7 +731,7 @@ The error names the API and both ranges, e.g. `no common version of Fetch: this 
 12, the broker offers 4 to 9 (Kafka 2.1 or newer is required)`.
 
 Some features need a newer version than the minimum. These calls raise the floor for that one request
-(`Client.call_from`) and say what needs it, e.g. `static membership (a group instance id) needs JoinGroup versions 5
+(`CallOptions.feature` on that `call`) and say what needs it, e.g. `static membership (a group instance id) needs JoinGroup versions 5
 to 6, but the broker offers 0 to 4`.
 
 ### The ranges

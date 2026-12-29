@@ -1,0 +1,21 @@
+/// Code that must not compile: each function reaches for something `kafka` keeps private, so there is
+/// one way to do each thing. `tools/compile-fail/check.sh` expects `blood check` to refuse every one.
+namespace hidden
+
+/// Producing without a `Producer` would skip idempotence and the `SendError` bookkeeping.
+pub fn produce_statelessly() {
+    let _ = kafka.ProduceConfig {}
+}
+
+/// Raw requests would bypass retries, metadata refresh and the coordinator bookkeeping.
+pub fn raw_call(mut c: kafka.Client) {
+    let _ = kafka.call(mut c, 1, kafka.default_options()) { h => kafka.protocol.encode_metadata_request(h, .None, false) }
+}
+
+pub fn raw_leader(c: kafka.Client) {
+    let _ = kafka.partition_leader(c, "t", 0)
+}
+
+pub fn raw_acks() {
+    let _ = kafka.acks_code(kafka.delivery_acks(.Leader))
+}

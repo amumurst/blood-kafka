@@ -113,7 +113,7 @@ test "memory: retries back off exponentially up to the cap" {
             MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
         }
         let started = std.sys.Clock.now()
-        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let meta = send_plain(mut c, [memory_record(0, "a")])?
         let waited = std.sys.Clock.now() - started
         assert meta[0].offset == 0
         assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 7
@@ -130,12 +130,12 @@ test "memory: a produce during a leader election waits for the new leader" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         // The leader steps down, and the next metadata has no leader yet.
         MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
         MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
         MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
-        let r = try c.produce(ProduceConfig {}, [memory_record(0, "b")])
+        let r = try send_plain(mut c, [memory_record(0, "b")])
         assert r.is_ok()
         assert record_count(mut c, "t")? == 2
     }
@@ -146,7 +146,7 @@ test "memory: a topic that isn't there yet is waited for, up to max_block" {
         let c = memory_client()?
         defer c.close()
         let started = std.sys.Clock.now()
-        let r = try c.produce(ProduceConfig { max_block: std.time.seconds(3) }, [memory_record(0, "a")])
+        let r = try send_records(mut c, ProducerConfig { delivery: .AllReplicas, max_block: std.time.seconds(3) }, [memory_record(0, "a")])
         let waited = std.sys.Clock.now() - started
         assert r is .Err(ClientError.UnknownTopic { .. })
         assert waited >= 3_000_000_000 && waited < 5_000_000_000

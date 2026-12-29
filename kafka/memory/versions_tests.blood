@@ -32,11 +32,11 @@ test "memory: a Kafka 2.1 broker gets ApiVersions again in v2, then the oldest v
         // The first ApiVersions (v3) is refused; the client asks again in the broker's newest, v2.
         assert MemoryControl.requests(kafka.protocol.API_VERSIONS.key) == 2
         assert MemoryControl.version_used(kafka.protocol.API_VERSIONS.key) == 2
-        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
+        let meta = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
         assert meta.len() == 3
         assert meta[1].offset == 1
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         defer g.close(mut c)
         let l = g.poll(mut c)?
         let n = l.len()
@@ -109,8 +109,8 @@ test "memory: an API the broker doesn't offer fails where it is first needed" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
-        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         defer g.close(mut c)
         let polled = try g.poll(mut c)
         let message = match move polled {
@@ -133,7 +133,7 @@ test "memory: a static member needs a broker that knows group instance ids" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let g = GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "i-1" } }, ConsumerConfig {}, ["t"])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "i-1" }, topics: ["t"] })?
         defer g.close(mut c)
         let polled = try g.poll(mut c)
         let message = match move polled {
@@ -203,9 +203,9 @@ fn not_newest(ranges: [kafka.protocol.ApiVersionRange], required: [kafka.protoco
 /// What the profile tests do: produce, a group that consumes and commits, a transaction with an
 /// aborted one, and creating and deleting a topic. Topics `t` (2 partitions) and `TXN_TOPIC` must exist.
 fn scenario_everyday_client_work(mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
-    let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "b")])?
+    let meta = send_plain(mut c, [memory_record(0, "a"), memory_record(1, "b")])?
     check(meta.len() == 2, "one result per produced record")?
-    let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+    let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
     defer g.close(mut c)
     let l = g.poll(mut c)?
     let n = l.len()

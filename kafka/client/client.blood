@@ -103,7 +103,8 @@ pub fn Client.close(move c: Client) needs { Network } {
     Vec.drain_with(move conns) { move conn => Network.close(conn) }
 }
 
-pub fn Client.correlation_id(mut c: Client) -> i32 {
+/// The next request's correlation id.
+priv fn Client.correlation_id(mut c: Client) -> i32 {
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
     id
@@ -123,14 +124,14 @@ pub fn Client.broker_ids(c: Client) -> Vec<i32> {
 }
 
 /// A response body and the version it was asked in, which is the version to decode it in.
-pub struct Reply<A: kafka.protocol.ApiKind> {
+priv struct Reply<A: kafka.protocol.ApiKind> {
     pub body: Vec<u8>
     pub version: kafka.protocol.Version<A>
 }
 
-/// A decoder over the body, for the response decoder of `A`.
-pub fn Reply.decoder<A: kafka.protocol.ApiKind>(r: Reply<A>) -> kafka.wire.Decoder from { r } {
-    kafka.wire.Decoder.new(r.body)
+/// Call options asking for no feature and the client's request timeout.
+priv fn default_options<A: kafka.protocol.ApiKind>() -> kafka.protocol.CallOptions<A> {
+    kafka.protocol.CallOptions {}
 }
 
 /// The version of `A` to use on `conn`: the highest both sides speak, new enough for `feature` if
@@ -147,27 +148,18 @@ fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, 
     Reply { body, version }
 }
 
-/// Sends a request to broker `node` and returns the response. `encode` gets the header, with the
-/// version agreed with that broker, and builds the frame:
+/// Sends a request to broker `node` and returns the response. `opts` names a feature only newer
+/// versions of `A` can express (a broker without one fails with `Unsupported`, naming the feature) and
+/// how long to wait for the response; `default_options()` asks for neither. `encode` gets the header,
+/// with the version agreed with that broker, and builds the frame:
 ///
 /// ```blood
-/// let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
-/// let r = kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)?
+/// let reply = call(mut c, node, CallOptions {}) { h => kafka.protocol.encode_fetch_request(h, req) }?
+/// let r = kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?
 /// ```
 ///
 /// A connection that fails is dropped, so the next request to that broker reconnects.
-pub fn Client.call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
-    c.request(node, .None, duration_ms(c.config.request_timeout), encode)?
-}
-
-/// `call` waiting up to `timeout_ms` for the response, for requests a broker may hold on purpose.
-pub fn Client.call_within<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
-    c.request(node, .None, timeout_ms, encode)?
-}
-
-/// `call` with `opts`: a feature only newer versions of `A` can express (a broker without one fails
-/// with `Unsupported`, naming the feature), and how long to wait for the response.
-pub fn Client.call_from<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn call<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let timeout_ms = duration_ms(opts.timeout ?? c.config.request_timeout)
     c.request(node, opts.feature, timeout_ms, encode)?
 }
@@ -196,7 +188,7 @@ fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, feature: 
 }
 
 /// Sends a request that expects no response (Produce with acks=0).
-pub fn Client.send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
+priv fn send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
     let conn = c.take_connection(node)?
     let picked = try version_on<A>(conn, .None)
     let version = match move picked {
@@ -218,7 +210,7 @@ pub fn Client.send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: i32, enc
 }
 
 /// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
-pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
     let last: Option<ClientError> = .None
     let nodes: Vec<i32> = []
     for i in 0..c.conns.len_linear() {
@@ -232,7 +224,7 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
         }
     }
     for node in nodes {
-        let r = try c.call(node, encode)
+        let r = try call(mut c, node, default_options(), encode)
         match move r {
             .Ok(reply) => return reply
             .Err(e) => last = .Some(e)
@@ -274,8 +266,8 @@ fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, e
 /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
 pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network } fails { ClientError } {
     let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
-    let reply = c.call_any { h => kafka.protocol.encode_metadata_request(h, names, false) }?
-    let r = try { kafka.protocol.decode_metadata_response(mut reply.decoder(), reply.version)? } catch {
+    let reply = call_any(mut c) { h => kafka.protocol.encode_metadata_request(h, names, false) }?
+    let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("metadata response", move e)
     }
     let brokers: Map<i32, BrokerAddress> = Map.new()
@@ -328,8 +320,8 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fail
     }
 }
 
-/// The leader of `topic`/`partition` from cached metadata.
-pub fn Client.leader(c: Client, topic: str, partition: i32) -> i32 fails { ClientError } {
+/// The leader of `topic`/`partition` from cached metadata; fails if it isn't known or has none.
+priv fn partition_leader(c: Client, topic: str, partition: i32) -> i32 fails { ClientError } {
     let .Some(t) = c.topics.get_view(topic) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
     let .Some(p) = t.partitions.get_view(partition.to_u64()) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
     let .Some(leader) = p.leader else {
@@ -433,7 +425,7 @@ fn Client.ask_versions(mut c: Client, mut conn: Link, v: kafka.protocol.Version<
         }
         e => fail conn_error(move e)
     }
-    try { kafka.protocol.decode_api_versions_response(mut reply.decoder(), reply.version)? } catch {
+    try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("api versions response", move e)
     }
 }
@@ -445,7 +437,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
     }
     let v = version_on<kafka.protocol.SaslHandshakeApi>(conn, .None)?
     let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
-    let hs = try { kafka.protocol.decode_sasl_handshake_response(mut reply.decoder(), reply.version)? } catch {
+    let hs = try { kafka.protocol.decode_sasl_handshake_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("sasl handshake response", move e)
     }
     if hs.error.is_some() {
@@ -478,7 +470,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
 fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
     let v = version_on<kafka.protocol.SaslAuthenticateApi>(conn, .None)?
     let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
-    let r = try { kafka.protocol.decode_sasl_authenticate_response(mut reply.decoder(), reply.version)? } catch {
+    let r = try { kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("sasl authenticate response", move e)
     }
     if r.error.is_some() {
@@ -494,7 +486,7 @@ fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str need
 }
 
 /// Records a broker address learned outside metadata (such as a group coordinator).
-pub fn Client.remember_broker(mut c: Client, node: i32, host: str, port: u16) {
+priv fn remember_broker(mut c: Client, node: i32, host: str, port: u16) {
     if !c.brokers.contains(node) {
         c.brokers.insert(node, BrokerAddress { host: host.clone(), port })
     }

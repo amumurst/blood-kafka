@@ -20,10 +20,9 @@ test "sequences continue per partition and wrap after i32.MAX" {
 }
 
 test "each delivery maps to its acks, and idempotence implies acks = all" {
-    assert Acks.FireAndForget.code() == 0 && Acks.Leader.code() == 1 && Acks.AllReplicas.code() == -1
-    assert Delivery.FireAndForget.acks() == .FireAndForget
-    assert Delivery.Leader.acks() == .Leader
-    assert Delivery.AllReplicas.acks() == .AllReplicas
-    assert Delivery.Idempotent.acks() == .AllReplicas
+    assert acks_code(delivery_acks(.FireAndForget)) == 0
+    assert acks_code(delivery_acks(.Leader)) == 1
+    assert acks_code(delivery_acks(.AllReplicas)) == -1
+    assert acks_code(delivery_acks(.Idempotent)) == -1
     assert ProducerConfig {}.delivery == .Idempotent
 }

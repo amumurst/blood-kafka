@@ -286,8 +286,8 @@ fn scenario_consume_transform_produce_an_aborted_transaction(mut c: Client) need
     let m = "ctp-${std.sys.Clock.now()}"
     let group = "it-txn-ctp-$m"
     let input: Vec<ProducerRecord> = [ProducerRecord { topic: TXN_TOPIC, partition: .Some(0), key: bytes(m), value: bytes("$m-in") }]
-    let meta = c.produce(ProduceConfig {}, input)?
-    let g = GroupConsumer.new(GroupConfig { group_id: group.clone() }, ConsumerConfig { max_wait: std.time.millis(100), isolation: .ReadCommitted }, [TXN_TOPIC])?
+    let meta = send_plain(mut c, input)?
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics: [TXN_TOPIC], consumer: ConsumerConfig { max_wait: std.time.millis(100), isolation: .ReadCommitted } })?
     defer g.close(mut c)
     let p = txn_producer(mut c, "blood-it-$m")?
     defer p.close(mut c)

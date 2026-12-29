@@ -7,7 +7,7 @@ test "memory: close commits accepted progress before leaving the group" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         let g = joined_consumer(mut c, "g")?
         errdefer { let _ = g.close(mut c) }
         let l = g.poll(mut c)?
@@ -25,7 +25,7 @@ test "memory: close without accepted progress commits nothing" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let g = joined_consumer(mut c, "g")?
         errdefer { let _ = g.close(mut c) }
         let l = g.poll(mut c)?
@@ -42,7 +42,7 @@ test "memory: a commit that fails during close is reported, and the member still
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let g = joined_consumer(mut c, "g")?
         errdefer { let _ = g.close(mut c) }
         let l = g.poll(mut c)?

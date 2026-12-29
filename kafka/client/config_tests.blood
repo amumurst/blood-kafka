@@ -82,12 +82,14 @@ test "config: a producer whose ack timeout isn't shorter than the request timeou
     }
 }
 
-test "config: a group consumer refuses an empty group id and contradictory timings" {
-    let empty = try GroupConsumer.new(GroupConfig { group_id: "" }, ConsumerConfig {}, ["t"])
+test "config: a group consumer refuses an empty group id, no topics and contradictory timings" {
+    let empty = try GroupConsumer.new(GroupConfig { group_id: "", topics: ["t"] })
     assert closed_reason(empty) == "GroupConfig.group_id must not be empty."
-    let static_empty = try GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "" } }, ConsumerConfig {}, ["t"])
+    let no_topics = try GroupConsumer.new(GroupConfig { group_id: "g", topics: [] })
+    assert closed_reason(no_topics) == "GroupConfig.topics must name at least one topic."
+    let static_empty = try GroupConsumer.new(GroupConfig { group_id: "g", membership: .Static { instance_id: "" }, topics: ["t"] })
     assert closed_reason(static_empty) == "The static member's instance_id must not be empty."
-    let slow = try GroupConsumer.new(GroupConfig { group_id: "g", heartbeat_interval: std.time.seconds(45) }, ConsumerConfig {}, ["t"])
+    let slow = try GroupConsumer.new(GroupConfig { group_id: "g", heartbeat_interval: std.time.seconds(45), topics: ["t"] })
     assert closed_reason(slow).starts_with("GroupConfig.heartbeat_interval (45000 ms) must be shorter than session_timeout (45000 ms)")
 }
 

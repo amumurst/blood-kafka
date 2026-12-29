@@ -28,7 +28,7 @@ test "memory admin: a created topic has its partitions and takes records" {
         let c = memory_client()?
         defer c.close()
         c.create_topics([NewTopic { name: "orders", partitions: .Count(3) }, NewTopic { name: "defaults" }], std.time.seconds(10))?
-        let meta = c.produce(ProduceConfig {}, [ProducerRecord { topic: "orders", partition: .Some(2), value: bytes("a") }])?
+        let meta = send_plain(mut c, [ProducerRecord { topic: "orders", partition: .Some(2), value: bytes("a") }])?
         assert meta[0].partition == 2 && meta[0].offset == 0
         assert c.topic("orders") is .Some(t) && t.partitions.len() == 3
         let names: Vec<str> = ["defaults"]
@@ -89,7 +89,7 @@ test "memory admin: deleting a topic drops its records and offsets, and metadata
         let c = memory_client()?
         defer c.close()
         c.create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         assert commit_first_and_leave(mut c)?
         assert MemoryControl.committed("g", "t", 0) == 1
 
@@ -97,7 +97,7 @@ test "memory admin: deleting a topic drops its records and offsets, and metadata
         c.delete_topics(names, std.time.seconds(10))?
         assert c.topic("t").is_none()
         assert MemoryControl.committed("g", "t", 0) == -1
-        let gone = try c.produce(ProduceConfig {}, [memory_record(0, "c")])
+        let gone = try send_plain(mut c, [memory_record(0, "c")])
         assert gone is .Err(ClientError.UnknownTopic { .. })
         assert admin_code(try c.delete_topics(names, std.time.seconds(10))) == kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION
 

@@ -8,11 +8,11 @@ test "memory: produce, consume in a group, and commit what was processed" {
         MemoryControl.create_topic("t", 3)
         let c = memory_client()?
         defer c.close()
-        let meta = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
+        let meta = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
         assert meta.len() == 3
         assert meta[1].offset == 1
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         defer g.close(mut c)
         let l = g.poll(mut c)?
         let joined = l.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty()
@@ -47,7 +47,7 @@ test "memory: a rebalance during a lease is seen by keep_alive, the commit still
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(2, "z")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(2, "z")])?
 
         let l = g.poll(mut c)?
         // Another member joins while the batch is being processed.
@@ -79,7 +79,7 @@ test "memory: an expired member's progress is refused and the rejoin reports the
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(1, "a")])?
+        let _ = send_plain(mut c, [memory_record(1, "a")])?
         let first_member = g.member_id()
 
         let l = g.poll(mut c)?
@@ -110,7 +110,7 @@ test "memory: a dropped fetch connection is retried on the next poll" {
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         MemoryControl.drop_next(kafka.protocol.FETCH.key)
         let dropped = g.poll(mut c)?
         let empty = dropped.is_empty()
@@ -142,10 +142,10 @@ test "memory: a successor resumes from the committed offset" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         assert commit_first_and_leave(mut c)?
 
-        let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let next = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         defer next.close(mut c)
         let l2 = next.poll(mut c)?
         let values: Vec<str> = []
@@ -160,7 +160,7 @@ test "memory: a successor resumes from the committed offset" {
 
 /// Joins group `g`, commits only the first record, and leaves. True if leaving went through.
 fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock } fails { ClientError } {
-    let first = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+    let first = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
     let polled = try first.poll(mut c)
     let committed = match move polled {
         .Ok(l) => try first.commit(mut c, l.done_through(0))
@@ -176,9 +176,9 @@ test "memory: each delivery mode writes, and only fire-and-forget leaves offsets
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let blind = c.produce(ProduceConfig { acks: .FireAndForget }, [memory_record(0, "a")])?
-        let leader = c.produce(ProduceConfig { acks: .Leader }, [memory_record(0, "b")])?
-        let all = c.produce(ProduceConfig { acks: .AllReplicas }, [memory_record(0, "c")])?
+        let blind = send_records(mut c, ProducerConfig { delivery: .FireAndForget }, [memory_record(0, "a")])?
+        let leader = send_records(mut c, ProducerConfig { delivery: .Leader }, [memory_record(0, "b")])?
+        let all = send_records(mut c, ProducerConfig { delivery: .AllReplicas }, [memory_record(0, "c")])?
         let p = Producer.new(c, ProducerConfig {})?
         let idem = p.send(mut c, [memory_record(0, "d")])?
         assert blind[0].offset == -1
@@ -235,8 +235,8 @@ test "memory: a member that expired mid-transaction can't commit its progress, s
         MemoryControl.create_topic(TXN_TOPIC, 2)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [txn_record(0, "in")])?
-        let g = GroupConsumer.new(GroupConfig { group_id: "ctp" }, ConsumerConfig { isolation: .ReadCommitted }, [TXN_TOPIC])?
+        let _ = send_plain(mut c, [txn_record(0, "in")])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "ctp", topics: [TXN_TOPIC], consumer: ConsumerConfig { isolation: .ReadCommitted } })?
         defer g.close(mut c)
         let p = txn_producer(mut c, "ctp-zombie")?
         defer p.close(mut c)
@@ -275,7 +275,7 @@ test "memory: typed records round-trip, and one that isn't JSON goes to a dead-l
             w.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } })?,
         ])?
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "shop" }, ConsumerConfig {}, [orders.name.clone()])?
+        let g = GroupConsumer.new(GroupConfig { group_id: "shop", topics: [orders.name.clone()] })?
         defer g.close(mut c)
         let l = g.poll(mut c)?
         let items: Vec<str> = []
@@ -290,7 +290,7 @@ test "memory: typed records round-trip, and one that isn't JSON goes to a dead-l
                 .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
             }
         }
-        let parked = try c.produce(ProduceConfig {}, dead)
+        let parked = try send_plain(mut c, dead)
         // Only once the bad record is parked does the whole batch count as processed.
         let committed = if parked.is_ok() { g.commit(mut c, l.done())? } else { g.retry(l.done()); Commit.Stale }
         let parked = parked?

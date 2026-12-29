@@ -1,10 +1,15 @@
 /// Consuming assigned partitions: positions, fetching, offset resets and transactions.
 namespace kafka
 
+/// Where `Consumer.assign` starts a partition (Java's `seekToBeginning`, `seekToEnd` and `seek`). Not
+/// merged with `OffsetReset`: a start can name an offset, and a reset can refuse to move instead.
 @derive(Copy)
 pub enum StartFrom {
+    /// The log start offset.
     Earliest
+    /// The end of the log: only records written from now on.
     Latest
+    /// A given offset; one outside the log is handled by `ConsumerConfig.reset`.
     Offset { offset: i64 }
 }
 
@@ -244,8 +249,8 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
         isolation_level: cons.config.isolation.code(),
         topics,
     }
-    let reply = c.call(node) { h => kafka.protocol.encode_fetch_request(h, req) }?
-    let resp = try { kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)? } catch {
+    let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
     if resp.error.is_some() {
@@ -382,8 +387,8 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
             }
         }
         let isolation = cons.config.isolation.code()
-        let reply = c.call(node) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
-        let resp = try { kafka.protocol.decode_list_offsets_response(mut reply.decoder(), reply.version)? } catch {
+        let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
+        let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)
         }
         for t in resp.topics {

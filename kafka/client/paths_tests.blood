@@ -225,7 +225,7 @@ test "paths: a position past the end is OFFSET_OUT_OF_RANGE and resets to the ea
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Earliest })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         let reset = cons.poll(mut c)?
@@ -242,14 +242,14 @@ test "paths: OFFSET_OUT_OF_RANGE with reset Latest skips to the end" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Latest })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         // The first poll finds the position out of range, the second resolves the end.
         assert cons.poll(mut c)?.is_empty()
         assert cons.poll(mut c)?.is_empty()
         assert cons.position("t", 0) == .Some(2)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "c")])?
+        let _ = send_plain(mut c, [memory_record(0, "c")])?
         let want: Vec<str> = ["c"]
         assert drain_values(mut cons, mut c)? == want
     }
@@ -260,7 +260,7 @@ test "paths: OFFSET_OUT_OF_RANGE with reset Fail fails the poll, naming the posi
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0), reset: .Fail })
         cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
         let r = try cons.poll(mut c)
@@ -275,7 +275,7 @@ test "paths: a paused partition keeps its position and isn't fetched until resum
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "x")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(1, "x")])?
         let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(0) })
         cons.assign(mut c, "t", .None, .Earliest)?
         cons.pause("t", 1)
@@ -286,7 +286,7 @@ test "paths: a paused partition keeps its position and isn't fetched until resum
         let then_second: Vec<str> = ["x"]
         assert drain_values(mut cons, mut c)? == then_second
         cons.unassign("t", 0)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "b"), memory_record(1, "y")])?
+        let _ = send_plain(mut c, [memory_record(0, "b"), memory_record(1, "y")])?
         let without_first: Vec<str> = ["y"]
         assert drain_values(mut cons, mut c)? == without_first
         assert cons.position("t", 0).is_none()
@@ -299,7 +299,7 @@ test "paths: GroupConsumer.tick heartbeats only when one is due and reports a re
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let fresh = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let fresh = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         let before_join = try fresh.tick(mut c)
         let _ = fresh.close(mut c)
         assert before_join is .Ok(Membership.Rebalancing)
@@ -328,7 +328,7 @@ test "paths: GroupConsumer.pause stops a partition and drops what was fetched of
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "x")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(1, "x")])?
         g.pause("t", 0)
         let first = lease_values(mut g, mut c)?
         let only_second: Vec<str> = ["x"]

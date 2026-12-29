@@ -68,6 +68,21 @@ fn memory_bootstrap() -> str {
     "$MEMORY_HOST:$MEMORY_PORT"
 }
 
+/// Writes `records` with a fresh `Producer` set up as `config`; a failed send fails with its cause.
+fn send_records(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
+    let p = Producer.new(c, config)?
+    let sent = try p.send(mut c, records.to_vec())
+    match move sent {
+        .Ok(metadata) => metadata
+        .Err(SendError { cause, .. }) => fail cause
+    }
+}
+
+/// `send_records` with acks=all and no idempotence: one Produce request per leader, nothing more.
+fn send_plain(mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
+    send_records(mut c, ProducerConfig { delivery: .AllReplicas }, records)?
+}
+
 /// A record for partition `partition` of topic `t`.
 fn memory_record(partition: i32, value: str) -> ProducerRecord {
     ProducerRecord { topic: "t", partition: .Some(partition), value: .Some(std.bytes.of_str(value)) }
@@ -75,7 +90,7 @@ fn memory_record(partition: i32, value: str) -> ProducerRecord {
 
 /// A group consumer of topic `t` that has joined (generation 1) and handed back its first, empty lease.
 fn joined_consumer(mut c: Client, group_id: str) -> GroupConsumer needs { Network, std.sys.Clock } fails { ClientError } {
-    let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone() }, ConsumerConfig {}, ["t"])?
+    let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone(), topics: ["t"] })?
     let first = try g.poll(mut c)
     match move first {
         .Ok(l) => {

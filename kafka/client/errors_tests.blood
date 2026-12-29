@@ -17,7 +17,7 @@ test "memory: a commit to a moved coordinator is retried there, not refused as a
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let l = g.poll(mut c)?
         let lookups = MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key)
         MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .NotCoordinator)
@@ -35,7 +35,7 @@ test "memory: a commit while the coordinator loads is retried" {
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let l = g.poll(mut c)?
         let commits = MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key)
         MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .CoordinatorLoadInProgress)
@@ -104,11 +104,11 @@ test "memory: committed offsets are read again while the coordinator loads, not 
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
         assert commit_first_and_leave(mut c)?
 
         MemoryControl.error_next(kafka.protocol.OFFSET_FETCH.key, .CoordinatorLoadInProgress)
-        let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])?
+        let next = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
         defer next.close(mut c)
         let l = next.poll(mut c)?
         let values: Vec<str> = []
@@ -126,7 +126,7 @@ test "memory: a list offsets refused by a moved leader is retried on the next po
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let cons = Consumer.new(ConsumerConfig {})
         cons.assign(mut c, "t", .None, .Earliest)?
         let refreshes = MemoryControl.requests(kafka.protocol.METADATA.key)
@@ -144,7 +144,7 @@ test "memory: a corrupt fetch fails the poll instead of fetching the same bytes 
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let _ = send_plain(mut c, [memory_record(0, "a")])?
         let cons = Consumer.new(ConsumerConfig {})
         cons.assign(mut c, "t", .None, .Offset { offset: 0 })?
         MemoryControl.error_next(kafka.protocol.FETCH.key, .CorruptMessage)
@@ -159,11 +159,11 @@ test "memory: a topic the broker refuses fails with its error instead of looking
         let c = memory_client()?
         defer c.close()
         MemoryControl.error_next(kafka.protocol.METADATA.key, .TopicAuthorizationFailed)
-        let r = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
+        let r = try send_plain(mut c, [memory_record(0, "a")])
         assert r is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. })
         // Leader elections and topics being created are waited out.
         MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
-        assert c.produce(ProduceConfig {}, [memory_record(0, "a")])?.len() == 1
+        assert send_plain(mut c, [memory_record(0, "a")])?.len() == 1
     }
 }
 
