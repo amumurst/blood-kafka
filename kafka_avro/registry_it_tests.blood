@@ -126,7 +126,7 @@ test "registry: Avro keys and logical types through a real registry and broker" 
     }
 }
 
-fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Clock, std.sys.Random } fails { kafka.ClientError } {
+fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Random } fails { kafka.ClientError } {
     let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
     consumer.assign(mut c, topic, .Some([0]), .Earliest)?
     let out: Vec<kafka.ConsumerRecord> = []

@@ -80,12 +80,12 @@ test "logical: Java's schema parses, with Java's canonical form, and its bytes r
     assert write(s, read(s, unhex(EVENT_JAVA))?)? == unhex(EVENT_JAVA)
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 pub struct Stamp {
     pub at: std.time.Timestamp
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 @avro.Avro(name: "avro.Stamp")
 pub struct StampNanos {
     @avro.Avro(unit: "nanos")
@@ -104,7 +104,7 @@ test "logical: units convert on reading, and writing to a coarser unit rounds to
     check_reads(StampNanos.avro_schema(), Stamp.avro_schema())?
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 pub struct Price {
     @avro.Avro(precision: 5, scale: 2)
     pub amount: Decimal
@@ -124,7 +124,7 @@ test "logical: decimals rescale on writing, but never round or overflow the prec
     }
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 @avro.Avro(name: "avro.Stamp")
 pub struct StampLong {
     pub at: i64

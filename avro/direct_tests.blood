@@ -135,7 +135,7 @@ impl Avro for Cents {
     fn read_avro(opts: FieldOpts, bytes: [u8], mut at: u64) -> Cents fails { AvroError } { read_via_value(opts, bytes, mut at)? }
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 pub struct Till {
     pub id: i64
     @avro.Avro(default: "5")

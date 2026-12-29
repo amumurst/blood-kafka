@@ -161,7 +161,7 @@ pub struct InvoiceKey {
     pub number: i64
 }
 
-@derive(avro.Avro)
+@derive(avro.Avro, Copy)
 @avro.Avro(name: "shop.Invoice")
 pub struct Invoice {
     pub issued: std.time.Timestamp
