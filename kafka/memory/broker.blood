@@ -1433,7 +1433,10 @@ priv fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err
             break false
         }
     } else { true }
-    let code: Option<kafka.protocol.ErrorCode> = if err.is_some() { err } else if !shared { .Some(.InconsistentGroupProtocol) } else { .None }
+    // A member id the coordinator doesn't know (removed, or never handed out) is refused, as on a real
+    // broker: the member must learn its membership is gone and join as a new one.
+    let stranger = req.member_id != "" && !known && !g.pending.contains(req.member_id)
+    let code: Option<kafka.protocol.ErrorCode> = if err.is_some() { err } else if stranger { .Some(.UnknownMemberId) } else if !shared { .Some(.InconsistentGroupProtocol) } else { .None }
     if code.is_some() {
         s.put_group(g)
         return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error: code, generation_id: -1, protocol_name: "", leader: "", member_id: req.member_id.clone(), members: [] }
@@ -1597,11 +1600,19 @@ priv fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err
         }
     }
     let mine: Vec<u8> = if !g.synced {
-        let interim = for m in g.members {
+        let claims = for m in g.members {
             if m.member_id == req.member_id {
                 break claimed(m, g.protocol)
             }
         } else { Vec.new() }
+        // Never what another member was last given: such a claim is stale.
+        let interim: Vec<kafka.protocol.TopicPartitions> = []
+        for tp in claims {
+            let free = [p for p in tp.partitions if !assigned_elsewhere(g.members, req.member_id, tp.topic, p)]
+            if !free.is_empty() {
+                interim.push(kafka.protocol.TopicPartitions { topic: tp.topic.clone(), partitions: free })
+            }
+        }
         if interim.is_empty() { Vec.new() } else { kafka.protocol.encode_assignment(kafka.protocol.Assignment { partitions: interim }) }
     } else {
         for m in mut g.members {
@@ -2398,4 +2409,18 @@ priv fn mem_take_group(mut s: MemState, group_id: str) -> MemGroup {
 
 priv fn mem_put_group(mut s: MemState, move g: MemGroup) {
     s.put_group(g)
+}
+
+/// Whether a member other than `member_id` was last assigned `topic`-`partition`.
+priv fn assigned_elsewhere(members: [MemMember], member_id: str, topic: str, partition: i32) -> bool {
+    for m in members {
+        if m.member_id == member_id {
+            continue
+        }
+        let .Some(a) = (try kafka.protocol.decode_assignment(m.assignment)).ok() else { continue }
+        if (a.partitions.any { tp => tp.topic == topic && tp.partitions.contains(partition) }) {
+            return true
+        }
+    }
+    false
 }

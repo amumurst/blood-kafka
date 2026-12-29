@@ -715,15 +715,19 @@ priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> n
     let before = g.owned()
     let lost = g.live.member.was_lost()
     // Cooperative: the partitions assigned again stay; only those that move are revoked, after the join.
-    let incremental = g.group.rebalancing.is_cooperative() && !lost
-    if !incremental && !before.is_empty() {
+    let planned = g.group.rebalancing.is_cooperative() && !lost
+    if !planned && !before.is_empty() {
         Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: before.clone(), lost })
     }
-    g.join()?
+    let incremental = g.join()?
     let after = g.owned()
     if !incremental {
+        // Planned incremental, but the join found the membership gone: everything was lost after all.
+        if planned && !before.is_empty() {
+            Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: before.clone(), lost: true })
+        }
         Kafka.event(.Assigned { group: g.group.group_id.clone(), partitions: after.clone() })
-        return .Some(Rebalance { revoked: before, assigned: after, lost })
+        return .Some(Rebalance { revoked: before, assigned: after, lost: lost || planned })
     }
     let revoked = [tp.clone() for tp in before if !after.contains(tp)]
     let assigned = [tp.clone() for tp in after if !before.contains(tp)]
@@ -932,8 +936,9 @@ priv fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupCo
 /// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
 /// each assigned partition at the group's committed offset (or per the reset policy). A member id the
 /// coordinator hands out is kept from then on (`Member.Pending`), so a join that fails later (a dropped
-/// SyncGroup, say) is retried with it rather than as yet another member.
-priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
+/// SyncGroup, say) is retried with it rather than as yet another member. Returns whether the assignment
+/// was taken incrementally (cooperative, membership kept) rather than in place of everything owned.
+priv fn GroupConsumer.join(mut g: GroupConsumer) -> bool needs { Kafka } fails { ClientError } {
     // A pattern's topics were just listed; a named topic that doesn't exist (yet) fails the join.
     if g.group.pattern.is_none() {
         Kafka.ensure_topics(g.subscribed)?
@@ -944,7 +949,8 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         if attempts > 50 {
             fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.ErrorCode.RebalanceInProgress, message: .Some("gave up after 50 attempts") }
         }
-        let join = g.send_join(g.live.member.id())?
+        let sent_id = g.live.member.id()
+        let join = g.send_join(sent_id)?
         if join.error == .Some(kafka.protocol.ErrorCode.MemberIdRequired) {
             // Brokers from 2.2 hand out the member id first and expect us to rejoin with it.
             g.live.member = .Pending { id: join.member_id.clone(), lost: g.live.member.was_lost() }
@@ -963,7 +969,8 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         g.chosen = .Some(chosen)
         let member_id = join.member_id.clone()
         let generation = join.generation_id
-        let lost = g.live.member.was_lost()
+        // A coordinator that answers with another member id than we sent has dropped our membership.
+        let lost = g.live.member.was_lost() || (sent_id != "" && member_id != sent_id)
         g.live.member = .Pending { id: member_id.clone(), lost }
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(join)? } else { [] }
         let sync = g.send_sync(member_id, generation, assignments)?
@@ -990,7 +997,7 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
             g.live.member = .Rebalancing { id: member_id.clone(), generation }
             g.release(revoked)?
         }
-        break
+        break incremental
     }
 }
 

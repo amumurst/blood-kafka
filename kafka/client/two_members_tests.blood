@@ -17,7 +17,19 @@ const TWO_MEMBER_STEPS: u64 = 24
 const TWO_MEMBER_PARTITIONS: i32 = 4
 
 fn two_member_config() -> GroupConfig {
-    GroupConfig { group_id: "pair", topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
+    pair_config(0)
+}
+
+/// The members' configuration in a model variant: 0 eager range (the default), 1 cooperative, 2 eager
+/// sticky, 3 eager round robin.
+fn pair_config(variant: u64) -> GroupConfig {
+    let rebalancing: Rebalancing = match variant {
+        1 => .Cooperative
+        2 => .Eager { assignors: [.Sticky] }
+        3 => .Eager { assignors: [.RoundRobin] }
+        _ => .Eager { assignors: [.Range] }
+    }
+    GroupConfig { group_id: "pair", topics: ["t"], rebalancing, consumer: ConsumerConfig { max_wait: std.time.millis(0) } }
 }
 
 /// The partitions of `t` a member owns, as numbers, in order.
@@ -150,6 +162,8 @@ struct PairModel {
     marked: Vec<i64>
     committed: Vec<i64>
     next_value: u64 = 0
+    /// Which `pair_config` the members use.
+    variant: u64 = 0
     /// How many consumers were made (a member that leaves is replaced by a new one).
     made: u64 = 2
     /// What each member last committed (its accepted offsets as text).
@@ -306,7 +320,12 @@ fn PairModel.lease(mut m: PairModel, mut g: GroupConsumer, s: PairStep, who: str
             }
         }
     }
+    let released = lease.rebalance is .Some(r) && !r.revoked.is_empty() && m.variant == 1
     let p = if count == n { lease.done() } else if count == 0 { lease.release() } else { lease.done_through(count - 1) }
+    if released {
+        // A cooperative member commits what it accepted before it gives partitions up, inside poll.
+        if who == "A" { m.last_a = processed_key(g) } else { m.last_b = processed_key(g) }
+    }
     let head = "$who poll $n$rejoined, process $count"
     match s.w {
         0 => {
@@ -408,12 +427,14 @@ fn PairModel.settled(m: PairModel, a: GroupConsumer, b: GroupConsumer) -> bool n
     true
 }
 
-fn run_pair_model(steps: [PairStep]) -> PairModel needs { Kafka, MemoryControl, std.sys.Clock } {
+fn run_pair_model(steps: [PairStep], variant: u64) -> PairModel needs { Kafka, MemoryControl, std.sys.Clock } {
     let m = PairModel.new()
+    m.variant = variant
+    m.note("variant $variant")
     for p in 0..TWO_MEMBER_PARTITIONS {
         m.produce(p, 2)
     }
-    let made_a = try GroupConsumer.new(two_member_config())
+    let made_a = try GroupConsumer.new(pair_config(m.variant))
     let a0 = match move made_a {
         .Ok(g) => g
         .Err(e) => {
@@ -421,7 +442,7 @@ fn run_pair_model(steps: [PairStep]) -> PairModel needs { Kafka, MemoryControl, 
             return m
         }
     }
-    let made_b = try GroupConsumer.new(two_member_config())
+    let made_b = try GroupConsumer.new(pair_config(m.variant))
     let b0 = match move made_b {
         .Ok(g) => g
         .Err(e) => {
@@ -442,7 +463,7 @@ fn run_pair_model(steps: [PairStep]) -> PairModel needs { Kafka, MemoryControl, 
         let s = steps[i]
         if s.kind >= 12 {
             // The member leaves (close) and a new consumer takes its place.
-            let fresh = try GroupConsumer.new(two_member_config())
+            let fresh = try GroupConsumer.new(pair_config(m.variant))
             match move fresh {
                 .Ok(n) => {
                     m.made += 1
@@ -476,9 +497,9 @@ fn run_pair_model(steps: [PairStep]) -> PairModel needs { Kafka, MemoryControl, 
     m
 }
 
-fn pair_model_on_memory(steps: [PairStep]) -> PairModel needs { Network, MemoryControl, std.sys.Clock } {
+fn pair_model_on_memory(steps: [PairStep], variant: u64) -> PairModel needs { Network, MemoryControl, std.sys.Clock } {
     MemoryControl.create_topic("t", TWO_MEMBER_PARTITIONS)
-    let ran = try { provide { Kafka.Live(memory_config()) } { run_pair_model(steps) } }
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_pair_model(steps, variant) } }
     match move ran {
         .Ok(m) => m
         .Err(e) => {
@@ -492,7 +513,21 @@ fn pair_model_on_memory(steps: [PairStep]) -> PairModel needs { Network, MemoryC
 test "model: two members hand partitions over without two owners, losing nothing" (seed: u64) {
     let proof = verify.check(verify.TrialOptions { seed: seed * 32_452_843 + 7, trials: TWO_MEMBER_TRIALS, name: "two-member model" }) { mut t =>
         let steps = t.vec<PairStep>(TWO_MEMBER_STEPS) { mut t => draw_pair_step(mut t) }
-        let m = provide { std.sys.Clock.Test, Network.Memory } { pair_model_on_memory(steps) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { pair_model_on_memory(steps, 0) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}
+
+// The same model with the other assignors: cooperative rebalancing (partitions handed over in two
+// rounds, kept ones keeping their positions and accepted progress), eager sticky and round robin. The
+// invariants are the same: in particular a cooperative member never commits over the other's progress
+// on a partition it gave up, and the drain still splits the partitions and commits everything.
+test "model: two members, cooperative, sticky and round robin, hand partitions over without losing any" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 15_485_863 + 11, trials: TWO_MEMBER_TRIALS, name: "two-member assignor model" }) { mut t =>
+        let variant = t.pick(3) + 1
+        let steps = t.vec<PairStep>(TWO_MEMBER_STEPS) { mut t => draw_pair_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { pair_model_on_memory(steps, variant) }
         report_trial(mut t, m.violation, m.log)
     }
     check_model(proof)
