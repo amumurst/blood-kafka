@@ -1,0 +1,52 @@
+{
+  "type" : "record",
+  "name" : "Purchase",
+  "namespace" : "shop",
+  "fields" : [ {
+    "name" : "id",
+    "type" : "long"
+  }, {
+    "name" : "customer",
+    "type" : "string",
+    "aliases" : [ "customer_id" ]
+  }, {
+    "name" : "quantity",
+    "type" : "int",
+    "default" : 1
+  }, {
+    "name" : "unit",
+    "type" : "string",
+    "default" : "pcs"
+  }, {
+    "name" : "line",
+    "type" : {
+      "type" : "record",
+      "name" : "Line",
+      "fields" : [ {
+        "name" : "sku",
+        "type" : "string"
+      }, {
+        "name" : "quantity",
+        "type" : "int"
+      } ]
+    },
+    "default" : {
+      "sku" : "x",
+      "quantity" : 1
+    }
+  }, {
+    "name" : "pick",
+    "type" : [ "string", "null" ],
+    "default" : "s"
+  }, {
+    "name" : "price",
+    "type" : {
+      "type" : "bytes",
+      "logicalType" : "decimal",
+      "precision" : 9,
+      "scale" : 2
+    },
+    "default" : "\u0001â"
+  } ],
+  "aliases" : [ "Order" ]
+}

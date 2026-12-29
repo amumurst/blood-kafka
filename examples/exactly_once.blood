@@ -32,6 +32,7 @@ pub fn enrich_orders(want: u64) -> u64 needs { kafka.Kafka } fails { kafka.Clien
             .Committed => committed += n                 // output and offsets are visible together
             .Aborted { reason } => log_abort(reason)     // rolled back; the input comes back on the next poll
             .Fenced { error } => fail error              // another instance took over this transactional id
+            .InDoubt { error } => fail error             // the commit may or may not have happened: restart
         }
     }
     committed

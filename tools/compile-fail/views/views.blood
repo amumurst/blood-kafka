@@ -1,0 +1,21 @@
+/// Code that must not compile: each function changes a group consumer while a lease borrows it, which
+/// would let a rebalance or a seek land in the middle of a batch. `tools/compile-fail/check.sh` expects
+/// `blood check` to refuse every one of them.
+namespace views
+
+// snippet: poll-twice
+/// Polling again while the lease is out: `poll` is where rebalances happen.
+pub fn poll_twice(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let lease = g.poll()?
+    let next = g.poll()?
+    let _ = g.commit(lease.done())?
+    let _ = g.commit(next.done())?
+}
+// end: poll-twice
+
+/// Seeking while the lease is out would move the offsets its progress counts from.
+pub fn seek_during_lease(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let lease = g.poll()?
+    g.seek("t", 0, 0)
+    let _ = g.commit(lease.done())?
+}

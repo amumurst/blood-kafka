@@ -27,7 +27,7 @@ pub fn hello(topic: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientE
     for _ in 0..100 {                                              // each poll waits up to max_wait
         if seen.len() >= 3 { break }
         for r in c.poll()? {
-            seen.push(examples.text(r.value))
+            seen.push(std.text.from_utf8_lossy(r.value ?? []))
         }
     }
     seen

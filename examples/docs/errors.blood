@@ -1,0 +1,38 @@
+/// Code `docs/errors.md` and `docs/transactions.md` quote.
+namespace examples.docs.errors
+
+// snippet: match
+/// What to tell an operator about a failure.
+priv fn advice(e: kafka.ClientError) -> str {
+    match e {
+        .Broker { error: .TopicAuthorizationFailed, .. } => "grant this principal access to the topic"
+        .Broker { error, .. } if error.reaction() == .Retry => "the cluster is busy: ${e.show()}"
+        .Connection { error: .Tls { reason } } => "TLS: $reason (check the CA and the host name)"
+        .Auth { reason } => "SASL: $reason (check the mechanism and the credentials)"
+        .Unsupported { error } => error.show()                     // names the API and both version ranges
+        _ => e.show()
+    }
+}
+// end: match
+
+// snippet: records-only
+/// Writes `records` in one transaction, without a consumer.
+priv fn write_atomically(mut p: kafka.TransactionalProducer, records: [kafka.ProducerRecord]) -> bool needs { kafka.Kafka } {
+    let outcome = p.transaction { p, t => try {
+        let _ = p.send(t, records)?
+    } }
+    outcome is .Committed
+}
+// end: records-only
+
+test "errors: advice for a refused topic, and a transaction without a consumer" {
+    let refused = kafka.ClientError.Broker { context: "producing", error: .TopicAuthorizationFailed, message: .None }
+    assert advice(refused) == "grant this principal access to the topic"
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: "writer" })?
+        let ok = write_atomically(mut p, [kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])
+        let _ = p.close()
+        assert ok
+    }
+}

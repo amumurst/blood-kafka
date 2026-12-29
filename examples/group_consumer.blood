@@ -29,7 +29,7 @@ priv fn handle(value: str, mut failed: Vec<str>) -> bool needs { std.sys.Clock }
     true
 }
 
-// snippet: consume
+// snippet: close
 /// Consumes `topic` in group `group_id` until `want` records are processed (or 200 polls pass), then
 /// leaves the group, on every path.
 pub fn consume(group_id: str, topic: str, want: u64) -> Summary needs { kafka.Kafka, std.sys.Clock } fails { kafka.ClientError } {
@@ -40,7 +40,9 @@ pub fn consume(group_id: str, topic: str, want: u64) -> Summary needs { kafka.Ka
     if left is .Some(e) { fail e }                       // a `defer g.close()` would drop this error
     summary
 }
+// end: close
 
+// snippet: loop
 /// Polls `g` until `want` records are processed or 200 polls pass.
 pub fn work(mut g: kafka.GroupConsumer, want: u64) -> Summary needs { kafka.Kafka, std.sys.Clock } fails { kafka.ClientError } {
     let summary = Summary {}
@@ -74,7 +76,7 @@ pub fn work(mut g: kafka.GroupConsumer, want: u64) -> Summary needs { kafka.Kafk
     }
     summary
 }
-// end: consume
+// end: loop
 
 /// Consumes the topic `orders` in group `orders-example` until 100 records are processed.
 pub fn main() fails { kafka.ClientError } {

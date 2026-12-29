@@ -2,10 +2,12 @@
 /// guarantee. `tools/compile-fail/check.sh` expects `blood check` to refuse every one of them.
 namespace sealed
 
+// snippet: downgrade
 /// Turning a transactional producer into a fire-and-forget one would send transactional records with acks=0.
 pub fn downgrade_delivery(mut p: kafka.TransactionalProducer) {
     p.config.delivery = .FireAndForget
 }
+// end: downgrade
 
 /// Renaming the transactional id would write under an id whose epoch the producer doesn't hold.
 pub fn rename_transactional_id(mut p: kafka.TransactionalProducer) {

@@ -1,0 +1,44 @@
+/// Code that must not compile: each function drops a linear value `kafka` hands out, which would lose
+/// records, progress or a group membership. `tools/compile-fail/check.sh` expects `blood check` to
+/// refuse every one of them.
+namespace linear
+
+// snippet: forget-lease
+/// Records polled and never committed or released.
+pub fn forget_lease(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let lease = g.poll()?
+}
+// end: forget-lease
+
+// snippet: bail-with-lease
+/// `?` while the lease is out: what happens to its records isn't decided.
+pub fn bail_with_lease(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let lease = g.poll()?
+    kafka.Kafka.refresh_metadata(["orders"])?
+    let _ = g.commit(lease.done())?
+}
+// end: bail-with-lease
+
+/// Progress made and never handed to `commit`, `accept`, `retry` or a transaction.
+pub fn forget_progress(mut g: kafka.GroupConsumer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let done = g.poll()?.done()
+}
+
+// snippet: forget-close
+/// A member that never leaves its group.
+pub fn forget_close() fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "g", topics: ["t"] })?
+}
+// end: forget-close
+
+/// A transactional producer that is never closed, which would leave a failed transaction open.
+pub fn forget_producer(move config: kafka.TxnConfig) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.TransactionalProducer.init(config)?
+}
+
+/// `?` between finishing a lease and handing its progress to a transaction.
+pub fn bail_with_progress(mut g: kafka.GroupConsumer, mut p: kafka.TransactionalProducer) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let done = g.poll()?.done()
+    kafka.Kafka.refresh_metadata(["orders"])?
+    let _ = p.transaction_with(mut g, done) { p, t => .Ok(()) }
+}

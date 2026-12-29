@@ -66,5 +66,5 @@ jobs:
         # Tests tagged `it` need a real broker.
         run: blood --frozen test --skip-tag it
 
-      - name: Sealed fields don't compile from another package
+      - name: Code that must not compile doesn't (sealed, private, linear)
         run: tools/compile-fail/check.sh

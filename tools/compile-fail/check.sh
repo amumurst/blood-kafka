@@ -5,6 +5,8 @@
 #   refined/  writes counts that `kafka` refines to be positive -> contract_violation_static
 #   hidden/   uses items `kafka` keeps private                   -> unbound_name
 #   methods/  calls methods `kafka` keeps private                -> dot_call
+#   linear/   drops a lease, progress, consumer or producer     -> linear_not_consumed
+#   views/    changes a group consumer while a lease is out     -> live_view
 # A refusal names its function, or (for name lookup, which runs before functions are known) the line
 # after the case's `pub fn`, so each case keeps its offending statement there.
 # Blood path dependencies must be workspace members, and these can't sit in the real workspace without
@@ -36,7 +38,7 @@ WS
     missing=0
     for f in $(sed -n 's/^pub fn \([a-z_]*\).*/\1/p' "$here/$name/$name.blood"); do
         line=$(awk -v f="$f" '$0 ~ "^pub fn " f "\\(" { print NR + 1; exit }' "$here/$name/$name.blood")
-        if ! printf '%s\n' "$out" | grep -q -e "rejected $code.*($name\.$f)" -e "rejected $code.* at $name/$name.blood:$line:"; then
+        if ! printf '%s\n' "$out" | grep -q -e "rejected $code.*($name\.$f)" -e "rejected $code.*($name:$name\.$f)" -e "rejected $code.* at $name/$name.blood:$line:"; then
             echo "compile-fail: $name.$f was not refused with $code" >&2
             missing=1
         fi
@@ -51,4 +53,6 @@ run_case sealed sealed_field_write || fail=1
 run_case refined contract_violation_static || fail=1
 run_case hidden unbound_name || fail=1
 run_case methods dot_call || fail=1
+run_case linear linear_not_consumed || fail=1
+run_case views live_view || fail=1
 exit $fail

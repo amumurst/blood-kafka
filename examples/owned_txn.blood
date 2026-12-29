@@ -8,8 +8,8 @@ namespace examples.owned_txn
 
 // snippet: send-batches
 /// Sends each batch in its own transaction, trying a batch again after an abort. Returns the
-/// producer when every batch is committed, or `.None` once it is fenced: there is no producer left to
-/// misuse.
+/// producer when every batch is committed, or `.None` once it is fenced or a commit is in doubt: there
+/// is no producer left to misuse.
 pub fn send_batches(move first: kafka.TransactionalProducer, batches: [Vec<kafka.ProducerRecord>]) -> Option<kafka.TransactionalProducer> needs { kafka.Kafka } {
     loop (p: kafka.TransactionalProducer = first, i: u64 = 0) {
         if i == batches.len() { break .Some(p) }
@@ -22,7 +22,7 @@ pub fn send_batches(move first: kafka.TransactionalProducer, batches: [Vec<kafka
         match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
             .Committed { producer } => continue(producer, i + 1)
             .Aborted { producer, .. } => continue(producer, i)       // the same batch again
-            .Fenced { .. } => break .None
+            .Fenced { .. } | .InDoubt { .. } => break .None         // the producer is gone
         }
     }
 }
@@ -39,7 +39,7 @@ pub fn batches(topic: str) -> Vec<Vec<kafka.ProducerRecord>> {
 
 // snippet: run
 /// Starts a producer for `transactional_id`, sends the batches, and closes the producer if it is
-/// still there. Returns whether it was fenced.
+/// still there. Returns whether it was fenced (or a commit was in doubt).
 pub fn run(transactional_id: str, topic: str) -> bool needs { kafka.Kafka } fails { kafka.ClientError } {
     let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: transactional_id.clone() })?
     match move send_batches(p, batches(topic)) {
@@ -47,7 +47,7 @@ pub fn run(transactional_id: str, topic: str) -> bool needs { kafka.Kafka } fail
             if p.close() is .Some(e) { fail e }
             false
         }
-        .None => true                                    // fenced: another instance owns the id now
+        .None => true                                    // fenced or in doubt: restart the instance
     }
 }
 // end: run

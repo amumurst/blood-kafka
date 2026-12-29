@@ -1,0 +1,68 @@
+/// Code `docs/connecting.md` quotes.
+namespace examples.docs.connecting
+
+// snippet: service
+@derive(std.Json)
+struct Order { id: i64, item: str }
+
+priv fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+        publish(Order { id: 1, item: "lamp" })?
+    }
+}
+
+/// Library code names the service, never a connection.
+priv fn publish(order: Order) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let sent = try p.send([kafka.ProducerRecord { topic: "orders", value: .Some(kafka.format.encode(kafka.format.Json { value: order.clone() })) }])
+    if sent is .Err(e) { fail e.cause }
+}
+// end: service
+
+// snippet: mirror
+priv fn mirror(move source: kafka.ClientConfig, target: kafka.ClientConfig, running: || -> bool) needs { kafka.Network, std.sys.Clock } fails { kafka.ClientError } {
+    provide { kafka.Kafka.Live(source) } {
+        let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "mirror", topics: ["orders"] })?
+        defer g.close()
+        while running() {
+            let lease = g.poll()?
+            let copies: Vec<kafka.ProducerRecord> = []
+            for i in 0..lease.len() {
+                let r = lease.records[i]
+                copies.push(kafka.ProducerRecord { topic: r.topic.clone(), key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
+            }
+            let done = lease.done()
+            let sent = try { provide { kafka.Kafka.Live(target.clone()) } { copy_over(copies)? } }   // reconnects for each batch
+            match sent {
+                .Ok(_) => { let _ = g.commit(done)? }
+                .Err(_) => { let _ = g.retry(done) }   // not copied: its records come back
+            }
+        }
+    }
+}
+
+priv fn copy_over(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let sent = try p.send(records)
+    if sent is .Err(e) { fail e.cause }
+}
+// end: mirror
+
+test "connecting: publish writes through whichever cluster is provided" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        publish(Order { id: 1, item: "lamp" })?
+        assert kafka.MemoryControl.end_offset("orders", 0) == 1
+    }
+}
+
+test "connecting: the mirror copies between two clusters" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        let config = kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }
+        provide { kafka.Kafka.Live(config.clone()) } { copy_over([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])? }
+        let polls: u64 = 0
+        mirror(config.clone(), config.clone()) { => polls += 1; polls <= 3 }?
+        assert kafka.MemoryControl.end_offset("orders", 0) >= 2
+    }
+}

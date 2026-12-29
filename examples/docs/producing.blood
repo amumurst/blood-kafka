@@ -1,0 +1,53 @@
+/// Code `docs/producing.md` quotes.
+namespace examples.docs.producing
+
+// snippet: send
+/// Sends `records`; returns those to send again later, which can't be written twice.
+priv fn produce(move records: Vec<kafka.ProducerRecord>) -> Vec<kafka.ProducerRecord> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?    // idempotent by default
+    let sent = try p.send(records)
+    match move sent {
+        .Ok(metadata) => {
+            for m in metadata { let _ = (m.partition, m.offset) }     // where each landed, in order
+            []
+        }
+        .Err(e) => {
+            let _ = e.written                  // one per record: where it landed, or .None
+            let _ = e.in_doubt                 // a response was lost: resending may duplicate, dropping may lose
+            if !e.is_retriable() { fail e.cause }
+            e.unsent                           // refused or never sent: safe to send again
+        }
+    }
+}
+// end: send
+
+// snippet: sizes
+priv fn produce_big(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig { batch_size: 65_536, max_request_size: 4_194_304, compression: .Lz4 })?
+    let _ = p.send(records)?
+}
+// end: sizes
+
+// snippet: delivery
+/// acks=1 without idempotence: a retry after a lost response may write a batch twice, and
+/// `SendError.in_doubt` names the records that may have happened to.
+priv fn produce_fast(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig { delivery: .Leader })?
+    let _ = p.send(records)?
+}
+// end: delivery
+
+test "producing: a batch the broker refuses for good fails the send with its error" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        kafka.MemoryControl.max_message_bytes(100)
+        let big: Vec<u8> = []
+        for _ in 0..200 { big.push(1) }
+        let back = try produce([kafka.ProducerRecord { topic: "orders", value: .Some(big) }])
+        assert back is .Err(kafka.ClientError.Broker { error: .MessageTooLarge, .. })
+        assert produce([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("ok")) }])?.is_empty()
+        produce_big([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("small")) }])?
+        produce_fast([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("fast")) }])?
+        assert kafka.MemoryControl.end_offset("orders", 0) == 3
+    }
+}

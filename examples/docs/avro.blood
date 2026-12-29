@@ -1,0 +1,197 @@
+/// Code `docs/avro.md` and `docs/avsc.md` quote.
+namespace examples.docs.avro
+
+@derive(avro.Avro, Copy, Eq)
+@avro.Avro(name: "shop.Currency")
+pub enum Currency {
+    Nok
+    Eur
+}
+
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.Money")
+pub struct Money {
+    pub amount: i64
+    pub currency: Currency
+}
+
+/// Takes `shop.Money` from another subject when registered with a reference.
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.Basket")
+pub struct Basket {
+    pub id: i64
+    pub price: Money
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Line")
+pub struct Line {
+    pub sku: str
+    pub quantity: i32
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.InvoiceKey")
+pub struct InvoiceKey {
+    pub country: str
+    pub number: i64
+}
+
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.Invoice")
+pub struct Invoice {
+    pub total: i64
+}
+
+// snippet: evolution
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Purchase", aliases: "Order")  // was shop.Order; comma-separated, short names in the namespace
+pub struct Purchase {
+    pub id: i64
+    @avro.Avro(aliases: "customer_id")             // the field's old name
+    pub customer: str
+    @avro.Avro(default: "1")                        // JSON: a number
+    pub quantity: i32
+    @avro.Avro(default: "\"pcs\"")                  // a string, quoted
+    pub unit: str
+    @avro.Avro(default: "{\"sku\":\"x\",\"quantity\":1}")
+    pub line: Line                                  // a record as an object; its own defaults fill the gaps
+    @avro.Avro(default: "\"s\"")
+    pub pick: Option<str>                           // ["string", "null"]: the default's branch goes first
+    @avro.Avro(precision: 9, scale: 2, default: "\"\\u0001\\u00e2\"")
+    pub price: avro.Decimal                         // bytes as a string, one character per byte: 4.82
+}
+
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.State")
+pub enum State {
+    @avro.Avro(fallback: true)                      // the enum's Avro "default"
+    Placed
+    Shipped
+}
+// end: evolution
+
+/// An amount in cents, written as a plain Avro `long`: a hand-written impl.
+@derive(Copy)
+pub struct Cents {
+    pub n: i64
+}
+
+impl avro.Avro for Cents {
+    fn avro_schema() -> avro.Schema { avro.Schema.long() }
+    fn to_avro(x: Cents) -> avro.Value { .Long { value: x.n } }
+    fn from_avro(v: avro.Value) -> Cents fails { avro.Error } {
+        match v {
+            .Long { value } => Cents { n: value }
+            other => fail avro.Error.Mismatch { want: "long", got: other.kind() }
+        }
+    }
+    // snippet: via-value
+    fn write_avro(x: Cents, opts: avro.FieldOpts, mut out: std.bytes.Bytes) fails { avro.Error } { avro.write_via_value(x, opts, mut out)? }
+    fn read_avro(opts: avro.FieldOpts, bytes: [u8], mut at: u64) -> Cents fails { avro.Error } { avro.read_via_value(opts, bytes, mut at)? }
+    // end: via-value
+}
+
+/// The topic `docs/avro.md` writes to.
+priv fn orders() -> kafka.Topic<str, kafka.avro.Avro<Purchase>> {
+    kafka.Topic { name: "orders" }
+}
+
+/// Writers in each mode, for a registry that already holds the schema.
+priv fn modes() needs { kafka.avro.Registry } fails { kafka.avro.RegistryError } {
+    let orders = orders()
+    // snippet: modes
+    let w = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp })?      // or .Latest, .Register
+    let n = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp, normalize: true })?
+    // end: modes
+    let _ = (w.value_schema_id(), n.value_schema_id())
+}
+
+/// A writer that looks its schema up in a registry that wants basic auth.
+priv fn with_auth() needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env } fails { kafka.avro.RegistryError } {
+    let orders = orders()
+    // snippet: auth
+    let user = std.sys.Env.var("REGISTRY_USER") ?? ""
+    let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
+        http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),
+        kafka.avro.Registry.Live("https://registry.example.com"),
+    } {
+        let w = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp })?
+        // ...
+    // end: auth
+        let _ = w.value_schema_id()
+    }
+}
+
+/// Writers under the other subject naming strategies.
+priv fn naming() needs { kafka.avro.Registry } fails { kafka.avro.RegistryError } {
+    // snippet: naming
+    let events: kafka.Topic<str, kafka.avro.Avro<Purchase>> = kafka.Topic { name: "events" }
+    let w = kafka.avro.writer_with(events, kafka.avro.WriterConfig { value_naming: .TopicRecordName })?   // events-shop.Purchase
+    let invoices: kafka.Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>> = kafka.Topic { name: "invoices" }
+    let iw = kafka.avro.writer_with(invoices, kafka.avro.WriterConfig { key_naming: .RecordName })?      // shop.InvoiceKey
+    // end: naming
+    let _ = (w.value_schema_id(), iw.key_schema_id())
+}
+
+/// Registers `shop.Money` on its own and `shop.Basket` with a reference to it. Returns the id.
+priv fn references() -> i32 needs { kafka.avro.Registry } fails { kafka.avro.RegistryError } {
+    // snippet: references
+    let _ = kafka.avro.Registry.register("shop.Money", Money.avro_schema(), kafka.avro.SchemaOptions {})?
+    let refs: Vec<kafka.avro.SchemaReference> = [kafka.avro.SchemaReference { name: "shop.Money", subject: "shop.Money", version: 1 }]
+    let id = kafka.avro.Registry.register("baskets-value", Basket.avro_schema(), kafka.avro.SchemaOptions { references: refs })?
+    // end: references
+    id
+}
+
+/// Records with an Avro key.
+priv fn avro_keys(move invoice: Invoice) -> Vec<kafka.ProducerRecord> needs { kafka.avro.Registry } fails { kafka.avro.RegistryError, kafka.format.Error } {
+    // snippet: keys
+    let invoices: kafka.Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>> = kafka.Topic { name: "invoices" }
+    let w = kafka.avro.writer(invoices)?              // registers invoices-key and invoices-value
+    let r = w.record(kafka.avro.Avro { value: InvoiceKey { country: "no", number: 42 } }, kafka.avro.Avro { value: invoice })?
+    let gone = w.tombstone(kafka.avro.Avro { value: InvoiceKey { country: "no", number: 42 } })?
+    // w.key_schema_id() and w.value_schema_id() are the ids the records carry
+    // end: keys
+    [r, gone]
+}
+
+/// What to do with bytes that may not read as a `Purchase`.
+priv fn read_plain(writer: avro.Schema, bytes: [u8]) -> str {
+    // snippet: errors
+    let r = try avro.decode<Purchase>(writer, bytes)
+    match r {
+        .Ok(p) => p.customer.clone()
+        .Err(e) => match e.innermost() {
+            avro.Error.Truncated { .. } => "wait for more"
+            avro.Error.Incompatible { .. } | avro.Error.MissingField { .. } => "park: ${e.show()}"
+            _ => "reject: ${e.show()}"
+        }
+    }
+    // end: errors
+}
+
+test "avro docs: modes, naming, references and keys work against Registry.Memory" {
+    provide { kafka.avro.Registry.Memory } {
+        let _ = kafka.avro.writer(orders())?
+        modes()?
+        naming()?
+        assert references()? > 0
+        let records = avro_keys(Invoice { total: 10 })?
+        assert records.len() == 2
+    }
+    let bytes = avro.encode(Purchase { id: 1, customer: "c", quantity: 1, unit: "pcs", line: Line { sku: "x", quantity: 1 }, pick: .None, price: avro.Decimal { unscaled: 482, scale: 2 } })?
+    assert read_plain(Purchase.avro_schema(), bytes) == "c"
+    assert read_plain(Purchase.avro_schema(), [2]).starts_with("wait") || read_plain(Purchase.avro_schema(), [2]).starts_with("reject")
+}
+
+// snippet: avsc-test
+test "schemas/ matches the Avro types" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        avro.avsc.assert_synced("examples/schemas", [Purchase.avro_schema(), State.avro_schema()])
+    }
+}
+// end: avsc-test

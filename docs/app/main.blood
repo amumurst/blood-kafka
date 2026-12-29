@@ -1,0 +1,9 @@
+/// The application of `docs/app/package.blood`: connects and prints the brokers' ids.
+namespace app
+
+pub fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+        let ids = kafka.Kafka.broker_ids()
+        std.sys.Stdio.write_out("${ids.len()} brokers\n") ?? {}
+    }
+}

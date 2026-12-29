@@ -1,0 +1,93 @@
+/// Code `docs/consuming.md` and `docs/admin.md` quote.
+namespace examples.docs.consuming
+
+// snippet: rack
+priv fn consume_nearby(zone: str) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let consumer = kafka.ConsumerConfig { rack: zone.clone() }     // client.rack
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders", topics: ["orders"], consumer })?
+    defer g.close()
+    let lease = g.poll()?
+    let _ = g.commit(lease.done())?
+}
+// end: rack
+
+// snippet: batching
+/// Accepts each lease's progress, and commits every tenth poll; `close` commits the rest.
+priv fn consume_in_batches(polls: u64) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders", topics: ["orders"] })?
+    defer g.close()                                   // commits what was accepted, then leaves
+    for n in 0..polls {
+        let lease = g.poll()?
+        let _ = g.accept(lease.done())                // recorded, not committed yet
+        if n % 10 == 9 { let _ = g.commit_accepted()? }
+    }
+}
+// end: batching
+
+// snippet: seek
+/// Replays partition 0 of `orders` from the first record of `since`.
+priv fn replay(since: std.time.Timestamp) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let c = kafka.Consumer.new(kafka.ConsumerConfig {})
+    c.assign("orders", .Some([0]), .Timestamp { at: since })?
+    let _ = c.poll()?
+    c.seek_to("orders", 0, .Earliest)                 // looked up on the next poll
+    let _ = c.poll()?
+}
+// end: seek
+
+// snippet: report
+priv fn report(group_id: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let parts: Vec<kafka.TopicPartition> = [kafka.TopicPartition { topic: "orders", partition: 0 }]
+    let start = kafka.beginning_offsets(parts)?[0].offset
+    let end = kafka.end_offsets(parts)?[0].offset                      // or end_offsets(parts, .ReadCommitted)
+    let december = std.time.Timestamp { ns: 1_796_083_200_000_000_000 }
+    let since = match kafka.offsets_for_time(parts, december)?[0] {
+        .Some(o) => "${end - o.offset} records since December"
+        .None => "nothing since December"                              // no record that late yet
+    }
+    let lines: Vec<str> = ["orders-0 holds offsets $start to $end", since]
+    for l in kafka.group_lag(group_id, ["orders"])? {
+        lines.push(match l.lag() {                                     // end - committed
+            .Some(n) => "${l.topic}-${l.partition}: $n behind"
+            .None => "${l.topic}-${l.partition}: nothing committed"
+        })
+    }
+    lines
+}
+// end: report
+
+// snippet: topics
+priv fn set_up() -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let compacted: Vec<kafka.protocol.TopicConfig> = [kafka.protocol.TopicConfig { name: "cleanup.policy", value: .Some("compact") }]
+    let topics: Vec<kafka.NewTopic> = [
+        kafka.NewTopic { name: "orders", partitions: .Count(6), replication: .Factor(3) },
+        kafka.NewTopic { name: "customers", configs: compacted },     // the broker's default partitions and replicas
+    ]
+    kafka.create_topics(topics, std.time.seconds(30), .Validate)?    // checks everything, creates nothing
+    kafka.create_topics(topics, std.time.seconds(30), .CreateIfMissing)?
+    let names: Vec<str> = []
+    for t in kafka.list_topics()? {                                  // sorted by name, internal topics left out
+        names.push("${t.name}: ${t.partitions.len()} partitions")
+    }
+    kafka.delete_topics(["customers"], std.time.seconds(30))?
+    names
+}
+// end: topics
+
+test "consuming: report, replay, batching and topics run on the memory broker" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.add_node()
+        kafka.MemoryControl.add_node()
+        let names = set_up()?
+        let want: Vec<str> = ["customers: 1 partitions", "orders: 6 partitions"]
+        assert names == want
+        let p = kafka.Producer.new(kafka.ProducerConfig {})?
+        let sent: Option<Vec<kafka.RecordMetadata>> = try p.send([kafka.ProducerRecord { topic: "orders", partition: .Some(0), value: .Some(std.bytes.of_str("o-1")) }])
+        assert sent.is_some()
+        consume_in_batches(3)?
+        consume_nearby("a")?
+        replay(std.time.Timestamp { ns: 0 })?
+        let lines = report("orders")?
+        assert lines[0] == "orders-0 holds offsets 0 to 1"
+    }
+}

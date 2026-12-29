@@ -1,0 +1,7 @@
+{
+  "type" : "enum",
+  "name" : "State",
+  "namespace" : "shop",
+  "symbols" : [ "Placed", "Shipped" ],
+  "default" : "Placed"
+}

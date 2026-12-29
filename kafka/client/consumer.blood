@@ -310,10 +310,12 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now
         topics,
         rack_id: cons.config.rack.clone(),
     }
+    // snippet: call
     let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
     let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
+    // end: call
     if resp.error is .Some(error) {
         fail ClientError.Broker { context: "fetch from broker ${node.to_i32()}", error, message: .None }
     }

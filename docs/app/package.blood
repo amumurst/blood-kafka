@@ -1,0 +1,16 @@
+// The manifest README.md quotes: an application that depends on `kafka` from Git. It sits outside
+// the workspace; check it with `blood pkg lock && blood check` in a copy of this folder.
+// snippet: manifest
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "kafka", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "kafka" }, caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "avro", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "avro" } }
+    ]
+    grants: [
+        Grant { via: ["kafka", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["kafka", "tls.io", "tls"], caps: [.Fs] }
+    ]
+}
+// end: manifest
