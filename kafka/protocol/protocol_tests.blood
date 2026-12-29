@@ -36,17 +36,17 @@ test "Metadata v9 response decodes" {
     assert r.brokers[0].rack.is_none()
     assert r.brokers[1].rack == .Some("rack-a")
     assert r.cluster_id == .Some("c1")
-    assert r.controller_id == 1
+    assert r.controller_id == NodeId.new(1)
     assert r.topics.len() == 1
     let t = r.topics[0]
     assert t.name == "orders"
     assert t.partitions.len() == 2
     let p1 = t.partitions[1]
     assert p1.partition == 1
-    assert p1.leader_id == 2
+    assert p1.leader_id == NodeId.new(2)
     assert p1.leader_epoch == 7
-    let isr: Vec<i32> = [2]
-    let offline: Vec<i32> = [1]
+    let isr: Vec<NodeId> = [NodeId.new(2)]
+    let offline: Vec<NodeId> = [NodeId.new(1)]
     assert p1.isr == isr
     assert p1.offline_replicas == offline
 }
@@ -111,4 +111,11 @@ test "Fetch v12 response decodes" {
     assert p.preferred_read_replica == -1
     let want: Vec<u8> = [1, 2, 3]
     assert p.records == want
+}
+
+test "node ids convert to and from the wire, and -1 is no node" {
+    assert NodeId.new(3).to_i32() == 3
+    assert NodeId.new(3) == NodeId.new(3)
+    assert NodeId.new(0).is_known()
+    assert !NodeId.new(-1).is_known()
 }

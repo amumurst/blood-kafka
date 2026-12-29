@@ -77,16 +77,16 @@ test "server: Metadata request decodes" {
 }
 
 test "server: Metadata response round trip" {
-    let brokers: Vec<Broker> = [Broker { node_id: 1, host: "b1", port: 9092, rack: .None }, Broker { node_id: 2, host: "b2", port: 9093, rack: .Some("rack-a") }]
-    let replicas: Vec<i32> = [1, 2]
-    let isr: Vec<i32> = [2]
-    let offline: Vec<i32> = [1]
+    let brokers: Vec<Broker> = [Broker { node_id: NodeId.new(1), host: "b1", port: 9092, rack: .None }, Broker { node_id: NodeId.new(2), host: "b2", port: 9093, rack: .Some("rack-a") }]
+    let replicas: Vec<NodeId> = [NodeId.new(1), NodeId.new(2)]
+    let isr: Vec<NodeId> = [NodeId.new(2)]
+    let offline: Vec<NodeId> = [NodeId.new(1)]
     let partitions: Vec<PartitionMetadata> = [
-        PartitionMetadata { error: .None, partition: 0, leader_id: 1, leader_epoch: 0, replicas: replicas.clone(), isr: replicas.clone(), offline_replicas: [] },
-        PartitionMetadata { error: .None, partition: 1, leader_id: 2, leader_epoch: 7, replicas, isr, offline_replicas: offline },
+        PartitionMetadata { error: .None, partition: 0, leader_id: NodeId.new(1), leader_epoch: 0, replicas: replicas.clone(), isr: replicas.clone(), offline_replicas: [] },
+        PartitionMetadata { error: .None, partition: 1, leader_id: NodeId.new(2), leader_epoch: 7, replicas, isr, offline_replicas: offline },
     ]
     let topics: Vec<TopicMetadata> = [TopicMetadata { error: .None, name: "orders", is_internal: false, partitions }]
-    let frame = encode_metadata_response(ver(9), 8, MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("c1"), controller_id: 1, topics })
+    let frame = encode_metadata_response(ver(9), 8, MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("c1"), controller_id: NodeId.new(1), topics })
     let body = frame_body(frame)?
     let d = kafka.wire.Decoder.new(body)
     assert read_response_header(mut d, .V1)? == 8
@@ -98,15 +98,15 @@ test "server: Metadata response round trip" {
     assert r.brokers[1].rack == .Some("rack-a")
     assert r.brokers[0].rack.is_none()
     assert r.cluster_id == .Some("c1")
-    assert r.controller_id == 1
+    assert r.controller_id == NodeId.new(1)
     assert r.topics.len() == 1
     assert r.topics[0].name == "orders"
     let p1 = r.topics[0].partitions[1]
     assert p1.partition == 1
-    assert p1.leader_id == 2
+    assert p1.leader_id == NodeId.new(2)
     assert p1.leader_epoch == 7
-    let want_isr: Vec<i32> = [2]
-    let want_offline: Vec<i32> = [1]
+    let want_isr: Vec<NodeId> = [NodeId.new(2)]
+    let want_offline: Vec<NodeId> = [NodeId.new(1)]
     assert p1.isr == want_isr
     assert p1.offline_replicas == want_offline
     assert r.topics[0].partitions[0].offline_replicas.is_empty()
@@ -121,7 +121,7 @@ test "server: FindCoordinator round trip" {
     assert req.key == "my-group"
     assert req.key_type == COORDINATOR_GROUP
 
-    let frame = encode_find_coordinator_response(ver(3), 12, FindCoordinatorResponse { throttle_time_ms: 0, error: .None, error_message: .None, node_id: 1, host: "b1", port: 9092 })
+    let frame = encode_find_coordinator_response(ver(3), 12, FindCoordinatorResponse { throttle_time_ms: 0, error: .None, error_message: .None, node_id: NodeId.new(1), host: "b1", port: 9092 })
     let rbody = frame_body(frame)?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 12
@@ -129,7 +129,7 @@ test "server: FindCoordinator round trip" {
     assert rd.is_empty()
     assert r.error.is_none()
     assert r.error_message.is_none()
-    assert r.node_id == 1
+    assert r.node_id == NodeId.new(1)
     assert r.host == "b1"
     assert r.port == 9092
 }

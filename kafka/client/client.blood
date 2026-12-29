@@ -274,10 +274,10 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
     }
     let brokers: Map<i32, BrokerAddress> = Map.new()
     for b in r.brokers {
-        brokers.insert(b.node_id, BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
+        brokers.insert(b.node_id.to_i32(), BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
     }
     c.brokers = brokers
-    c.controller = r.controller_id
+    c.controller = r.controller_id.to_i32()
     c.drop_connections_to_removed_brokers()
     for t in r.topics {
         if t.error.is_some() {
@@ -288,7 +288,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
         let _ = c.topic_errors.remove(t.name)
         let parts: Vec<PartitionInfo> = []
         for p in t.partitions {
-            parts.push(PartitionInfo { partition: p.partition, leader: p.leader_id, leader_epoch: p.leader_epoch })
+            parts.push(PartitionInfo { partition: p.partition, leader: p.leader_id.to_i32(), leader_epoch: p.leader_epoch })
         }
         parts.sort_by { a, b => a.partition.cmp(b.partition) }
         c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })

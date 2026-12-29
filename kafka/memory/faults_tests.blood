@@ -33,7 +33,7 @@ fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, 
     }
     let part = kafka.protocol.PartitionProduceData { partition: 0, records: batch }
     let req = kafka.protocol.ProduceRequest { transactional_id: .None, acks: -1, timeout_ms: 1_000, topics: [kafka.protocol.TopicProduceData { topic: "t", partitions: [part] }] }
-    let reply = c.call(MEMORY_NODE) { h => kafka.protocol.encode_produce_request(h, req) }?
+    let reply = c.call(MEMORY_NODE.to_i32()) { h => kafka.protocol.encode_produce_request(h, req) }?
     let r = try { kafka.protocol.decode_produce_response(mut reply.decoder(), reply.version)? } catch {
         e => fail ClientError.Decode { context: "produce response", error: e }
     }
@@ -190,8 +190,8 @@ test "memory faults: added nodes show up in metadata with the leaders and coordi
         MemoryControl.create_topic("t", 2)
         let two = MemoryControl.add_node()
         let three = MemoryControl.add_node()
-        assert two == 2
-        assert three == 3
+        assert two.to_i32() == 2
+        assert three.to_i32() == 3
         MemoryControl.move_leader("t", 1, three)
         MemoryControl.move_coordinator("g", two)
         let c = memory_client()?
@@ -202,10 +202,10 @@ test "memory faults: added nodes show up in metadata with the leaders and coordi
         ids.sort()
         let want: Vec<i32> = [1, 2, 3]
         assert ids == want
-        assert c.leader("t", 0)? == MEMORY_NODE
-        assert c.leader("t", 1)? == three
-        assert MemoryControl.leader_of("t", 1) == three
-        assert c.find_coordinator("g")? == two
+        assert c.leader("t", 0)? == MEMORY_NODE.to_i32()
+        assert c.leader("t", 1)? == three.to_i32()
+        assert MemoryControl.leader_of("t", 1) == .Some(three)
+        assert c.find_coordinator("g")? == two.to_i32()
         assert MemoryControl.coordinator_of("g") == two
         // Two replicas fit now; four don't.
         let fits = try c.create_topics([NewTopic { name: "r2", partitions: 1, replication_factor: 2 }], 1_000, false)
@@ -227,7 +227,7 @@ test "memory faults: a produce to a moved leader is refused, and the client refr
         let meta = p.send(mut c, [memory_record(0, "b"), memory_record(1, "y")])?
         assert meta[0].offset == 1
         assert meta[1].offset == 1
-        assert c.leader("t", 0)? == two
+        assert c.leader("t", 0)? == two.to_i32()
         assert MemoryControl.batch_count("t", 0) == 2
         let want: Vec<str> = ["a", "b", "x", "y"]
         assert values_in(mut c, "t", kafka.protocol.READ_UNCOMMITTED)? == want

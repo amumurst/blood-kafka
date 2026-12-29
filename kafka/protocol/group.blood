@@ -50,7 +50,7 @@ pub struct FindCoordinatorResponse {
     pub throttle_time_ms: i32
     pub error: Option<ErrorCode>
     pub error_message: Option<str>
-    pub node_id: i32
+    pub node_id: NodeId
     pub host: str
     pub port: i32
 }
@@ -68,7 +68,7 @@ pub fn decode_find_coordinator_response(mut d: kafka.wire.Decoder, v: Version<Fi
     let throttle_time_ms = d.i32()?
     let error = read_error(mut d)?
     let error_message = d.opt_str()?
-    let node_id = d.i32()?
+    let node_id = read_node(mut d)?
     let host = d.str()?
     let port = d.i32()?
     d.tags()?

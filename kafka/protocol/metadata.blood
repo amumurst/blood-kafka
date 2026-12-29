@@ -1,8 +1,36 @@
 /// Metadata (key 3), v7 to v9: brokers, and the partitions and leaders of topics.
 namespace kafka.protocol
 
+/// A broker node id, as metadata and FindCoordinator name brokers. Its own type, so that it can't be
+/// mixed up with a partition number or another i32. Kafka uses -1 for "no node", such as a partition
+/// without a leader: `is_known` tells them apart.
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeId {
+    priv raw: i32
+}
+
+/// The node with this id on the wire.
+pub fn NodeId.new(raw: i32) -> NodeId {
+    NodeId { raw }
+}
+
+/// The id on the wire.
+pub fn NodeId.to_i32(n: NodeId) -> i32 {
+    n.raw
+}
+
+/// Whether this is a node, rather than Kafka's -1 for none.
+pub fn NodeId.is_known(n: NodeId) -> bool {
+    n.raw >= 0
+}
+
+/// Reads a node id field.
+pub fn read_node(mut d: kafka.wire.Decoder) -> NodeId fails { kafka.wire.WireError } {
+    NodeId { raw: d.i32()? }
+}
+
 pub struct Broker {
-    pub node_id: i32
+    pub node_id: NodeId
     pub host: str
     pub port: i32
     pub rack: Option<str>
@@ -11,11 +39,11 @@ pub struct Broker {
 pub struct PartitionMetadata {
     pub error: Option<ErrorCode>
     pub partition: i32
-    pub leader_id: i32
+    pub leader_id: NodeId
     pub leader_epoch: i32
-    pub replicas: Vec<i32>
-    pub isr: Vec<i32>
-    pub offline_replicas: Vec<i32>
+    pub replicas: Vec<NodeId>
+    pub isr: Vec<NodeId>
+    pub offline_replicas: Vec<NodeId>
 }
 
 pub struct TopicMetadata {
@@ -29,7 +57,7 @@ pub struct MetadataResponse {
     pub throttle_time_ms: i32
     pub brokers: Vec<Broker>
     pub cluster_id: Option<str>
-    pub controller_id: i32
+    pub controller_id: NodeId
     pub topics: Vec<TopicMetadata>
 }
 
@@ -56,11 +84,11 @@ pub fn encode_metadata_request(h: Header<MetadataApi>, topics: Option<Vec<str>>,
     finish_request(move e)
 }
 
-fn read_i32s(mut d: kafka.wire.Decoder) -> Vec<i32> fails { kafka.wire.WireError } {
+fn read_nodes(mut d: kafka.wire.Decoder) -> Vec<NodeId> fails { kafka.wire.WireError } {
     let n = d.count()? ?? 0
-    let out: Vec<i32> = Vec.with_capacity(std.num.min(n, d.remaining() / 4))
+    let out: Vec<NodeId> = Vec.with_capacity(std.num.min(n, d.remaining() / 4))
     for _ in 0..n {
-        out.push(d.i32()?)
+        out.push(read_node(mut d)?)
     }
     out
 }
@@ -70,7 +98,7 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
     let throttle_time_ms = d.i32()?
     let brokers: Vec<Broker> = []
     for _ in 0..(d.count()? ?? 0) {
-        let node_id = d.i32()?
+        let node_id = read_node(mut d)?
         let host = d.str()?
         let port = d.i32()?
         let rack = d.opt_str()?
@@ -78,7 +106,7 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
         brokers.push(Broker { node_id, host, port, rack })
     }
     let cluster_id = d.opt_str()?
-    let controller_id = d.i32()?
+    let controller_id = read_node(mut d)?
     let topics: Vec<TopicMetadata> = []
     for _ in 0..(d.count()? ?? 0) {
         let error = read_error(mut d)?
@@ -88,11 +116,11 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
         for _ in 0..(d.count()? ?? 0) {
             let p_error = read_error(mut d)?
             let partition = d.i32()?
-            let leader_id = d.i32()?
+            let leader_id = read_node(mut d)?
             let leader_epoch = d.i32()?
-            let replicas = read_i32s(mut d)?
-            let isr = read_i32s(mut d)?
-            let offline_replicas = read_i32s(mut d)?
+            let replicas = read_nodes(mut d)?
+            let isr = read_nodes(mut d)?
+            let offline_replicas = read_nodes(mut d)?
             d.tags()?
             partitions.push(PartitionMetadata { error: p_error, partition, leader_id, leader_epoch, replicas, isr, offline_replicas })
         }

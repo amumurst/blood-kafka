@@ -7,7 +7,7 @@ test "FindCoordinator v3 round trip" {
     let d = kafka.wire.Decoder.new(hex("00000000000000000000010362310000238400"))
     let r = decode_find_coordinator_response(mut d, ver(3))?
     assert decoder_done(d)
-    assert r.node_id == 1
+    assert r.node_id == NodeId.new(1)
     assert r.host == "b1"
     assert r.port == 9092
 }

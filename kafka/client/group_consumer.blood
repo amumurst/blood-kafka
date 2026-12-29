@@ -891,8 +891,8 @@ fn Client.find_coordinator_of(mut c: Client, key: str, key_type: i8) -> i32 need
             e => fail decode_error("find coordinator response", move e)
         }
         if r.error.is_none() {
-            c.remember_broker(r.node_id, r.host, r.port.to_u16())
-            return r.node_id
+            c.remember_broker(r.node_id.to_i32(), r.host, r.port.to_u16())
+            return r.node_id.to_i32()
         }
         let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }
         if !err.is_retriable() || attempt == 19 {

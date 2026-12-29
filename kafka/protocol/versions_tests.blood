@@ -137,7 +137,7 @@ test "Metadata v7 to v9 match the Java client" {
         assert r.brokers[1].rack == .Some("rack-a")
         assert r.cluster_id == .Some("c1")
         assert r.topics[0].partitions[1].leader_epoch == 7
-        assert r.topics[0].partitions[1].offline_replicas == [1]
+        assert r.topics[0].partitions[1].offline_replicas == [NodeId.new(1)]
         assert response_body(encode_metadata_response(ver(n), 7, r), ver<MetadataApi>(n))? == body
     }
 }
