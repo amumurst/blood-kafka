@@ -53,9 +53,9 @@ priv struct MemCMember {
     sent: Option<Vec<TopicPartition>> = .None
     ghost: bool = false
     seen_ns: u64 = 0
-    /// When the coordinator first asked it to give partitions back that it still holds; 0 if it holds
+    /// When the coordinator first asked it to give partitions back that it still holds; `.None` if it holds
     /// none it shouldn't.
-    revoking_since_ns: u64 = 0
+    revoking_since_ns: Option<u64> = .None
     /// A static member that left with `STATIC_LEAVE_EPOCH`: kept, partitions too, until its session ends
     /// or its instance id joins again.
     parked: bool = false
@@ -345,8 +345,8 @@ priv fn reconcile(mut g: MemConsumerGroup, i: u64, now: u64) -> Option<Vec<Topic
     if !give_back.is_empty() && still_holds {
         // Unrevoked: the member is told what it keeps, and stays at its epoch until it lets go.
         for x in mut g.members {
-            if x.member_id == who && x.revoking_since_ns == 0 {
-                x.revoking_since_ns = now
+            if x.member_id == who && x.revoking_since_ns.is_none() {
+                x.revoking_since_ns = .Some(now)
             }
         }
         return g.send_if_changed(i, keep)
@@ -366,7 +366,7 @@ priv fn reconcile(mut g: MemConsumerGroup, i: u64, now: u64) -> Option<Vec<Topic
     for x in mut g.members {
         if x.member_id == who {
             x.owned = next.clone()
-            x.revoking_since_ns = 0
+            x.revoking_since_ns = .None
             if x.epoch != epoch {
                 x.previous_epoch = x.epoch
                 x.epoch = epoch
@@ -385,9 +385,15 @@ priv fn MemConsumerGroup.send_if_changed(mut g: MemConsumerGroup, i: u64, move a
         return .None
     }
     let who = g.members[i].member_id.clone()
+    // Like Kafka, the member holds what it was sent until a heartbeat's TopicPartitions says otherwise.
     for x in mut g.members {
         if x.member_id == who {
             x.sent = .Some(a.clone())
+            for tp in a {
+                if !x.reported.contains(tp) {
+                    x.reported.push(tp.clone())
+                }
+            }
         }
     }
     .Some(a)
@@ -411,7 +417,7 @@ priv fn cg_expire_consumer_members(s: MemState, mut g: MemConsumerGroup, heard: 
     g.members.retain { m =>
         let alive = m.ghost || m.member_id == heard || m.seen_ns + session_ns >= now
         let session_ok = alive || (!several && !m.parked)
-        let revoke_ok = m.revoking_since_ns == 0 || m.rebalance_timeout_ns == 0 || m.revoking_since_ns + m.rebalance_timeout_ns >= now
+        let revoke_ok = match m.revoking_since_ns { .None => true, .Some(since) => m.rebalance_timeout_ns == 0 || since + m.rebalance_timeout_ns >= now }
         session_ok && revoke_ok
     }
     if g.members.len() < before {
@@ -503,10 +509,16 @@ priv fn cg_consumer_heartbeat_in(s: MemState, mut g: MemConsumerGroup, req: kafk
         }
     }
     let resubscribed = req.member_epoch != kafka.protocol.JOIN_EPOCH && cg_update_subscription(s, mut g, i, req)
+    // A full request (as Kafka 4.0 defines it) always gets the assignment back, changed or not.
+    let subscribes = req.subscribed_topic_names.is_some() || req.subscribed_topic_regex.is_some()
+    let full = req.member_epoch == kafka.protocol.JOIN_EPOCH || (req.rebalance_timeout_ms != -1 && subscribes && req.topic_partitions.is_some())
     for x in mut g.members {
         if x.member_id == req.member_id {
             x.reported = reported.clone()
             x.seen_ns = now
+            if full {
+                x.sent = .None
+            }
         }
     }
     if resubscribed {

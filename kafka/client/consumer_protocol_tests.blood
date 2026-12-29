@@ -61,3 +61,268 @@ test "consumer protocol: one member joins, gets every partition, and commits wit
         }
     }
 }
+
+/// Whether two members own a partition in common.
+fn kip848_overlap(a: GroupConsumer, b: GroupConsumer) -> bool {
+    kip848_owned(a).any { p => kip848_owned(b).contains(p) }
+}
+
+/// What the scenario saw while partitions moved from `a` to a second member.
+struct Handover {
+    a_rebalance: Option<Rebalance>
+    b_first: Vec<i32>
+    b_after: Vec<i32>
+    a_after: Vec<i32>
+    overlap: bool
+    committed_before_b: Vec<i64>
+    delivered: Vec<str>
+}
+
+/// A second member joins next to `a`, which accepted (not committed) progress; then both take their share.
+fn second_member_takes_half(mut a: GroupConsumer) -> Handover needs { Kafka, MemoryControl, std.sys.Clock } fails { ClientError } {
+    let b = GroupConsumer.new(kip848_config("g"))?
+    defer b.close()
+    let (_, _) = kip848_take(mut b)?
+    let b_first = kip848_owned(b)
+    let overlap = kip848_overlap(a, b)
+    // a processes what is there and accepts it without committing.
+    let lease = a.poll()?
+    let n = lease.len()
+    let _ = a.accept(lease.done())
+    check(n == 4, "a got the four b-records")?
+    std.sys.Clock.sleep(std.time.millis(5_001))
+    // a's heartbeat learns it must give two partitions back: it commits first, then lets go.
+    let lease2 = a.poll()?
+    let a_rebalance = lease2.rebalance.clone()
+    let _ = a.commit(lease2.done())?
+    overlap = overlap || kip848_overlap(a, b)
+    let committed_before_b = [MemoryControl.committed("g", "t", p) for p in 0..4i32]
+    let (_, _) = kip848_take(mut b)?
+    overlap = overlap || kip848_overlap(a, b)
+    for p in 0..4i32 {
+        let _ = send_plain([memory_record(p, "c$p")])?
+    }
+    let (from_a, _) = kip848_take(mut a)?
+    let (from_b, _) = kip848_take(mut b)?
+    overlap = overlap || kip848_overlap(a, b)
+    let delivered = from_a
+    for v in move from_b {
+        delivered.push(v)
+    }
+    delivered.sort_by { x, y => x.cmp(y) }
+    Handover { a_rebalance, b_first, b_after: kip848_owned(b), a_after: kip848_owned(a), overlap, committed_before_b, delivered }
+}
+
+test "consumer protocol: a second member gets half, after the first committed and gave it back" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        provide { Kafka.Live(memory_config()) } {
+            for p in 0..4i32 {
+                let _ = send_plain([memory_record(p, "a$p")])?
+            }
+            let a = GroupConsumer.new(kip848_config("g"))?
+            defer a.close()
+            let (first, _) = kip848_take(mut a)?
+            assert first.len() == 4
+            for p in 0..4i32 {
+                let _ = send_plain([memory_record(p, "b$p")])?
+            }
+            let h = second_member_takes_half(mut a)?
+            // b owns nothing until a has given its share back.
+            assert h.b_first.is_empty()
+            let r = h.a_rebalance ?? Rebalance { revoked: [], assigned: [], lost: true }
+            assert r.revoked.len() == 2 && r.assigned.is_empty() && !r.lost
+            // Commit before revoke: every b-record a accepted is committed, the given-back ones too.
+            assert h.committed_before_b == [2, 2, 2, 2]
+            assert h.a_after.len() == 2 && h.b_after.len() == 2
+            assert !h.overlap
+            assert h.delivered == ["c0", "c1", "c2", "c3"]
+            assert MemoryControl.foreign_commits("g") == 0
+            // b left (close): a gets everything back on its next heartbeat.
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let (_, back) = kip848_take(mut a)?
+            assert kip848_owned(a) == [0, 1, 2, 3]
+            let rb = back ?? Rebalance { revoked: [], assigned: [], lost: true }
+            assert rb.assigned.len() == 2 && rb.revoked.is_empty()
+        }
+    }
+}
+
+test "consumer protocol: keep_alive sees partitions must go back, the lease keeps them, and its commit lands" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(kip848_config("g"))?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            for p in 0..4i32 {
+                let _ = send_plain([memory_record(p, "x$p")])?
+            }
+            let lease = a.poll()?
+            MemoryControl.add_consumer_ghost("g", "ghost", ["t"])
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let alive = try lease.keep_alive()
+            let n = lease.len()
+            let committed = a.commit(lease.done())?
+            assert alive is .Ok(Membership.Rebalancing)
+            assert n == 4
+            assert committed == .Committed
+            // The partitions stayed while the lease was out: the ghost has none of them yet.
+            assert kip848_owned(a) == [0, 1, 2, 3]
+            assert MemoryControl.assignment_of("g", "ghost").is_empty()
+            for p in 0..4i32 {
+                assert MemoryControl.committed("g", "t", p) == 1
+            }
+            let (_, r) = kip848_take(mut a)?
+            let moved = r ?? Rebalance { revoked: [], assigned: [], lost: true }
+            assert moved.revoked.len() == 2
+            assert kip848_owned(a).len() == 2
+            assert MemoryControl.assignment_of("g", "ghost").len() == 2
+            assert MemoryControl.foreign_commits("g") == 0
+        }
+    }
+}
+
+test "consumer protocol: a fenced member loses its partitions without committing, and rejoins with its id" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(kip848_config("g"))?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            let id = a.member_id()
+            let _ = send_plain([memory_record(0, "y0")])?
+            let lease = a.poll()?
+            MemoryControl.error_next(kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key, .FencedMemberEpoch)
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let alive = try lease.keep_alive()
+            let recorded = a.accept(lease.done())
+            let committed = a.commit_accepted()?
+            assert alive is .Ok(Membership.Rebalancing)
+            assert recorded == .Rebalancing
+            assert committed == .Rebalancing
+            assert MemoryControl.committed("g", "t", 0) == -1
+            // The next poll reports the loss and the rejoin; the record comes again.
+            let (again, r) = kip848_take(mut a)?
+            let rejoined = r ?? Rebalance { revoked: [], assigned: [], lost: false }
+            assert rejoined.lost
+            assert partition_numbers(rejoined.revoked) == [0, 1]
+            assert partition_numbers(rejoined.assigned) == [0, 1]
+            assert again == ["y0"]
+            assert a.member_id() == id
+            assert MemoryControl.committed("g", "t", 0) == 1
+        }
+    }
+}
+
+test "consumer protocol: a broker without it fails the first poll with Unsupported, naming the protocol" {
+    for ranges in [kafka_3_9_versions(), kafka_2_8_versions()] {
+        provide { std.sys.Clock.Test, Network.Memory } {
+            MemoryControl.offer_versions(ranges)
+            MemoryControl.create_topic("t", 1)
+            provide { Kafka.Live(memory_config()) } {
+                let g = GroupConsumer.new(kip848_config("g"))?
+                let polled = try g.poll()
+                let why = match move polled {
+                    .Ok(l) => {
+                        let _ = g.accept(l.release())
+                        "joined"
+                    }
+                    .Err(e) => match e {
+                        .Unsupported { error } if error.feature.is_some() => error.show()
+                        other => "other: ${other.show()}"
+                    }
+                }
+                let _ = g.close()
+                assert why.contains("the consumer group protocol (GroupProtocol.Consumer, KIP-848, Kafka 4.0 or newer) needs ConsumerGroupHeartbeat versions 1 to 1")
+                assert MemoryControl.requests(kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key) == 0
+            }
+        }
+    }
+}
+
+/// A static member and `other` settle on one partition each; returns what the static member owns.
+fn static_settles(mut a: GroupConsumer, mut other: GroupConsumer) -> Vec<i32> needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let _ = kip848_take(mut a)?
+    std.sys.Clock.sleep(std.time.millis(5_001))
+    let _ = kip848_take(mut other)?
+    let _ = kip848_take(mut a)?
+    kip848_owned(a)
+}
+
+test "consumer protocol: a static member keeps its partitions across a restart; a second live one is refused" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let config = GroupConfig { membership: .Static { instance_id: "i-1" }, ..kip848_config("g") }
+            let other = GroupConsumer.new(kip848_config("g"))?
+            defer other.close()
+            let _ = kip848_take(mut other)?
+            let a = GroupConsumer.new(config.clone())?
+            let settled = try static_settles(mut a, mut other)
+            let left = a.close()                                   // leaves with epoch -2: parked, not gone
+            let before = settled?
+            let epoch = MemoryControl.generation("g")
+            assert before.len() == 1
+            assert left.is_none()
+            let b = GroupConsumer.new(config.clone())?
+            defer b.close()
+            let _ = kip848_take(mut b)?
+            assert kip848_owned(b) == before
+            assert MemoryControl.generation("g") == epoch          // no rebalance for the restart
+            let c = GroupConsumer.new(config)?
+            let polled = try c.poll()
+            let refused = match move polled {
+                .Ok(l) => {
+                    let _ = c.accept(l.release())
+                    false
+                }
+                .Err(e) => e is .Broker { error: .UnreleasedInstanceId, .. }
+            }
+            let _ = c.close()
+            assert refused
+        }
+    }
+}
+
+test "consumer protocol: a regular expression subscribes to the topics the broker matches" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("orders-a", 2)
+        MemoryControl.create_topic("orders-b", 1)
+        MemoryControl.create_topic("other", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let regex = TopicRegex.new("orders-.*")?
+            let config = GroupConfig { group_id: "g", topics: [], protocol: .Consumer(ConsumerProtocol { regex: .Some(regex) }) }
+            let g = GroupConsumer.new(config)?
+            defer g.close()
+            let lease = g.poll()?
+            let _ = g.accept(lease.release())
+            let topics = [p.topic.clone() for p in g.assignment()]
+            topics.sort_by { x, y => x.cmp(y) }
+            assert topics == ["orders-a", "orders-a", "orders-b"]
+
+            let bad = GroupConsumer.new(GroupConfig { group_id: "g2", topics: [], protocol: .Consumer(ConsumerProtocol { regex: .Some(TopicRegex.new("orders-[ab]")?) }) })?
+            let polled = try bad.poll()
+            let refused = match move polled {
+                .Ok(l) => {
+                    let _ = bad.accept(l.release())
+                    false
+                }
+                .Err(e) => e is .Broker { error: .InvalidRegularExpression, .. }
+            }
+            let _ = bad.close()
+            assert refused
+        }
+    }
+}
+
+test "consumer protocol: settings that contradict each other fail in GroupConsumer.new" {
+    let both = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { regex: .Some(TopicRegex.new("t.*")?) }) })
+    assert closed_reason(both).contains("regex")
+    let neither = try GroupConsumer.new(GroupConfig { group_id: "g", topics: [], protocol: .Consumer(ConsumerProtocol {}) })
+    assert closed_reason(neither) == "GroupConfig.topics must name at least one topic."
+    let unnamed = try GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol { assignor: .Named { name: "" } }) })
+    assert closed_reason(unnamed) != ""
+    let empty = try TopicRegex.new("")
+    assert empty is .Err(ClientError.Config { .. })
+}

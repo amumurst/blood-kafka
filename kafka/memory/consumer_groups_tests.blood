@@ -1,0 +1,201 @@
+namespace kafka
+
+// The memory broker's consumer group protocol (KIP-848), driven with raw ConsumerGroupHeartbeat and
+// OffsetCommit requests: epochs, incremental hand-over, fencing, leaving, and the commit rules.
+
+/// One raw ConsumerGroupHeartbeat to node 1 for group "g".
+fn raw_beat(req: kafka.protocol.ConsumerGroupHeartbeatRequest) -> kafka.protocol.ConsumerGroupHeartbeatResponse needs { Kafka } fails { ClientError } {
+    let reply = call(MEMORY_NODE, default_options()) { h => kafka.protocol.encode_consumer_group_heartbeat_request(h, req) }?
+    try { kafka.protocol.decode_consumer_group_heartbeat_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail ClientError.Decode { context: "consumer group heartbeat response", error: e }
+    }
+}
+
+/// A join of `member` to group "g", subscribed to "t".
+fn join_req(member: str) -> kafka.protocol.ConsumerGroupHeartbeatRequest {
+    kafka.protocol.ConsumerGroupHeartbeatRequest {
+        group_id: "g", member_id: member.clone(), member_epoch: kafka.protocol.JOIN_EPOCH, rebalance_timeout_ms: 1_000,
+        subscribed_topic_names: .Some(["t"]), topic_partitions: .Some([]),
+    }
+}
+
+/// A plain heartbeat: everything unchanged left null.
+fn beat_req(member: str, epoch: i32) -> kafka.protocol.ConsumerGroupHeartbeatRequest {
+    kafka.protocol.ConsumerGroupHeartbeatRequest { group_id: "g", member_id: member.clone(), member_epoch: epoch }
+}
+
+/// A heartbeat that reports what the member owns now.
+fn owns_req(member: str, epoch: i32, owned: [kafka.protocol.TopicIdPartitions]) -> kafka.protocol.ConsumerGroupHeartbeatRequest {
+    kafka.protocol.ConsumerGroupHeartbeatRequest { group_id: "g", member_id: member.clone(), member_epoch: epoch, topic_partitions: .Some(owned.to_vec()) }
+}
+
+/// The partitions of an assignment, sorted; `[-1]` if the response carried none.
+fn parts_of(r: kafka.protocol.ConsumerGroupHeartbeatResponse) -> Vec<i32> {
+    match r.assignment {
+        .None => [-1]
+        .Some(ts) => {
+            let ps: Vec<i32> = []
+            for t in ts {
+                for p in t.partitions {
+                    ps.push(p)
+                }
+            }
+            ps.sort_by { x, y => x.cmp(y) }
+            ps
+        }
+    }
+}
+
+/// One raw OffsetCommit of offset 1 on partition `p` of "t" for group "g". Returns the partition's error.
+fn raw_commit(member: str, epoch: i32, p: i32) -> Option<kafka.protocol.ErrorCode> needs { Kafka } fails { ClientError } {
+    let req = kafka.protocol.OffsetCommitRequest {
+        group_id: "g", generation_id: epoch, member_id: member.clone(),
+        topics: [kafka.protocol.OffsetCommitTopic { topic: "t", partitions: [kafka.protocol.OffsetCommitPartition { partition: p, offset: 1 }] }],
+    }
+    let reply = call(MEMORY_NODE, default_options()) { h => kafka.protocol.encode_offset_commit_request(h, req) }?
+    let r = try { kafka.protocol.decode_offset_commit_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+        e => fail ClientError.Decode { context: "offset commit response", error: e }
+    }
+    r[0].error
+}
+
+test "memory consumer group: a join gets every partition; only full requests repeat the assignment" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let joined = raw_beat(join_req("m1"))?
+            assert joined.error.is_none()
+            assert joined.member_epoch == 1
+            assert joined.heartbeat_interval_ms == 5000
+            assert parts_of(joined) == [0, 1]
+            let owned = joined.assignment ?? []
+            let plain = raw_beat(beat_req("m1", 1))?
+            assert plain.error.is_none() && plain.member_epoch == 1
+            assert parts_of(plain) == [-1]
+            let full = raw_beat(kafka.protocol.ConsumerGroupHeartbeatRequest {
+                group_id: "g", member_id: "m1", member_epoch: 1, rebalance_timeout_ms: 1_000,
+                subscribed_topic_names: .Some(["t"]), topic_partitions: .Some(owned),
+            })?
+            assert parts_of(full) == [0, 1]
+        }
+    }
+}
+
+test "memory consumer group: a second member gets partitions only after the first reports them released" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let a = raw_beat(join_req("m1"))?
+            let id = (a.assignment ?? [])[0].topic_id
+            let b = raw_beat(join_req("m2"))?
+            assert b.member_epoch == 2
+            assert parts_of(b) == []
+            // m1 still reports both: it is told to keep one and stays at epoch 1 until it lets go.
+            let a2 = raw_beat(beat_req("m1", 1))?
+            assert a2.member_epoch == 1
+            let kept = parts_of(a2)
+            assert kept.len() == 1
+            let b2 = raw_beat(beat_req("m2", 2))?
+            assert parts_of(b2) == [-1]
+            let a3 = raw_beat(owns_req("m1", 1, [kafka.protocol.TopicIdPartitions { topic_id: id, partitions: kept.clone() }]))?
+            assert a3.member_epoch == 2
+            assert MemoryControl.member_epoch("g", "m1") == 2
+            let b3 = raw_beat(beat_req("m2", 2))?
+            let got = parts_of(b3)
+            assert got.len() == 1 && got != kept
+        }
+    }
+}
+
+test "memory consumer group: wrong epochs are fenced, unknown members are refused, a lost response is forgiven" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = raw_beat(join_req("m1"))?
+            let fenced = raw_beat(beat_req("m1", 7))?
+            assert fenced.error == .Some(.FencedMemberEpoch)
+            let unknown = raw_beat(beat_req("nobody", 1))?
+            assert unknown.error == .Some(.UnknownMemberId)
+            // As in Kafka, a fenced heartbeat changes nothing; the client rejoins with epoch 0 and its id.
+            let still = raw_beat(beat_req("m1", 1))?
+            assert still.error.is_none()
+            let back = raw_beat(join_req("m1"))?
+            assert back.error.is_none()
+            let epoch = back.member_epoch
+            let id = (back.assignment ?? [])[0].topic_id
+            // A second member bumps the epoch; m1 lets go of one partition and moves to it.
+            let _ = raw_beat(join_req("m2"))?
+            let told = raw_beat(beat_req("m1", epoch))?
+            let _ = raw_beat(owns_req("m1", epoch, [kafka.protocol.TopicIdPartitions { topic_id: id, partitions: parts_of(told) }]))?
+            let now = MemoryControl.member_epoch("g", "m1")
+            assert now > epoch
+            // That response got lost: the member is one epoch behind and owns nothing extra, so it is answered.
+            let behind = raw_beat(owns_req("m1", epoch, [kafka.protocol.TopicIdPartitions { topic_id: id, partitions: parts_of(told) }]))?
+            assert behind.error.is_none()
+            assert behind.member_epoch == now
+        }
+    }
+}
+
+test "memory consumer group: a member that leaves hands its partitions to the rest" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let a = raw_beat(join_req("m1"))?
+            let id = (a.assignment ?? [])[0].topic_id
+            let b = raw_beat(join_req("m2"))?
+            let told = raw_beat(beat_req("m1", 1))?
+            let _ = raw_beat(owns_req("m1", 1, [kafka.protocol.TopicIdPartitions { topic_id: id, partitions: parts_of(told) }]))?
+            let _ = raw_beat(beat_req("m2", b.member_epoch))?
+            let left = raw_beat(beat_req("m1", kafka.protocol.LEAVE_EPOCH))?
+            assert left.error.is_none() && left.member_epoch == kafka.protocol.LEAVE_EPOCH
+            let b2 = raw_beat(beat_req("m2", b.member_epoch))?
+            assert parts_of(b2) == [0, 1]
+            assert b2.member_epoch > b.member_epoch
+        }
+    }
+}
+
+test "memory consumer group: a member that doesn't give partitions back within its rebalance timeout is removed" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = raw_beat(join_req("m1"))?
+            let b = raw_beat(join_req("m2"))?
+            let _ = raw_beat(beat_req("m1", 1))?
+            std.sys.Clock.Test.advance(std.time.millis(1_001))
+            let b2 = raw_beat(beat_req("m2", b.member_epoch))?
+            assert parts_of(b2) == [0, 1]
+            let late = raw_beat(beat_req("m1", 1))?
+            assert late.error == .Some(.UnknownMemberId)
+        }
+    }
+}
+
+test "memory consumer group: commits need the member's epoch and OffsetCommit v9" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let a = raw_beat(join_req("m1"))?
+            assert raw_commit("m1", a.member_epoch, 0)?.is_none()
+            assert MemoryControl.committed("g", "t", 0) == 1
+            assert raw_commit("m1", a.member_epoch + 1, 1)? == .Some(.StaleMemberEpoch)
+            assert raw_commit("nobody", a.member_epoch, 1)? == .Some(.UnknownMemberId)
+            assert MemoryControl.committed("g", "t", 1) == -1
+            assert MemoryControl.foreign_commits("g") == 0
+
+            let below: Vec<kafka.protocol.ApiVersionRange> = []
+            for r in memory_versions() {
+                if r.key == kafka.protocol.OFFSET_COMMIT.key {
+                    below.push(kafka.protocol.ApiVersionRange { key: r.key, min: r.min, max: 8 })
+                } else {
+                    below.push(r)
+                }
+            }
+            MemoryControl.offer_versions(below)
+        }
+        provide { Kafka.Live(memory_config()) } {
+            assert raw_commit("m1", 1, 1)? == .Some(.UnsupportedVersion)
+        }
+    }
+}
