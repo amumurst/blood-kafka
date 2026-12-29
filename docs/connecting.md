@@ -130,7 +130,8 @@ certificate (mutual TLS).
 in `extensions` (KIP-342), such as the logical cluster a managed service asks for. The token isn't part of the
 configuration: it comes from the `kafka.TokenSource` service, which the client asks for every new connection and every
 re-authentication, and `kafka.Network.Tokens` hands it to the connections. `TokenSource.Static(token)` gives a fixed
-token; a layer of your own fetches or renews one, here from a file a sidecar keeps fresh:
+token, `TokenSource.Oidc(config)` fetches one from an OAuth 2.0 / OIDC token endpoint (below), and a layer of your own
+gets one any other way, here from a file a sidecar keeps fresh:
 
 <!-- from: examples/config.blood#oauth -->
 ```blood
@@ -165,10 +166,54 @@ priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails {
 }
 ```
 
-A layer that fetches tokens over HTTP (an OIDC client-credentials grant, say) should keep one until shortly before it
-expires: the client calls `token()` for each new connection, not once. There is no such layer in the library yet: std
-has no HTTP client and `kafka` doesn't depend on the `http` package, so it is yours to write, with `http` or whatever
-your identity provider needs.
+**Tokens from an OIDC provider.** `TokenSource.Oidc(config)` is Java's `sasl.oauthbearer.token.endpoint.url` login
+handler: it asks the token endpoint for a token with the client credentials grant (RFC 6749 §4.4), a form POST of
+`grant_type=client_credentials` and the `scope`, with the client's id and secret as HTTP Basic (`ClientAuth.SecretBasic`,
+the default, as Java sends them) or in the form (`ClientAuth.SecretPost`). It runs on an `http.Client` layer, so TLS is
+the HTTP layer's: `http.ClientFetch` checks the endpoint's certificate against `std.sys.TlsRoots`, the system roots:
+
+<!-- from: examples/config.blood#oidc -->
+```blood
+/// Tokens from the identity provider's token endpoint with the client credentials grant.
+priv fn oidc(client_secret: str) -> kafka.OidcConfig {
+    kafka.OidcConfig {
+        token_endpoint: .Https { url: "https://idp.example.com/oauth2/token" },   // sasl.oauthbearer.token.endpoint.url
+        client_id: "orders-service",                                             // clientId in sasl.jaas.config
+        client_secret: std.Redacted.new(client_secret.clone()),                  // clientSecret
+        scope: .Some("kafka"),                                                   // scope
+    }
+}
+
+/// The brokers, connected with tokens from the token endpoint. `TokenSource.Oidc` asks it over
+/// `http.Client` (here `http.ClientFetch`: HTTPS, the certificate checked against the system roots)
+/// and keeps each token until 80% of its lifetime has passed.
+priv fn brokers_with_oidc(bootstrap: str, move oidc: kafka.OidcConfig) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
+    let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+        kafka.Kafka.broker_ids().len()
+    }
+}
+```
+
+- The first `token()` asks the endpoint; later ones get the same token until 80% of its lifetime has passed (Java's
+  `sasl.login.refresh.window.factor`), and at the latest `refresh_buffer` (300 s) before it expires, but not before
+  half of it. If asking again fails while the old token is still valid, the old one is used and the next `token()`
+  asks again. The lifetime is the answer's `expires_in`, or else the JWT's `exp` claim.
+- `connect_timeout` and `read_timeout` (10 s each) bound each request: Java's `sasl.login.connect.timeout.ms` and
+  `sasl.login.read.timeout.ms`. Retries are the client's: it asks for a token again for the next connection.
+- The URL is `TokenEndpoint.Https { url }`. A mock endpoint on the local machine for tests can be
+  `TokenEndpoint.InsecurePlainHttp { url }`, which sends the secret and the token in clear text; `http.ClientFetch`
+  must allow that too (`http.ClientFetchConfig { allow_http: true, allow_private_ips: true }`). A URL whose scheme
+  doesn't match its variant, or that carries `user:password@`, is refused before anything is sent.
+- `kafka.OidcConfig.from_env(prefix)` reads `<prefix>_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL` (`https://` only),
+  `_SASL_OAUTHBEARER_CLIENT_ID`, `_SASL_OAUTHBEARER_CLIENT_SECRET`, and optionally `_SASL_OAUTHBEARER_SCOPE` and
+  `_SASL_OAUTHBEARER_CLIENT_AUTH` (`client_secret_basic` or `client_secret_post`), the names librdkafka uses.
+- A failure reaches the client as `ClientError.Auth` with the `OidcError`'s sentence: the provider's OAuth error
+  (`invalid_client`, `invalid_scope`, with its `error_description`), another status, an endpoint that can't be reached,
+  or an answer without a usable token (see [Errors](errors.md#sasl)). `config.fetch_token()` asks once, uncached, and
+  fails with the typed `OidcError`, to check a configuration at startup.
+- The client secret is a `std.Redacted<str>`, and the text the request is built from is wiped once sent. Errors never
+  include the secret or a token.
 
 - A token source that fails (`TokenError`), or gives an empty token or one with characters a bearer token can't have,
   fails the connection with `ClientError.Auth`. A broker that refuses the token fails it with

@@ -19,7 +19,12 @@ and choices are enums.
 | `security.protocol` | `tls` and `sasl` | `SSL` is `tls: .Some(..)`, `SASL_PLAINTEXT` is `sasl: .Some(..)`, `SASL_SSL` is both |
 | `ssl.truststore.*` | `tls: .Some(kafka.TlsConfig { roots })` | `kafka.trust_from_pem(pem)` or `kafka.system_trust()` |
 | `sasl.mechanism`, `sasl.jaas.config` | `sasl: .Some(.Plain { username, password })` or `.Scram { mechanism: .Sha256 / .Sha512, username, password }` | passwords are `std.Redacted<str>` |
-| `sasl.mechanism=OAUTHBEARER`, `sasl.login.callback.handler.class` | `sasl: .Some(.OAuthBearer { extensions })` with a `kafka.TokenSource` layer and `kafka.Network.Tokens` | `TokenSource.Static(token)` for a fixed token; your own layer to fetch or renew (no OIDC layer is built in yet) |
+| `sasl.mechanism=OAUTHBEARER`, `sasl.login.callback.handler.class` | `sasl: .Some(.OAuthBearer { extensions })` with a `kafka.TokenSource` layer and `kafka.Network.Tokens` | `TokenSource.Static(token)` for a fixed token, `TokenSource.Oidc(config)` for an OIDC token endpoint, your own layer for anything else |
+| `sasl.oauthbearer.token.endpoint.url` with `OAuthBearerLoginCallbackHandler` | `kafka.TokenSource.Oidc(kafka.OidcConfig { token_endpoint: .Https { url }, .. })` | needs an `http.Client` layer; see [Connecting](connecting.md#sasloauthbearer) |
+| `clientId`, `clientSecret` in `sasl.jaas.config` (`sasl.oauthbearer.client.credentials.client.id`, `.client.secret` in 4.1) | `OidcConfig { client_id, client_secret }` | the secret is `std.Redacted<str>`; sent as HTTP Basic (`auth: .SecretBasic`, Java's way) or in the form (`.SecretPost`) |
+| `scope` in `sasl.jaas.config` (`sasl.oauthbearer.scope` in librdkafka) | `OidcConfig { scope: .Some("a b") }` | space-separated; none by default |
+| `sasl.login.connect.timeout.ms`, `sasl.login.read.timeout.ms` | `OidcConfig { connect_timeout, read_timeout }` | 10 s each |
+| `sasl.login.refresh.window.factor`, `sasl.login.refresh.buffer.seconds` | fixed 80%, `OidcConfig { refresh_buffer }` | renewed at 80% of the lifetime, at the latest `refresh_buffer` (300 s) before expiry, not before half |
 | SASL extensions (`OAuthBearerExtensionsValidatorCallback`, `SaslExtensionsCallback`) | `OAuthBearer { extensions: [kafka.SaslExtension { key, value }] }` | checked when `Kafka.Live` starts |
 | re-authentication (`connections.max.reauth.ms` on the broker) | automatic | at 85% of the session the broker gives; `Event.Reauthenticated` |
 | environment variables | `ClientConfig.from_env(prefix)` | see [Connecting](connecting.md#configuration) |
@@ -119,7 +124,9 @@ and choices are enums.
 - **Client-side regular expressions in `subscribe(Pattern)`, and custom assignor classes.** A `TopicPattern` is a closed set of
   matchers, and the classic assignors are the four built-in ones (without rack awareness). The consumer group protocol
   takes a regular expression, but the broker evaluates it (`TopicRegex`).
-- **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` (Kerberos), and the
-  built-in OIDC login handler (`sasl.oauthbearer.token.endpoint.url`).** Not supported yet; for OAUTHBEARER, a
-  `TokenSource` layer of your own fetches tokens.
+- **`ssl.keystore.*` (client certificates), `ssl.protocol=TLSv1.2`, `sasl.mechanism=GSSAPI` (Kerberos), and OIDC
+  client assertions instead of a client secret (`sasl.oauthbearer.assertion.*`, the JWT bearer grant).** Not
+  supported yet; for OAUTHBEARER beyond the client credentials grant with a secret, a `TokenSource` layer of your own
+  fetches tokens. `TokenSource.Oidc` doesn't validate the token it gets (`sasl.oauthbearer.expected.audience` and the
+  JWKS settings): the broker does.
 - **`acks=0` in a transaction.** A transactional producer's delivery is sealed: it can't be changed.

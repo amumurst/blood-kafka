@@ -1,5 +1,5 @@
 Package {
     name: "protocols"
     version: "0.1.0"
-    deps: [Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Fs, .Net] }]
+    deps: [Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
 }

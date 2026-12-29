@@ -2,7 +2,7 @@ Package {
     name: "kafka.avro"
     version: "0.1.0"
     deps: [
-        Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Fs, .Net] }
+        Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "avro", source: .Path { path: "../avro" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

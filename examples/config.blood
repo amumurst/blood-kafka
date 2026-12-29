@@ -62,6 +62,28 @@ priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails {
 }
 // end: oauth
 
+// snippet: oidc
+/// Tokens from the identity provider's token endpoint with the client credentials grant.
+priv fn oidc(client_secret: str) -> kafka.OidcConfig {
+    kafka.OidcConfig {
+        token_endpoint: .Https { url: "https://idp.example.com/oauth2/token" },   // sasl.oauthbearer.token.endpoint.url
+        client_id: "orders-service",                                             // clientId in sasl.jaas.config
+        client_secret: std.Redacted.new(client_secret.clone()),                  // clientSecret
+        scope: .Some("kafka"),                                                   // scope
+    }
+}
+
+/// The brokers, connected with tokens from the token endpoint. `TokenSource.Oidc` asks it over
+/// `http.Client` (here `http.ClientFetch`: HTTPS, the certificate checked against the system roots)
+/// and keeps each token until 80% of its lifetime has passed.
+priv fn brokers_with_oidc(bootstrap: str, move oidc: kafka.OidcConfig) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
+    let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+        kafka.Kafka.broker_ids().len()
+    }
+}
+// end: oidc
+
 // snippet: settings
 /// Producer, group and transaction settings that contradict each other fail when the object is made,
 /// with a sentence saying why; counts that must be positive are refined types, so `0` doesn't compile.
@@ -129,5 +151,14 @@ test "config: OAUTHBEARER with a token from a file" {
             let r = try kafka.TokenSource.token()
             assert r is .Err(kafka.TokenError { reason }) && reason == "can't read the token in /missing"
         }
+    }
+}
+
+test "config: OAUTHBEARER with tokens from an OIDC token endpoint" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), kafka.TokenSource.Oidc(oidc("orders-secret")) } {
+        http.ClientStubCtrl.on_post("/oauth2/token", 200, "{\"access_token\":\"eyJhbGciOiJub25lIn0.e30.\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+        assert kafka.TokenSource.token()?.expose() == "eyJhbGciOiJub25lIn0.e30."
+        assert kafka.TokenSource.token()?.expose() == "eyJhbGciOiJub25lIn0.e30."
+        assert http.ClientStubCtrl.request_count() == 1
     }
 }

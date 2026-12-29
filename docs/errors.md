@@ -126,6 +126,17 @@ OAUTHBEARER:
   expired one: a `TokenSource` that caches must renew before the expiry, not at it.
 - `ClientError.Auth` with `the TokenSource has no token: ...`: the token source failed (the identity provider didn't
   answer); the reason is the `TokenError`'s.
+- With `TokenSource.Oidc`, that reason is a `kafka.OidcError`'s sentence. `OidcConfig.fetch_token()` fails with the
+  `OidcError` itself:
+
+| `OidcError` | Cause | Fix |
+|---|---|---|
+| `Unreachable { reason }` | DNS, connecting, TLS or a timeout failed, or the endpoint answered 5xx without an OAuth error | Retry; check the URL, and the certificate against `std.sys.TlsRoots` |
+| `Refused { status, error, description }` | The endpoint's OAuth error (RFC 6749 §5.2): `invalid_client` (unknown client or wrong secret), `invalid_scope`, `unauthorized_client` (the client may not use this grant), `invalid_request` | Check the client id and secret, the scope, and `auth` (`SecretBasic` or `SecretPost`, whichever the provider expects) |
+| `Status { status, body }` | Another status without an OAuth error, such as 404 for a wrong path; `body` is its first 200 bytes | Check the token endpoint URL (the provider's `openid-configuration` names it) |
+| `Malformed { reason }` | A 2xx answer without a usable token: not JSON, no `access_token`, a `token_type` other than `Bearer`, no `expires_in` and no JWT `exp`, or already expired | Check that the URL is the token endpoint, not the authorization endpoint or a login page |
+| `Config { reason }` | A URL whose scheme doesn't match its `TokenEndpoint` variant (`http://` needs `InsecurePlainHttp`), with `user:password@` in it, or an empty client id | Fix the configuration |
+
 - `ClientError.Config` naming `kafka.Network.Tokens`: the `provide` has no `Network.Tokens`, so no token reaches the
   connection.
 - A broker that limits session lifetimes (`connections.max.reauth.ms`) closes a connection whose session ended; the

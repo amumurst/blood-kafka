@@ -25,14 +25,12 @@ run_case() {
     shift 2
     work=$(mktemp -d)
     members='"kafka"'
-    grants='Grant { via: ["tls.io", "tls"], caps: [.Fs] }'
+    # `kafka` reaches `tls` through `tls.io`, and `schedule` through `http`.
+    grants='Grant { via: ["tls.io", "tls"], caps: [.Fs] }, Grant { via: ["http", "schedule"], caps: [.Clock] }'
     cp -R "$root/kafka" "$work/kafka"
     for dir in "$@"; do
         cp -R "$root/$dir" "$work/$dir"
         members="$members, \"$dir\""
-        if [ "$dir" = kafka_avro ]; then
-            grants="$grants, Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }"
-        fi
     done
     cp -R "$here/$name" "$work/$name"
     cat > "$work/workspace.blood" <<WS

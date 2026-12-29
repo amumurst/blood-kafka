@@ -8,7 +8,8 @@
 #           producer (tools/java-reference/txn-producer.scala) wrote the read_committed topic.
 # java      a plain broker and two Java consumer-group members (range, cooperative-sticky), and on 4.0 and later a
 #           third with group.protocol=consumer (group-member-848.scala): `blood test --tag java`.
-# sasl      tools/sasl-broker.sh (SASL_PLAINTEXT on 9093): `blood test --tag sasl`.
+# sasl      tools/sasl-broker.sh (SASL_PLAINTEXT on 9093) and a mock OIDC token endpoint
+#           (tools/oidc-token-endpoint.scala, localhost:8090 or KAFKA_IT_OIDC_PORT): `blood test --tag sasl`.
 # tls       tools/tls-broker.sh (SSL on 9094, SASL_SSL on 9095): `blood test --tag tls`.
 # registry  tools/registry-broker.sh (broker 9092, Schema Registry 8081): `blood test --tag registry`,
 #           then Confluent's Java serializers (avro-write-java.scala) and `blood test --tag java-avro`.
@@ -262,9 +263,25 @@ target_sasl() {
     kraft_only sasl || return 1
     free_name kafka-sasl || return 1
     containers+=(kafka-sasl)
+    # The mock OIDC token endpoint for TokenSource.Oidc, on the host (the broker never calls it).
+    local oidc_port=${KAFKA_IT_OIDC_PORT:-8090} oidc_log
+    oidc_log=$(mktemp)
+    dirs+=("$oidc_log")
+    echo "starting the mock token endpoint on 127.0.0.1:$oidc_port"
+    scala tools/oidc-token-endpoint.scala -- "$oidc_port" >"$oidc_log" 2>&1 &
+    pids+=($!)
     echo "starting the SASL broker"
     KAFKA_IMAGE="$image" tools/sasl-broker.sh podman || return 1
-    env KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl
+    if ! wait_for "the mock token endpoint" 60 curl -fs "http://127.0.0.1:$oidc_port/health"; then
+        cat "$oidc_log" >&2
+        return 1
+    fi
+    env KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 KAFKA_IT_OIDC_ENDPOINT="http://127.0.0.1:$oidc_port/token" \
+        blood test --tag sasl
+    local status=$?
+    echo "  The mock token endpoint's log:"
+    grep '^token' "$oidc_log" | sed 's/^/    /'
+    return $status
 }
 
 tls_started() {

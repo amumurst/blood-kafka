@@ -1,0 +1,235 @@
+namespace kafka
+
+// TokenSource.Oidc: the token request it sends, how it reads token responses and OAuth errors, when it
+// renews a token (against a stubbed HTTP client and std.sys.Clock.Test), and OidcConfig.from_env.
+
+fn oidc_config(auth: ClientAuth) -> OidcConfig {
+    OidcConfig {
+        token_endpoint: .Https { url: "https://idp.example/oauth2/token" },
+        client_id: "kafka client",
+        client_secret: std.Redacted.new("s3cr&t=+/"),
+        scope: .Some("kafka:read kafka:write"),
+        auth,
+    }
+}
+
+fn oidc_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Text { data } => data.clone()
+        _ => "<no text body>"
+    }
+}
+
+/// The reason of a failed `OidcError`, or "ok".
+fn oidc_outcome(r: Result<OidcToken, OidcError>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => e.show()
+    }
+}
+
+test "oidc: client_secret_basic sends the grant and scope in the form, the credentials form-encoded in Basic" {
+    let req = token_request(oidc_config(.SecretBasic))?
+    assert req.url == "https://idp.example/oauth2/token"
+    assert req.method == http.Method.Post
+    assert oidc_body(req) == "grant_type=client_credentials&scope=kafka%3Aread+kafka%3Awrite"
+    assert req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+    assert req.headers.get("Accept") == .Some("application/json")
+    // base64("kafka+client:s3cr%26t%3D%2B%2F"), as Java's login handler writes it.
+    assert req.headers.get("Authorization") == .Some("Basic a2Fma2ErY2xpZW50OnMzY3IlMjZ0JTNEJTJCJTJG")
+}
+
+test "oidc: client_secret_post sends the credentials in the form and no Authorization" {
+    let req = token_request(oidc_config(.SecretPost))?
+    assert oidc_body(req) == "grant_type=client_credentials&scope=kafka%3Aread+kafka%3Awrite&client_id=kafka+client&client_secret=s3cr%26t%3D%2B%2F"
+    assert req.headers.get("Authorization") == .None
+}
+
+test "oidc: without a scope only the grant is sent; timeouts come from the configuration" {
+    let config = OidcConfig {
+        token_endpoint: .Https { url: "https://idp.example/token" },
+        client_id: "c",
+        client_secret: std.Redacted.new("s"),
+        connect_timeout: std.time.seconds(2),
+        read_timeout: std.time.millis(1500),
+    }
+    let req = token_request(config)?
+    assert oidc_body(req) == "grant_type=client_credentials"
+    assert req.timeout.connect_ms == 2000 && req.timeout.headers_ms == 1500 && req.timeout.total_ms == 3500
+}
+
+/// The reason `token_request` refuses `endpoint`, or "ok".
+fn endpoint_outcome(endpoint: TokenEndpoint) -> str {
+    let config = OidcConfig { token_endpoint: endpoint.clone(), client_id: "c", client_secret: std.Redacted.new("s") }
+    let r = try token_request(config)
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => e.show()
+    }
+}
+
+test "oidc: plain HTTP only through TokenEndpoint.InsecurePlainHttp; no credentials in the URL" {
+    assert endpoint_outcome(.Https { url: "https://idp" }) == "ok"
+    assert endpoint_outcome(.InsecurePlainHttp { url: "http://localhost:8080/token" }) == "ok"
+    assert endpoint_outcome(.Https { url: "http://idp/token" }) == "token endpoint configuration: a TokenEndpoint.Https URL must start with https://"
+    assert endpoint_outcome(.InsecurePlainHttp { url: "https://idp/token" }) == "token endpoint configuration: a TokenEndpoint.InsecurePlainHttp URL must start with http://"
+    let creds = endpoint_outcome(.Https { url: "https://user:hunter2@idp/token" })
+    assert creds.contains("carries credentials") && !creds.contains("hunter2")
+    let empty_id = try token_request(OidcConfig { token_endpoint: .Https { url: "https://idp" }, client_id: "", client_secret: std.Redacted.new("s") })
+    assert empty_id is .Err(OidcError.Config { .. })
+}
+
+/// `body` as a token response at Unix time `now`, or the error's sentence.
+fn parsed(body: str, now: i64) -> str {
+    let r = try parse_token_response(std.bytes.of_str(body), now)
+    match r {
+        .Ok(t) => {
+            let scope = t.scope ?? "-"
+            "${t.access_token.expose()} ${t.lifetime.ns / 1_000_000_000} $scope"
+        }
+        .Err(e) => e.show()
+    }
+}
+
+/// An unsigned JWT whose payload is `claims`.
+fn jwt_with(claims: str) -> str {
+    let header: [u8] = "{\"alg\":\"none\"}"
+    let payload: [u8] = claims
+    "${std.enc.base64_str(header, .UrlNoPad)}.${std.enc.base64_str(payload, .UrlNoPad)}."
+}
+
+test "oidc: a token response gives the token, its lifetime and scope" {
+    assert parsed("{\"access_token\":\"abc\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"kafka\"}", 0) == "abc 3600 kafka"
+    // token_type is case-insensitive (RFC 6749 §5.1) and may be left out; expires_in may be a string.
+    assert parsed("{\"access_token\":\"abc\",\"token_type\":\"bearer\",\"expires_in\":\"60\"}", 0) == "abc 60 -"
+    assert parsed("{\"access_token\":\"abc\",\"expires_in\":5}", 0) == "abc 5 -"
+}
+
+test "oidc: without expires_in, the lifetime is the JWT's exp claim less now" {
+    let token = jwt_with("{\"sub\":\"svc\",\"exp\":1700000600}")
+    assert parsed("{\"access_token\":\"$token\",\"token_type\":\"Bearer\"}", 1_700_000_000) == "$token 600 -"
+    assert parsed("{\"access_token\":\"$token\"}", 1_700_000_600) == "token endpoint's answer is unusable: the token has already expired"
+    assert parsed("{\"access_token\":\"opaque\"}", 0) == "token endpoint's answer is unusable: it has no expires_in, and the access token is no JWT with an exp claim"
+}
+
+test "oidc: malformed token responses are Malformed" {
+    assert parsed("not json", 0) == "token endpoint's answer is unusable: it isn't a JSON object"
+    assert parsed("{\"token_type\":\"Bearer\",\"expires_in\":60}", 0) == "token endpoint's answer is unusable: it has no access_token"
+    assert parsed("{\"access_token\":\"\",\"expires_in\":60}", 0) == "token endpoint's answer is unusable: its access_token is empty"
+    assert parsed("{\"access_token\":\"abc\",\"token_type\":\"mac\",\"expires_in\":60}", 0) == "token endpoint's answer is unusable: its token_type is `mac`, not Bearer"
+    assert parsed("{\"access_token\":\"abc\",\"expires_in\":\"soon\"}", 0) == "token endpoint's answer is unusable: expires_in isn't a number of seconds"
+    assert parsed("{\"access_token\":\"abc\",\"expires_in\":0}", 0) == "token endpoint's answer is unusable: the token has already expired"
+}
+
+test "oidc: an OAuth error is Refused; other statuses keep the start of the body" {
+    let refused = token_error(401, std.bytes.of_str("{\"error\":\"invalid_client\",\"error_description\":\"Client authentication failed\"}"))
+    assert refused is OidcError.Refused { status, error, description } && status == 401 && error == "invalid_client" && description == .Some("Client authentication failed")
+    assert refused.show() == "token endpoint refused the client credentials (401 invalid_client): Client authentication failed"
+    let scope = token_error(400, std.bytes.of_str("{\"error\":\"invalid_scope\"}"))
+    assert scope.show() == "token endpoint refused the client credentials (400 invalid_scope)"
+    assert token_error(404, std.bytes.of_str("<html>no</html>")).show() == "token endpoint answered 404: <html>no</html>"
+    assert token_error(503, std.bytes.of_str("busy")) is OidcError.Unreachable { .. }
+    let long = token_error(403, std.bytes.of_str("x".repeat(500)))
+    assert long is OidcError.Status { body, .. } && body.len() == 200
+}
+
+test "oidc: the refresh point is 80% of the lifetime, at least the buffer before expiry, not before half" {
+    let buffer = std.time.seconds(300)
+    assert refresh_after(std.time.seconds(3600), buffer).ns == 2880_000_000_000
+    assert refresh_after(std.time.seconds(1200), buffer).ns == 900_000_000_000
+    assert refresh_after(std.time.seconds(400), buffer).ns == 200_000_000_000
+    assert refresh_after(std.time.seconds(10), buffer).ns == 5_000_000_000
+}
+
+const OIDC_URL: str = "https://idp.example/token"
+
+fn stub_token(token: str, expires_in: u64) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"$token\",\"token_type\":\"Bearer\",\"expires_in\":$expires_in}")
+}
+
+fn oidc_stub_config() -> OidcConfig {
+    OidcConfig { token_endpoint: .Https { url: OIDC_URL }, client_id: "c", client_secret: std.Redacted.new("s") }
+}
+
+test "oidc: TokenSource.Oidc keeps a token until 80% of its lifetime, then asks again" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), TokenSource.Oidc(oidc_stub_config()) } {
+        stub_token("first", 2000)
+        assert TokenSource.token()?.expose() == "first"
+        stub_token("second", 2000)
+        std.sys.Clock.Test.advance(std.time.seconds(1599))
+        assert TokenSource.token()?.expose() == "first"
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert TokenSource.token()?.expose() == "second"
+        assert TokenSource.token()?.expose() == "second"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "oidc: a failed renewal keeps the unexpired token, and fails once it has expired" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), TokenSource.Oidc(oidc_stub_config()) } {
+        stub_token("first", 100)
+        assert TokenSource.token()?.expose() == "first"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 503, "down")
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        assert TokenSource.token()?.expose() == "first"
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let r = try TokenSource.token()
+        assert r is .Err(TokenError { reason }) && reason == "token endpoint unreachable: the endpoint answered 503: down"
+        assert http.ClientStubCtrl.request_count() == 3
+        stub_token("second", 100)
+        assert TokenSource.token()?.expose() == "second"
+    }
+}
+
+test "oidc: a refusal reaches the client as ClientError.Auth with the provider's reason" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), TokenSource.Oidc(oidc_stub_config()), Network.Memory, Network.Tokens } {
+        http.ClientStubCtrl.on_post("/token", 401, "{\"error\":\"invalid_client\"}")
+        let r = connect_with(oauth_memory_config([]))
+        assert r is .Err(ClientError.Auth { reason }) && reason == "the TokenSource has no token: token endpoint refused the client credentials (401 invalid_client)"
+    }
+}
+
+test "oidc: OidcConfig.from_env reads the endpoint, client and scope" {
+    let env = std.sys.EnvMap.from([
+        ("K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL", "https://idp/token"),
+        ("K_SASL_OAUTHBEARER_CLIENT_ID", "svc"),
+        ("K_SASL_OAUTHBEARER_CLIENT_SECRET", "pw"),
+        ("K_SASL_OAUTHBEARER_SCOPE", "kafka"),
+        ("K_SASL_OAUTHBEARER_CLIENT_AUTH", "client_secret_post"),
+    ])?
+    provide { std.sys.Env.Fixed(env) } {
+        let c = OidcConfig.from_env("K")?
+        assert c.token_endpoint is TokenEndpoint.Https { url } && url == "https://idp/token"
+        assert c.client_id == "svc" && c.client_secret.eq_str("pw") && c.scope == .Some("kafka") && c.auth is ClientAuth.SecretPost
+    }
+}
+
+/// The reason `OidcConfig.from_env("K")` fails with `vars`, or "ok".
+fn oidc_env_outcome(vars: [(str, str)]) -> str {
+    let env = std.sys.EnvMap.from(vars) ?? std.sys.EnvMap.from([]) ?? return "bad test"
+    provide { std.sys.Env.Fixed(env) } {
+        let r = try OidcConfig.from_env("K")
+        match r {
+            .Ok(_) => "ok"
+            .Err(e) => e.reason.clone()
+        }
+    }
+}
+
+test "oidc: OidcConfig.from_env names what is missing or wrong, never the secret" {
+    assert oidc_env_outcome([]) == "K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL is not set."
+    assert oidc_env_outcome([("K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL", "http://idp/token")]) == "K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL must be an https:// URL."
+    let no_secret = [("K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL", "https://idp/token"), ("K_SASL_OAUTHBEARER_CLIENT_ID", "svc")]
+    assert oidc_env_outcome(no_secret) == "K_SASL_OAUTHBEARER_CLIENT_SECRET is not set."
+    let bad_auth = [
+        ("K_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL", "https://idp/token"),
+        ("K_SASL_OAUTHBEARER_CLIENT_ID", "svc"),
+        ("K_SASL_OAUTHBEARER_CLIENT_SECRET", "hunter2"),
+        ("K_SASL_OAUTHBEARER_CLIENT_AUTH", "private_key_jwt"),
+    ]
+    let refused = oidc_env_outcome(bad_auth)
+    assert refused == "K_SASL_OAUTHBEARER_CLIENT_AUTH is `private_key_jwt`; use client_secret_basic or client_secret_post."
+}

@@ -130,3 +130,73 @@ test "sasl broker: an OAUTHBEARER connection re-authenticates before its 10 s se
         }
     }
 }
+
+// TokenSource.Oidc against tools/oidc-token-endpoint.scala (plain HTTP on localhost, which tools/it.sh
+// sasl starts): it hands out unsigned JWTs for client blood-it that the broker's unsecured validator takes.
+
+/// The mock endpoint's configuration, with `secret` and `auth`.
+fn oidc_it_config(secret: str, auth: ClientAuth) -> OidcConfig needs { std.sys.Env } fails { ClientError } {
+    let url = it_env("KAFKA_IT_OIDC_ENDPOINT")?
+    OidcConfig {
+        token_endpoint: .InsecurePlainHttp { url },
+        client_id: "blood-it",
+        client_secret: std.Redacted.new(secret.clone()),
+        scope: .Some("kafka"),
+        auth,
+    }
+}
+
+/// The mock endpoint is plain HTTP on localhost, which `http.ClientFetch` refuses unless allowed.
+fn oidc_it_http() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+@tag("it", "sasl")
+test "sasl broker: OAUTHBEARER with tokens from an OIDC token endpoint connects, Basic and form credentials" {
+    provide { std.sys.Host, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+        let basic = oidc_it_config("blood-it-secret", .SecretBasic)?
+        provide { TokenSource.Oidc(basic), Network.Tokens } {
+            let r = connect_with(oauth_it_config()?)
+            std.test.assert_eq_str("client_secret_basic", connect_outcome(r), "connected")
+        }
+        let post = oidc_it_config("blood-it-secret", .SecretPost)?
+        provide { TokenSource.Oidc(post), Network.Tokens } {
+            let r = connect_with(oauth_it_config()?)
+            std.test.assert_eq_str("client_secret_post", connect_outcome(r), "connected")
+        }
+    }
+}
+
+@tag("it", "sasl")
+test "sasl broker: a wrong client secret fails with the token endpoint's invalid_client" {
+    provide { std.sys.Host, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+        let config = oidc_it_config("wrong", .SecretBasic)?
+        let direct = try config.fetch_token()
+        std.test.assert_msg(direct is .Err(OidcError.Refused { status, error, .. }) && status == 401 && error == "invalid_client", "invalid_client from fetch_token")
+        provide { TokenSource.Oidc(config), Network.Tokens } {
+            let r = connect_with(oauth_it_config()?)
+            match r {
+                .Ok(_) => assert false
+                .Err(e) => std.test.assert_msg(e is ClientError.Auth { reason } && reason.contains("invalid_client"), "Auth with invalid_client, not ${e.show()}")
+            }
+        }
+    }
+}
+
+@tag("it", "sasl")
+test "sasl broker: a connection with an OIDC token re-authenticates with the cached token" {
+    provide { std.sys.Host, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+        let oidc = oidc_it_config("blood-it-secret", .SecretBasic)?
+        provide { TokenSource.Oidc(oidc), Network.Tokens } {
+            let config = oauth_it_config()?
+            provide { Kafka.Live(config), Events.Counting, Kafka.Observed } {
+                let none: Vec<str> = []
+                Kafka.refresh_metadata(none)?
+                std.sys.Clock.sleep(std.time.seconds(11))
+                Kafka.refresh_metadata(none)?
+                let counts = EventMetrics.counts()
+                std.test.assert_msg(counts.reauthentications >= 1, "a re-authentication, not ${counts.reauthentications}")
+            }
+        }
+    }
+}

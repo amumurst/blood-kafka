@@ -1,0 +1,399 @@
+/// SASL/OAUTHBEARER tokens from an OAuth 2.0 / OIDC token endpoint with the client credentials grant
+/// (RFC 6749 §4.4): `TokenSource.Oidc`, Java's `sasl.oauthbearer.token.endpoint.url` login handler.
+namespace kafka
+
+/// How the client authenticates to the token endpoint (RFC 6749 §2.3.1), named as in OIDC's
+/// `token_endpoint_auth_method`.
+@derive(Copy)
+pub enum ClientAuth {
+    /// HTTP Basic: `Authorization: Basic` with base64 of `client_id:client_secret`, each form-encoded
+    /// first. What Java's login handler sends, and what every provider must accept.
+    SecretBasic
+    /// `client_id` and `client_secret` as fields of the form body, for providers that want them there.
+    SecretPost
+}
+
+/// The token endpoint's URL, and whether the request may go unencrypted. `Https` is the one to use;
+/// `InsecurePlainHttp` sends the client secret and the token in clear text and is for a mock endpoint
+/// on the local machine in tests. The HTTP layer must allow plain HTTP as well
+/// (`http.ClientFetchConfig { allow_http: true }`).
+pub enum TokenEndpoint {
+    /// An `https://` URL: Java's `sasl.oauthbearer.token.endpoint.url`.
+    Https { url: str }
+    /// An `http://` URL, unencrypted. Tests against a local mock only.
+    InsecurePlainHttp { url: str }
+}
+
+/// How `TokenSource.Oidc` gets tokens: the client credentials grant against `token_endpoint`. Only
+/// `token_endpoint`, `client_id` and `client_secret` are required. `OidcConfig.from_env` reads them from
+/// environment variables. TLS (trusted roots, proxies) is the business of the `http.Client` layer the
+/// token source runs on: `http.ClientFetch` checks the endpoint's certificate against `std.sys.TlsRoots`.
+pub struct OidcConfig {
+    /// Where to ask for tokens.
+    pub token_endpoint: TokenEndpoint
+    /// The client's id at the provider: `clientId` in Java's `sasl.jaas.config`
+    /// (`sasl.oauthbearer.client.credentials.client.id` in Kafka 4.1 and newer).
+    pub client_id: str
+    /// The client's secret: `clientSecret` in Java's `sasl.jaas.config`
+    /// (`sasl.oauthbearer.client.credentials.client.secret`).
+    pub client_secret: std.Redacted<str>
+    /// The scopes to ask for, space-separated (`scope` in Java's `sasl.jaas.config`). `None` sends none,
+    /// and the provider picks its default.
+    pub scope: Option<str> = .None
+    /// How to send the client's credentials.
+    pub auth: ClientAuth = .SecretBasic
+    /// How long connecting to the endpoint may take: `sasl.login.connect.timeout.ms`.
+    pub connect_timeout: std.time.Duration = std.time.seconds(10)
+    /// How long the answer may take once connected: `sasl.login.read.timeout.ms`.
+    pub read_timeout: std.time.Duration = std.time.seconds(10)
+    /// A token is renewed after 80% of its lifetime (Java's `sasl.login.refresh.window.factor`), and
+    /// at the latest this long before it expires, but never before half its lifetime has passed:
+    /// `sasl.login.refresh.buffer.seconds`.
+    pub refresh_buffer: std.time.Duration = std.time.seconds(300)
+}
+
+/// A token from the endpoint: the access token, how long it is valid from when it was asked for
+/// (`expires_in`, or the JWT's `exp` claim when the answer has none), and the scope granted, if the
+/// endpoint said.
+pub struct OidcToken {
+    pub access_token: std.Redacted<str>
+    pub lifetime: std.time.Duration
+    pub scope: Option<str>
+}
+
+/// Why the token endpoint gave no token. `TokenSource.Oidc` hands it on as a `TokenError` with
+/// `show()`'s sentence, which reaches the client's caller as `ClientError.Auth`.
+pub enum OidcError {
+    /// The endpoint couldn't be reached, or the exchange failed: DNS, connecting, TLS, a timeout,
+    /// or a server error without an OAuth error. Worth retrying.
+    Unreachable { reason: str }
+    /// The endpoint refused the request with an OAuth error (RFC 6749 §5.2): `error` is
+    /// `invalid_client`, `invalid_scope`, `unauthorized_client`, ..., and `description` the
+    /// `error_description`, if any.
+    Refused { status: u16, error: str, description: Option<str> }
+    /// The endpoint answered with a status other than 2xx and no OAuth error. `body` is the start of
+    /// what it sent.
+    Status { status: u16, body: str }
+    /// The endpoint answered 2xx with something that isn't a usable token response: not JSON, no
+    /// `access_token`, a `token_type` other than `Bearer`, or no lifetime.
+    Malformed { reason: str }
+    /// The configuration can't work: a URL that doesn't match its `TokenEndpoint` variant, carries
+    /// credentials, or an empty client id.
+    Config { reason: str }
+}
+
+/// The failure in one sentence. It never includes the client secret or a token.
+pub fn OidcError.show(e: OidcError) -> str {
+    match e {
+        .Unreachable { reason } => "token endpoint unreachable: $reason"
+        .Refused { status, error, description } => {
+            let detail = if description is .Some(d) { ": $d" } else { "" }
+            "token endpoint refused the client credentials ($status $error)$detail"
+        }
+        .Status { status, body } => "token endpoint answered $status: $body"
+        .Malformed { reason } => "token endpoint's answer is unusable: $reason"
+        .Config { reason } => "token endpoint configuration: $reason"
+    }
+}
+
+/// The URL of `endpoint`, failing unless its scheme is the variant's.
+priv fn endpoint_url(endpoint: TokenEndpoint) -> str fails { OidcError } {
+    let (url, scheme) = match endpoint {
+        .Https { url } => (url.clone(), "https://")
+        .InsecurePlainHttp { url } => (url.clone(), "http://")
+    }
+    if !url.starts_with(scheme) {
+        let variant = if scheme == "https://" { "TokenEndpoint.Https" } else { "TokenEndpoint.InsecurePlainHttp" }
+        fail .Config { reason: "a $variant URL must start with $scheme" }
+    }
+    if url_has_userinfo(url) {
+        fail .Config { reason: "the token endpoint URL carries credentials (user:password@host); give them as client_id and client_secret instead" }
+    }
+    url
+}
+
+/// Whether `url` has credentials before its host (`https://user:secret@host`). The HTTP client
+/// refuses those, and its error would repeat the URL, secret and all.
+priv fn url_has_userinfo(url: str) -> bool {
+    let scheme_end = try { url.find("://")? } catch { std.NotFound { .. } => return false }
+    let bytes: [u8] = url
+    for i in scheme_end + 3..bytes.len() {
+        let b = bytes[i]
+        if b == 0x2f || b == 0x3f || b == 0x23 { return false }
+        if b == 0x40 { return true }
+    }
+    false
+}
+
+/// `s` form-encoded (`application/x-www-form-urlencoded`: space as `+`, other reserved bytes `%XX`).
+priv fn form_encoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Form)
+    out
+}
+
+/// The form body of the token request: `grant_type=client_credentials`, the scope if any, and with
+/// `ClientAuth.SecretPost` the client's id and secret. The caller wipes it once sent.
+priv fn token_form(config: OidcConfig) -> str {
+    let body = "grant_type=client_credentials"
+    if config.scope is .Some(scope) {
+        body.push("&scope=${form_encoded(scope)}")
+    }
+    match config.auth {
+        .SecretBasic => {}
+        .SecretPost => {
+            body.push("&client_id=${form_encoded(config.client_id)}&client_secret=")
+            std.enc.push_percent(mut body, config.client_secret.expose(), .Form)
+        }
+    }
+    body
+}
+
+/// The `Authorization` header for `ClientAuth.SecretBasic` (RFC 6749 §2.3.1): `Basic` and base64 of
+/// the form-encoded id, `:`, and the form-encoded secret. The text made on the way is wiped.
+priv fn basic_credentials(client_id: str, client_secret: std.Redacted<str>) -> str {
+    let pair = form_encoded(client_id)
+    pair.push(":")
+    std.enc.push_percent(mut pair, client_secret.expose(), .Form)
+    let bytes: [u8] = pair
+    let header = "Basic ${std.enc.base64_str(bytes, .Standard)}"
+    std.text.zeroize(mut pair)
+    header
+}
+
+/// `d` in whole milliseconds, at least one: the HTTP client takes 0 as no limit.
+priv fn timeout_ms(d: std.time.Duration) -> u64 {
+    let ms = duration_ms(d)
+    if ms < 1 { 1 } else { ms }
+}
+
+/// The largest answer read from the endpoint; a token response is a few KiB at most.
+priv const OIDC_MAX_RESPONSE_BYTES: u64 = 65_536
+
+/// The token request for `config`: a form POST to the endpoint, with the client's credentials and
+/// the configured timeouts.
+priv fn token_request(config: OidcConfig) -> http.ClientRequest fails { OidcError } {
+    let url = endpoint_url(config.token_endpoint)?
+    if config.client_id.is_empty() {
+        fail .Config { reason: "client_id is empty" }
+    }
+    let connect_ms = timeout_ms(config.connect_timeout)
+    let read_ms = timeout_ms(config.read_timeout)
+    let timeout = http.ClientTimeout { connect_ms, headers_ms: read_ms, total_ms: connect_ms + read_ms, idle_ms: read_ms }
+    let form = token_form(config)
+    let built = try {
+        let req = http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_text_body(form)
+            .with_timeout(timeout)
+            .with_max_response_bytes(OIDC_MAX_RESPONSE_BYTES)
+        match config.auth {
+            .SecretBasic => {
+                let header = basic_credentials(config.client_id, config.client_secret)
+                let with_auth = req.with_header("Authorization", header)?
+                std.text.zeroize(mut header)
+                with_auth
+            }
+            .SecretPost => req
+        }
+    }
+    std.text.zeroize(mut form)
+    match move built {
+        .Ok(req) => req
+        // A header value the client refuses names the header, never its value.
+        .Err(e) => fail .Config { reason: "building the request: ${std.text.show(e)}" }
+    }
+}
+
+/// At most the first 200 bytes of `body` as text, for an error message.
+priv fn body_excerpt(body: [u8]) -> str {
+    let n = if body.len() > 200 { 200 } else { body.len() }
+    std.text.from_utf8_lossy(body[0..n])
+}
+
+/// The error for a non-2xx answer: the OAuth error (RFC 6749 §5.2) if the body is one, else the
+/// status and the start of the body; a 5xx without an OAuth error is `Unreachable` (worth retrying).
+priv fn token_error(status: u16, body: [u8]) -> OidcError {
+    let c = std.json.Cursor.new(body)
+    let error = try { c.opt_str("error")? } catch { std.json.Bad { .. } => .None }
+    if error is .Some(code) {
+        let description = try { c.opt_str("error_description")? } catch { std.json.Bad { .. } => .None }
+        return .Refused { status, error: code, description }
+    }
+    if status >= 500 {
+        return .Unreachable { reason: "the endpoint answered $status: ${body_excerpt(body)}" }
+    }
+    .Status { status, body: body_excerpt(body) }
+}
+
+/// `expires_in` as seconds: a JSON number, or a string of digits (as some providers send).
+priv fn expires_in_seconds(c: std.json.Cursor) -> Option<u64> fails { OidcError } {
+    let field = try { c.opt_field("expires_in")? } catch { std.json.Bad { .. } => fail .Malformed { reason: "it isn't a JSON object" } }
+    let .Some(v) = field else { return .None }
+    let as_number = try v.as_u64()
+    if as_number is .Ok(n) { return .Some(n) }
+    let as_text = try { v.as_str()? } catch { std.json.Bad { .. } => fail .Malformed { reason: "expires_in isn't a number of seconds" } }
+    let n = try { std.num.parse_u64(as_text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Malformed { reason: "expires_in isn't a number of seconds" }
+    }
+    .Some(n)
+}
+
+/// The `exp` claim (seconds since the epoch) of `token` if it is a JWT whose payload has one.
+priv fn jwt_expiry(token: str) -> Option<i64> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let payload: [u8] = parts[1]
+    let decoded = try std.enc.base64_decode_vec_with(payload, .UrlNoPad, .Lenient)
+    let .Ok(json) = decoded else { return .None }
+    let exp = try std.json.Cursor.new(json).opt_i64("exp")
+    match exp {
+        .Ok(e) => e
+        .Err(_) => .None
+    }
+}
+
+/// A token response (RFC 6749 §5.1) as an `OidcToken`. The lifetime is `expires_in`, or else the
+/// time left until the access token's `exp` claim at `now_unix_secs`; without either it fails.
+priv fn parse_token_response(body: [u8], now_unix_secs: i64) -> OidcToken fails { OidcError } {
+    let c = std.json.Cursor.new(body)
+    let access = try { c.opt_str("access_token")? } catch { std.json.Bad { .. } => fail .Malformed { reason: "it isn't a JSON object" } }
+    let .Some(access_token) = access else { fail .Malformed { reason: "it has no access_token" } }
+    if access_token.is_empty() {
+        fail .Malformed { reason: "its access_token is empty" }
+    }
+    let token_type = try { c.opt_str("token_type")? } catch { std.json.Bad { .. } => fail .Malformed { reason: "token_type isn't a string" } }
+    if token_type is .Some(t) && !std.text.eq_ignore_ascii_case(t, "Bearer") {
+        fail .Malformed { reason: "its token_type is `$t`, not Bearer" }
+    }
+    let scope = try { c.opt_str("scope")? } catch { std.json.Bad { .. } => .None }
+    let seconds = match expires_in_seconds(c)? {
+        .Some(n) => n.to_i64()
+        .None => {
+            let .Some(exp) = jwt_expiry(access_token) else {
+                fail .Malformed { reason: "it has no expires_in, and the access token is no JWT with an exp claim" }
+            }
+            exp - now_unix_secs
+        }
+    }
+    if seconds <= 0 {
+        fail .Malformed { reason: "the token has already expired" }
+    }
+    OidcToken { access_token: std.Redacted.new(access_token), lifetime: std.time.seconds(seconds), scope }
+}
+
+/// Asks the token endpoint for a token once, without caching. `TokenSource.Oidc` calls it and keeps
+/// the token; call it directly to check a configuration, or to get typed errors.
+pub fn OidcConfig.fetch_token(config: OidcConfig) -> OidcToken needs { http.Client, std.sys.Clock } fails { OidcError } {
+    let req = token_request(config)?
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail .Unreachable { reason: e.describe() }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail token_error(resp.status, resp.body)
+    }
+    parse_token_response(resp.body, std.sys.Clock.wall().ns / 1_000_000_000)?
+}
+
+/// How long after it was asked for a token of `lifetime` is renewed: 80% of the lifetime, but at
+/// least `buffer` before it expires, and not before half of it has passed.
+priv fn refresh_after(lifetime: std.time.Duration, buffer: std.time.Duration) -> std.time.Duration {
+    let window = lifetime.ns / 5 * 4
+    let latest = lifetime.ns - buffer.ns
+    let half = lifetime.ns / 2
+    let at = if latest >= window { window } else if latest >= half { latest } else { half }
+    std.time.nanos(at.to_u64())
+}
+
+/// A token kept by `TokenSource.Oidc`, with when to renew it and when it expires (`Clock.now()`).
+priv struct CachedToken {
+    access_token: std.Redacted<str>
+    refresh_at: u64
+    expires_at: u64
+}
+
+/// `TokenSource.Oidc`'s state: the last token, if any.
+priv struct OidcCache {
+    token: Option<CachedToken> = .None
+}
+
+/// The cached token if `now` is before `cutoff(token)`.
+priv fn cached_until(cache: std.sync.Shared<std.sync.Mutex<OidcCache>>, now: u64, until_expiry: bool) -> Option<std.Redacted<str>> {
+    cache.with_mutex { c =>
+        let found: Option<std.Redacted<str>> = .None
+        if c.token is .Some(t) {
+            let cutoff = if until_expiry { t.expires_at } else { t.refresh_at }
+            if now < cutoff { found = .Some(std.Redacted.new(t.access_token.expose().to_owned())) }
+        }
+        found
+    }
+}
+
+/// Keeps `token`, asked for at `asked_at`, in `cache`.
+priv fn remember_token(cache: std.sync.Shared<std.sync.Mutex<OidcCache>>, token: OidcToken, asked_at: u64, buffer: std.time.Duration) {
+    let refresh_at = asked_at + refresh_after(token.lifetime, buffer).ns.to_u64()
+    let expires_at = asked_at + token.lifetime.ns.to_u64()
+    let kept = CachedToken { access_token: std.Redacted.new(token.access_token.expose().to_owned()), refresh_at, expires_at }
+    cache.with_mutex { c => c.token = .Some(kept) }
+}
+
+/// Tokens from an OAuth 2.0 / OIDC token endpoint with the client credentials grant: Java's
+/// `sasl.oauthbearer.token.endpoint.url` with `OAuthBearerLoginCallbackHandler`. Provide it with an
+/// `http.Client` layer and `Network.Tokens`:
+/// `provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
+///
+/// The first `token()` asks the endpoint; later ones get the same token until 80% of its lifetime
+/// has passed (see `OidcConfig.refresh_buffer`), then ask again. If asking again fails while the
+/// old token is still valid, the old token is used, and the next `token()` asks again. Otherwise the
+/// failure is a `TokenError` with `OidcError.show()`'s sentence.
+pub layer TokenSource.Oidc(move config: OidcConfig): TokenSource needs { http.Client, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<OidcCache>> = std.sync.Shared.new_mutex(OidcCache {})
+
+    fn token() -> std.Redacted<str> fails { TokenError } {
+        let now = std.sys.Clock.now()
+        if cached_until(cache, now, false) is .Some(t) { return t }
+        let fetched = try config.fetch_token()
+        match move fetched {
+            .Ok(t) => {
+                remember_token(cache, t, now, config.refresh_buffer)
+                t.access_token
+            }
+            .Err(e) => {
+                if cached_until(cache, now, true) is .Some(t) { return t }
+                fail TokenError { reason: e.show() }
+            }
+        }
+    }
+}
+
+/// An OIDC configuration from environment variables named `<prefix>_<NAME>`, as librdkafka names
+/// the settings:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `<prefix>_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL` | `token_endpoint` (required, `https://`) |
+/// | `<prefix>_SASL_OAUTHBEARER_CLIENT_ID` | `client_id` (required) |
+/// | `<prefix>_SASL_OAUTHBEARER_CLIENT_SECRET` | `client_secret` (required) |
+/// | `<prefix>_SASL_OAUTHBEARER_SCOPE` | `scope` |
+/// | `<prefix>_SASL_OAUTHBEARER_CLIENT_AUTH` | `client_secret_basic` (default) or `client_secret_post` |
+///
+/// Errors name the variable that is missing or wrong, never the secret.
+pub fn OidcConfig.from_env(prefix: str) -> OidcConfig needs { std.sys.Env } fails { ConfigError } {
+    let url = required_env(prefix, "SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL")?
+    if !url.starts_with("https://") {
+        fail ConfigError { reason: "${prefix}_SASL_OAUTHBEARER_TOKEN_ENDPOINT_URL must be an https:// URL." }
+    }
+    let client_id = required_env(prefix, "SASL_OAUTHBEARER_CLIENT_ID")?
+    let client_secret = std.Redacted.new(required_env(prefix, "SASL_OAUTHBEARER_CLIENT_SECRET")?)
+    let scope = std.sys.Env.var_non_empty("${prefix}_SASL_OAUTHBEARER_SCOPE")
+    let method = std.sys.Env.var_non_empty("${prefix}_SASL_OAUTHBEARER_CLIENT_AUTH") ?? "client_secret_basic"
+    let auth: ClientAuth = if method == "client_secret_basic" {
+        .SecretBasic
+    } else if method == "client_secret_post" {
+        .SecretPost
+    } else {
+        fail ConfigError { reason: "${prefix}_SASL_OAUTHBEARER_CLIENT_AUTH is `$method`; use client_secret_basic or client_secret_post." }
+    }
+    OidcConfig { token_endpoint: .Https { url }, client_id, client_secret, scope, auth }
+}
