@@ -7,15 +7,15 @@ test "sequences continue per partition and wrap after i32.MAX" {
     ]
     let sequences: Map<str, i32> = Map.new()
     assign_sequences(mut batches, mut sequences)
-    assert batches[0].base_sequence == 0
-    assert batches[1].base_sequence == 0
+    assert batches[0].base_sequence == .Some(0)
+    assert batches[1].base_sequence == .Some(0)
     let next: Vec<PartitionBatch> = [PartitionBatch { topic: "a", partition: 0, indices: [0, 1] }]
     assign_sequences(mut next, mut sequences)
-    assert next[0].base_sequence == 3
+    assert next[0].base_sequence == .Some(3)
     sequences.insert(sequence_key("b", 0), std.i32.MAX - 1)
     let wrapping: Vec<PartitionBatch> = [PartitionBatch { topic: "b", partition: 0, indices: [0, 1, 2] }]
     assign_sequences(mut wrapping, mut sequences)
-    assert wrapping[0].base_sequence == std.i32.MAX - 1
+    assert wrapping[0].base_sequence == .Some(std.i32.MAX - 1)
     assert (sequences.get(sequence_key("b", 0)) ?? -1) == 1
 }
 

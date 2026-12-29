@@ -103,7 +103,7 @@ test "paths: CONCURRENT_TRANSACTIONS on the idempotent InitProducerId is retried
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == 0
         assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 2
-        assert p.producer_id() >= 0
+        assert p.producer_id().is_some()
     }
 }
 

@@ -8,9 +8,9 @@ namespace kafka
 pub linear struct Link {
     priv host: str
     priv port: u16
-    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known. The client's
-    /// connection pool finds links by it.
-    priv node_id: i32
+    /// The broker's node id; `.None` for a bootstrap connection made before metadata is known. The
+    /// client's connection pool finds links by it.
+    priv node: Option<i32>
     priv live: Option<Connection> = .None
     /// For memory links: the id the memory broker knows this link by.
     priv memory_id: u64 = 0
@@ -20,7 +20,8 @@ pub linear struct Link {
 }
 
 pub service Network {
-    fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError };
+    /// Connects to `node` at `host`:`port`; `node` is `.None` for a bootstrap server.
+    fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError };
     /// Sends one size-prefixed request frame.
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError };
     /// The body of the next response, after its header, which must carry `correlation_id`.
@@ -30,9 +31,9 @@ pub service Network {
 
 /// Real brokers over TCP or TLS (`Connection`).
 pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
-    fn open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Link fails { ConnectionError } {
-        let conn = Connection.open(host, port, node_id, options)?
-        Link { host: host.clone(), port, node_id, live: .Some(conn) }
+    fn open(host: str, port: u16, node: Option<i32>, options: ConnectOptions) -> Link fails { ConnectionError } {
+        let conn = Connection.open(host, port, options)?
+        Link { host: host.clone(), port, node, live: .Some(conn) }
     }
 
     fn send(mut link: Link, frame: [u8]) fails { ConnectionError } {
@@ -60,8 +61,8 @@ pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock,
     }
 
     fn close(move link: Link) {
-        let Link { host, port, node_id, live, memory_id, versions } = link
-        let _ = (host, port, node_id, memory_id, versions)
+        let Link { host, port, node, live, memory_id, versions } = link
+        let _ = (host, port, node, memory_id, versions)
         match move live {
             .Some(conn) => conn.close()
             .None => {}

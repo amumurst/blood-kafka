@@ -153,18 +153,35 @@ struct PartitionBatch {
     topic: str
     partition: i32
     indices: Vec<u64>
-    /// The idempotent sequence of the batch's first record, or -1. A retry resends the same one.
-    base_sequence: i32 = -1
+    /// The idempotent sequence of the batch's first record, if the producer is idempotent. A retry
+    /// resends the same one.
+    base_sequence: Option<i32> = .None
     /// An attempt went unanswered (or was answered after the leader had written it), so the batch may be
     /// in the log even if no later attempt succeeds.
     in_doubt: bool = false
 }
 
-/// The producer id and epoch batches are written with, or -1 for none.
+/// The producer id and epoch an idempotent or transactional producer writes batches with.
 @derive(Copy)
 struct ProducerIdentity {
     producer_id: i64
     epoch: i16
+}
+
+/// The producer id requests carry: -1 without one.
+fn identity_id(o: Option<ProducerIdentity>) -> i64 {
+    match o {
+        .Some(id) => id.producer_id
+        .None => -1
+    }
+}
+
+/// The producer epoch requests carry: -1 without one.
+fn identity_epoch(o: Option<ProducerIdentity>) -> i16 {
+    match o {
+        .Some(id) => id.epoch
+        .None => -1
+    }
 }
 
 /// What became of one record in a send.
@@ -243,7 +260,7 @@ fn Attempts.again(mut a: Attempts, move b: PartitionBatch, move e: ClientError) 
 /// can leave some records written: use a `Producer` to learn which.
 pub fn Client.produce(mut c: Client, config: ProduceConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let sequences: Map<str, i32> = Map.new()
-    let done = c.produce_as(config, records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut sequences, .None)
+    let done = c.produce_as(config, records, .None, mut sequences, .None)
     let Produced { metadata, fates, cause, resequence } = done
     let _ = (fates, resequence)
     match move cause {
@@ -311,7 +328,7 @@ fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Netw
     }
 }
 
-fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: ProducerIdentity, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock, std.sys.Random } {
+fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock, std.sys.Random } {
     let started = std.sys.Clock.now()
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let out = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .None }
@@ -389,7 +406,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
 
 /// Moves the waiting records whose topics are known into batches, loading metadata for those that
 /// aren't. Records of a topic the broker refuses for good (not authorized, invalid name) are given up.
-fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: ProducerIdentity, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock, std.sys.Random } {
+fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) needs { Network, std.sys.Clock, std.sys.Random } {
     let missing: Vec<str> = []
     for i in waiting {
         let t = records[i].topic
@@ -434,7 +451,7 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
     let placed = try c.partition_some(records, ready, std.sys.Clock.now())
     match move placed {
         .Ok(fresh) => {
-            if identity.producer_id >= 0 {
+            if identity.is_some() {
                 assign_sequences(mut fresh, mut sequences)
             }
             for b in move fresh {
@@ -446,7 +463,7 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
 }
 
 /// Records the fate of every batch given up on, and how sequences carry on.
-fn Produced.settle(mut out: Produced, move a: Attempts, identity: ProducerIdentity, mut sequences: Map<str, i32>) {
+fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<str, i32>) {
     let Attempts { retry, refused, fatal, last, resequence, abandoned } = a
     let _ = retry
     let gap = false
@@ -460,9 +477,11 @@ fn Produced.settle(mut out: Produced, move a: Attempts, identity: ProducerIdenti
     }
     out.resequence = if gap && resequence == .Keep { .BumpEpoch } else { resequence }
     // A batch the broker refused was not written, so the next one may reuse its sequence: no gap.
-    if identity.producer_id >= 0 && out.resequence == .Keep {
+    if identity.is_some() && out.resequence == .Keep {
         for b in refused {
-            sequences.insert(sequence_key(b.topic, b.partition), b.base_sequence)
+            if b.base_sequence is .Some(sequence) {
+                sequences.insert(sequence_key(b.topic, b.partition), sequence)
+            }
         }
     }
     if refused.is_empty() && !abandoned {
@@ -552,7 +571,7 @@ fn Client.produce_to(
     mut c: Client,
     node: i32,
     config: ProduceConfig,
-    identity: ProducerIdentity,
+    identity: Option<ProducerIdentity>,
     transactional_id: Option<str>,
     records: [ProducerRecord],
     timestamps: [i64],
@@ -564,7 +583,7 @@ fn Client.produce_to(
     let topics: Vec<kafka.protocol.TopicProduceData> = []
     for bi in 0..batches.len() {
         let b = batches[bi]
-        if (c.leader(b.topic, b.partition) ?? -1) != node {
+        if c.leader_of(b.topic, b.partition) != .Some(node) {
             continue
         }
         let rs: Vec<kafka.records.NewRecord> = []
@@ -572,7 +591,7 @@ fn Client.produce_to(
             let r = records[i]
             rs.push(kafka.records.NewRecord { timestamp: timestamps[i], key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
         }
-        let encoded = try kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity.producer_id, producer_epoch: identity.epoch, base_sequence: b.base_sequence, transactional: transactional_id.is_some() })
+        let encoded = try kafka.records.encode_batch(rs, kafka.records.BatchOptions { compression: config.compression, producer_id: identity_id(identity), producer_epoch: identity_epoch(identity), base_sequence: b.base_sequence ?? -1, transactional: transactional_id.is_some() })
         let bytes = match move encoded {
             .Ok(v) => v
             .Err(e) => {
@@ -720,7 +739,7 @@ fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i3
     for b in mut batches {
         let key = sequence_key(b.topic, b.partition)
         let next = sequences.get(key) ?? 0
-        b.base_sequence = next
+        b.base_sequence = .Some(next)
         let after = next.to_i64() + b.indices.len().to_i64()
         sequences.insert(key, (after % (std.i32.MAX.to_i64() + 1)).to_i32())
     }
@@ -731,7 +750,8 @@ fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i3
 /// twice, and a failed send tells you exactly what to send again.
 pub struct Producer {
     priv config: ProducerConfig
-    priv identity: ProducerIdentity
+    /// `.None` until the first idempotent send, and after the broker forgets the id.
+    priv identity: Option<ProducerIdentity>
     priv sequences: Map<str, i32>
 }
 
@@ -739,18 +759,24 @@ pub struct Producer {
 /// client's `request_timeout`: the client would give up on replies the broker may still send.
 pub fn Producer.new(c: Client, config: ProducerConfig) -> Producer fails { ClientError } {
     check_ack_timeout(c, config.ack_timeout)?
-    Producer { config, identity: ProducerIdentity { producer_id: -1, epoch: -1 }, sequences: Map.new() }
+    Producer { config, identity: .None, sequences: Map.new() }
 }
 
-/// The producer id from the broker, or -1 before the first idempotent send.
-pub fn Producer.producer_id(p: Producer) -> i64 {
-    p.identity.producer_id
+/// The producer id from the broker; `.None` before the first idempotent send.
+pub fn Producer.producer_id(p: Producer) -> Option<i64> {
+    match p.identity {
+        .Some(id) => .Some(id.producer_id)
+        .None => .None
+    }
 }
 
-/// The epoch of the producer id, or -1 before the first idempotent send. It goes up when a send gives up
-/// on a batch that may have been written, so that sequence numbers can start over.
-pub fn Producer.epoch(p: Producer) -> i16 {
-    p.identity.epoch
+/// The epoch of the producer id; `.None` before the first idempotent send. It goes up when a send gives
+/// up on a batch that may have been written, so that sequence numbers can start over.
+pub fn Producer.epoch(p: Producer) -> Option<i16> {
+    match p.identity {
+        .Some(id) => .Some(id.epoch)
+        .None => .None
+    }
 }
 
 /// Writes `records` like `Client.produce`, retrying until `delivery_timeout`, and returns where each
@@ -764,14 +790,14 @@ pub fn Producer.epoch(p: Producer) -> i16 {
 pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock, std.sys.Random } fails { SendError } {
     if p.config.delivery != .Idempotent {
         let none: Map<str, i32> = Map.new()
-        let done = c.produce_as(p.config.request(), records, ProducerIdentity { producer_id: -1, epoch: -1 }, mut none, .None)
+        let done = c.produce_as(p.config.request(), records, .None, mut none, .None)
         return sent_or_handed_back(records, done)?
     }
-    if p.identity.producer_id < 0 {
+    if p.identity.is_none() {
         let got = try c.init_producer_id()
         match move got {
             .Ok(identity) => {
-                p.identity = identity
+                p.identity = .Some(identity)
                 p.sequences = Map.new()
             }
             .Err(e) => {
@@ -790,15 +816,14 @@ fn Producer.resequence(mut p: Producer, r: Resequence) {
     match r {
         .Keep => {}
         .BumpEpoch => {
-            if p.identity.epoch == std.i16.MAX {
-                p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
-            } else {
-                p.identity.epoch += 1
+            p.identity = match p.identity {
+                .Some(id) if id.epoch < std.i16.MAX => .Some(ProducerIdentity { epoch: id.epoch + 1, ..id })
+                .Some(_) | .None => .None
             }
             p.sequences = Map.new()
         }
         .NewId => {
-            p.identity = ProducerIdentity { producer_id: -1, epoch: -1 }
+            p.identity = .None
             p.sequences = Map.new()
         }
     }

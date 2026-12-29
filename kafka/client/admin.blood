@@ -47,14 +47,14 @@ priv fn Replication.wire(r: Replication) -> i16 {
 
 /// The controller's node id, loading metadata if it isn't known.
 fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Random } fails { ClientError } {
-    if c.controller < 0 {
+    if c.controller.is_none() {
         let none: Vec<str> = []
         c.refresh_metadata(none)?
     }
-    if c.controller < 0 {
+    let .Some(node) = c.controller else {
         fail ClientError.Broker { context: "finding the controller", error: kafka.protocol.KafkaError { code: kafka.protocol.NOT_CONTROLLER }, message: .None }
     }
-    c.controller
+    node
 }
 
 /// What `create_topics` does about each topic.
@@ -91,7 +91,7 @@ pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout: std.time
         let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
         if moved && attempt < c.config.retries {
             attempt += 1
-            c.controller = -1
+            c.controller = .None
             continue
         }
         for r in results {
@@ -118,7 +118,7 @@ pub fn Client.delete_topics(mut c: Client, names: [str], timeout: std.time.Durat
         let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
         if moved && attempt < c.config.retries {
             attempt += 1
-            c.controller = -1
+            c.controller = .None
             continue
         }
         for r in results {

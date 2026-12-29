@@ -171,13 +171,17 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
     let stale = cons.resolve_positions(mut c)?
     let nodes: Vec<i32> = []
     for p in cons.positions {
-        let leader = c.leader(p.topic, p.partition) ?? -1
-        if leader < 0 {
-            if !stale.contains(p.topic) {
-                stale.push(p.topic.clone())
+        match c.leader_of(p.topic, p.partition) {
+            .Some(leader) => {
+                if !nodes.contains(leader) {
+                    nodes.push(leader)
+                }
             }
-        } else if !nodes.contains(leader) {
-            nodes.push(leader)
+            .None => {
+                if !stale.contains(p.topic) {
+                    stale.push(p.topic.clone())
+                }
+            }
         }
     }
     for node in nodes {
@@ -196,7 +200,7 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
                 }
                 // The broker went away or moved leadership: refresh and pick it up on the next poll.
                 for p in cons.positions {
-                    if (c.leader(p.topic, p.partition) ?? -1) == node && !stale.contains(p.topic) {
+                    if c.leader_of(p.topic, p.partition) == .Some(node) && !stale.contains(p.topic) {
                         stale.push(p.topic.clone())
                     }
                 }
@@ -212,7 +216,7 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
 fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
     let topics: Vec<kafka.protocol.FetchTopic> = []
     for p in cons.positions {
-        if p.paused || (c.leader(p.topic, p.partition) ?? -1) != node {
+        if p.paused || c.leader_of(p.topic, p.partition) != .Some(node) {
             continue
         }
         let .Some(offset) = p.offset else { continue }
@@ -349,8 +353,7 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
     let nodes: Vec<i32> = []
     for p in cons.positions {
         if p.offset.is_none() {
-            let leader = c.leader(p.topic, p.partition) ?? -1
-            if leader >= 0 && !nodes.contains(leader) {
+            if c.leader_of(p.topic, p.partition) is .Some(leader) && !nodes.contains(leader) {
                 nodes.push(leader)
             }
         }
@@ -358,7 +361,7 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
     for node in nodes {
         let topics: Vec<kafka.protocol.ListOffsetsTopic> = []
         for p in cons.positions {
-            if p.offset.is_some() || (c.leader(p.topic, p.partition) ?? -1) != node {
+            if p.offset.is_some() || c.leader_of(p.topic, p.partition) != .Some(node) {
                 continue
             }
             let ts = match p.start {

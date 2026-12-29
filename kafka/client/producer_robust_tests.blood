@@ -81,7 +81,7 @@ test "memory: a send whose responses keep getting lost hands its records back as
         assert e.unsent.is_empty() && e.in_doubt.len() == 1 && e.written[0].is_none()
         assert e.cause is ClientError.Connection { .. }
         // The batch may be in the log, so its sequence can't be reused: same id, next epoch.
-        assert p.producer_id() == pid && p.epoch() == epoch + 1
+        assert p.producer_id() == pid && (p.epoch() ?? -1) == (epoch ?? -1) + 1
         assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
     }
 }
@@ -97,7 +97,7 @@ test "memory: a refused batch fails the send at once without waiting for the dea
         let r = try p.send(mut c, [memory_record(0, "a")])
         assert r is .Err(SendError { cause: ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. }, .. })
         assert std.sys.Clock.now() - started < 1_000_000_000
-        assert p.epoch() == 0
+        assert p.epoch() == .Some(0)
         // Refused without a gap: the next send reuses the sequence and goes through.
         assert p.send(mut c, [memory_record(0, "b")])?[0].offset == 0
     }

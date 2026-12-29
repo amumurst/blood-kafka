@@ -80,8 +80,6 @@ pub linear struct Connection {
     priv client_id: str
     priv host: str
     priv port: u16
-    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known.
-    priv node_id: i32
     priv is_tls: bool
 }
 
@@ -160,7 +158,7 @@ fn prepare_socket(fd: std.os.Fd, raw_fd: i32) -> std.sys.Poller needs { std.sys.
 
 /// Resolves `host`, connects to the first address that accepts and, with `options.tls`, runs the
 /// TLS handshake, checking the broker's certificate against the trusted roots and `host`.
-pub fn Connection.open(host: str, port: u16, node_id: i32, options: ConnectOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
+pub fn Connection.open(host: str, port: u16, options: ConnectOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
     let fd = connect_socket(host, port, duration_ms(options.connect_timeout))?
     let raw_fd = fd.borrow().raw_fd()
     let prepared = try prepare_socket(fd, raw_fd)
@@ -194,7 +192,6 @@ pub fn Connection.open(host: str, port: u16, node_id: i32, options: ConnectOptio
         client_id: options.client_id.clone(),
         host: host.clone(),
         port,
-        node_id,
         is_tls: options.tls is .Some(_),
     }
 }

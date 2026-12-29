@@ -52,7 +52,7 @@ pub fn TransactionalProducer.open(move p: TransactionalProducer, mut c: Client) 
     match move r {
         .Ok(txn) => .Open { txn: OwnedTxn { producer: p, txn } }
         .Err(error) => {
-            if p.state == .Fenced {
+            if p.state is .Fenced { .. } {
                 p.discard()
                 .Fenced { error }
             } else {
@@ -107,7 +107,7 @@ pub fn OwnedTxn.abort(move t: OwnedTxn, mut c: Client) -> TxnOutcome needs { Net
 
 /// Ends a transaction that won't commit, and says how it ended.
 fn TransactionalProducer.abort_after(move p: TransactionalProducer, mut c: Client, move cause: Option<ClientError>) -> TxnOutcome needs { Network, std.sys.Clock, std.sys.Random } {
-    if p.state == .Fenced {
+    if p.state is .Fenced { .. } {
         let error = p.fenced_error()
         let _ = cause
         p.discard()
@@ -121,7 +121,7 @@ fn TransactionalProducer.abort_after(move p: TransactionalProducer, mut c: Clien
     match move r {
         .Ok(_) => .Aborted { producer: p, error: cause }
         .Err(e) => {
-            if p.state == .Fenced {
+            if p.state is .Fenced { .. } {
                 let _ = cause
                 p.discard()
                 .Fenced { error: e }

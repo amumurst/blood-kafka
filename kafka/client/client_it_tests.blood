@@ -404,11 +404,11 @@ test "broker: an idempotent producer numbers its batches per partition" {
             ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i3") },
         ])?
         let second = p.send(mut c, [ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i4") }])?
-        assert p.producer_id() >= 0
+        let .Some(pid) = p.producer_id() else { fail ClientError.Config { error: ConfigError { reason: "no producer id" } } }
         let batches = raw_batches(mut c, t.produce, 2, first[0].offset)?
         let mine: Vec<kafka.records.RecordBatch> = []
         for b in batches {
-            if b.producer_id == p.producer_id() {
+            if b.producer_id == pid {
                 mine.push(b.clone())
             }
         }
@@ -431,8 +431,8 @@ test "broker: a resent idempotent batch is not written twice" {
         // Both sends start from the same sequences, as a retry after a lost response does.
         let sequences: Map<str, i32> = Map.new()
         let again = sequences.clone()
-        let first = c.produce_as(ProduceConfig {}, records, identity, mut sequences, .None).metadata
-        let second = c.produce_as(ProduceConfig {}, records, identity, mut again, .None).metadata
+        let first = c.produce_as(ProduceConfig {}, records, .Some(identity), mut sequences, .None).metadata
+        let second = c.produce_as(ProduceConfig {}, records, .Some(identity), mut again, .None).metadata
         let resent_ok = second[0].offset == first[0].offset || second[0].offset == -1
         std.test.assert_msg(resent_ok, "the resend answered with the first offset or -1: first ${first[0].offset}, resent ${second[0].offset}")
         let batches = raw_batches(mut c, t.produce, 1, first[0].offset)?

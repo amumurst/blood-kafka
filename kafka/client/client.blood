@@ -45,8 +45,8 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
 @derive(Copy, Eq)
 pub struct PartitionInfo {
     pub partition: i32
-    /// -1 while the partition has no leader.
-    pub leader: i32
+    /// `.None` while the partition has no leader (an election).
+    pub leader: Option<i32>
     pub leader_epoch: i32
 }
 
@@ -69,7 +69,7 @@ pub linear struct Client {
     priv topic_errors: Map<str, i16>
     priv next_id: i32
     /// The controller from the last metadata response; admin requests go to it.
-    priv controller: i32
+    priv controller: Option<i32>
 }
 
 fn conn_error(move e: ConnectionError) -> ClientError {
@@ -83,7 +83,7 @@ fn decode_error(context: str, move e: kafka.wire.Error) -> ClientError {
 /// Connects to the first reachable bootstrap server and loads the broker list.
 pub fn Client.connect(move config: ClientConfig) -> Client needs { Network, std.sys.Random } fails { ClientError } {
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
-    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: -1 }
+    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None }
     let empty: Vec<str> = []
     try { c.refresh_metadata(empty)? } catch {
         e => {
@@ -218,7 +218,9 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
     let last: Option<ClientError> = .None
     let nodes: Vec<i32> = []
     for i in 0..c.conns.len_linear() {
-        nodes.push(c.conns.view_linear()[i].node_id)
+        if c.conns.view_linear()[i].node is .Some(node) {
+            nodes.push(node)
+        }
     }
     for id in c.brokers.keys_view() {
         if !nodes.contains(id) {
@@ -248,7 +250,7 @@ pub fn Client.call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.p
 
 fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Random } fails { ClientError } {
     let addr = c.bootstrap[index]
-    let conn = c.open(addr.host, addr.port, -1)?
+    let conn = c.open(addr.host, addr.port, .None)?
     let picked = try version_on<A>(conn, .None)
     let version = match move picked {
         .Ok(v) => v
@@ -277,7 +279,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
         brokers.insert(b.node_id.to_i32(), BrokerAddress { host: b.host.clone(), port: b.port.to_u16() })
     }
     c.brokers = brokers
-    c.controller = r.controller_id.to_i32()
+    c.controller = node_or_none(r.controller_id.to_i32())
     c.drop_connections_to_removed_brokers()
     for t in r.topics {
         if t.error.is_some() {
@@ -288,7 +290,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
         let _ = c.topic_errors.remove(t.name)
         let parts: Vec<PartitionInfo> = []
         for p in t.partitions {
-            parts.push(PartitionInfo { partition: p.partition, leader: p.leader_id.to_i32(), leader_epoch: p.leader_epoch })
+            parts.push(PartitionInfo { partition: p.partition, leader: node_or_none(p.leader_id.to_i32()), leader_epoch: p.leader_epoch })
         }
         parts.sort_by { a, b => a.partition.cmp(b.partition) }
         c.topics.insert(t.name.clone(), TopicInfo { name: t.name.clone(), partitions: parts })
@@ -326,21 +328,33 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network, std.s
 pub fn Client.leader(c: Client, topic: str, partition: i32) -> i32 fails { ClientError } {
     let .Some(t) = c.topics.get_view(topic) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
     let .Some(p) = t.partitions.get_view(partition.to_u64()) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
-    if p.leader < 0 {
+    let .Some(leader) = p.leader else {
         fail ClientError.Broker {
             context: "partition $topic-$partition",
             error: kafka.protocol.KafkaError { code: kafka.protocol.LEADER_NOT_AVAILABLE },
             message: .None,
         }
     }
+    leader
+}
+
+/// The leader of `topic`/`partition` from cached metadata, if it is known and has one.
+fn Client.leader_of(c: Client, topic: str, partition: i32) -> Option<i32> {
+    let .Some(t) = c.topics.get_view(topic) else { return .None }
+    let .Some(p) = t.partitions.get_view(partition.to_u64()) else { return .None }
     p.leader
+}
+
+/// A node id from a response, where a negative one means none.
+fn node_or_none(id: i32) -> Option<i32> {
+    if id < 0 { .None } else { .Some(id) }
 }
 
 fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
     let i: u64 = 0
     while i < c.conns.len_linear() {
-        let node = c.conns.view_linear()[i].node_id
-        if c.brokers.contains(node) {
+        let known = c.conns.view_linear()[i].node
+        if known is .Some(node) && c.brokers.contains(node) {
             i += 1
         } else {
             let gone = c.conns.swap_remove(i) catch { std.NotFound {} => return }
@@ -352,7 +366,7 @@ fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
 /// Takes the connection to `node` out of the pool, opening one if there is none.
 fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
     for i in 0..c.conns.len_linear() {
-        if c.conns.view_linear()[i].node_id == node {
+        if c.conns.view_linear()[i].node == .Some(node) {
             let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
             return conn
         }
@@ -360,11 +374,11 @@ fn Client.take_connection(mut c: Client, node: i32) -> Link needs { Network, std
     let .Some(addr) = c.brokers.get_view(node) else {
         fail ClientError.Connection { error: .Io { op: "connecting to broker $node", reason: "unknown broker id" } }
     }
-    c.open(addr.host, addr.port, node)?
+    c.open(addr.host, addr.port, .Some(node))?
 }
 
 /// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-fn Client.open(mut c: Client, host: str, port: u16, node: i32) -> Link needs { Network, std.sys.Random } fails { ClientError } {
+fn Client.open(mut c: Client, host: str, port: u16, node: Option<i32>) -> Link needs { Network, std.sys.Random } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout: c.config.connect_timeout,

@@ -120,15 +120,57 @@ pub struct Rebalance {
 struct Liveness {
     group_id: str
     group_instance_id: Option<str>
-    member_id: str = ""
-    generation_id: i32 = -1
-    coordinator: i32 = -1
+    member: Member = .Unjoined
+    /// The group's coordinator, once found. Forgotten when it moves or its connection fails.
+    coordinator: Option<i32> = .None
     interval_ns: u64
     last_heartbeat_ns: u64 = 0
-    /// The coordinator said a rebalance is in progress: still a member, but must rejoin.
-    rebalancing: bool = false
-    /// The member was removed: its partitions belong to someone else now.
-    lost: bool = false
+}
+
+/// Where this consumer stands in its group.
+enum Member {
+    /// Not a member: never joined, or left.
+    Unjoined
+    /// A member of `generation`, owning its assignment.
+    Joined { id: str, generation: i32 }
+    /// Still a member of `generation`, but the coordinator started a rebalance: commits still go
+    /// through, and the next `poll` rejoins with the same id.
+    Rebalancing { id: str, generation: i32 }
+    /// Removed from the group: its partitions belong to someone else now, and it rejoins as a new
+    /// member.
+    Lost
+}
+
+/// The member id requests carry: "" without one.
+fn Member.id(m: Member) -> str {
+    match m {
+        .Joined { id, .. } | .Rebalancing { id, .. } => id.clone()
+        .Unjoined | .Lost => ""
+    }
+}
+
+/// The generation requests carry: -1 without one.
+fn Member.generation(m: Member) -> i32 {
+    match m {
+        .Joined { generation, .. } | .Rebalancing { generation, .. } => generation
+        .Unjoined | .Lost => -1
+    }
+}
+
+/// Whether the member still has a generation its commits count in.
+fn Member.has_generation(m: Member) -> bool {
+    m is .Joined { .. } | .Rebalancing { .. }
+}
+
+/// How far `m` is from a stable membership, to merge what a lease learned: lost beats rebalancing
+/// beats joined.
+fn Member.rank(m: Member) -> u8 {
+    match m {
+        .Joined { .. } => 0
+        .Unjoined => 1
+        .Rebalancing { .. } => 2
+        .Lost => 3
+    }
 }
 
 /// Records lent out by `GroupConsumer.poll`. Must end in `done`, `done_through` or `release`.
@@ -156,7 +198,6 @@ pub linear struct GroupConsumer {
     priv consumer: Consumer
     priv topics: Vec<str>
     priv live: Liveness
-    priv joined: bool = false
     /// Fetched, not yet lent out.
     priv pending: Vec<ConsumerRecord> = []
     /// What the current lease borrows.
@@ -179,11 +220,11 @@ pub fn GroupConsumer.new(move group: GroupConfig, move config: ConsumerConfig, m
 }
 
 pub fn GroupConsumer.member_id(g: GroupConsumer) -> str {
-    g.live.member_id.clone()
+    g.live.member.id()
 }
 
 pub fn GroupConsumer.generation_id(g: GroupConsumer) -> i32 {
-    g.live.generation_id
+    g.live.member.generation()
 }
 
 /// The partitions this member owns in the current generation.
@@ -223,12 +264,7 @@ pub fn GroupConsumer.poll(mut g: GroupConsumer, mut c: Client) -> Lease from { g
 
 /// Heartbeats if one is due, without fetching. Returns `.Rebalancing` if the next `poll` must rejoin.
 pub fn GroupConsumer.tick(mut g: GroupConsumer, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if !g.joined {
-        return .Rebalancing
-    }
-    let m = g.live.beat(mut c)?
-    g.adopt_liveness()
-    m
+    g.live.beat(mut c)?
 }
 
 /// Records the progress, then commits every accepted offset.
@@ -256,8 +292,7 @@ pub fn GroupConsumer.accept(mut g: GroupConsumer, move p: Processed) -> Progress
     }
     g.rewind(done)
     g.leased.clear()
-    g.adopt_liveness()
-    if g.live.generation_id < 0 {
+    if !g.live.member.has_generation() {
         return .Lost
     }
     .Recorded
@@ -275,8 +310,7 @@ pub fn GroupConsumer.retry(mut g: GroupConsumer, move p: Processed) -> Progress 
     g.live.merge(live)
     g.rewind(0)
     g.leased.clear()
-    g.adopt_liveness()
-    if g.live.generation_id < 0 {
+    if !g.live.member.has_generation() {
         return .Lost
     }
     .Recorded
@@ -337,7 +371,7 @@ fn GroupConsumer.progress_offsets(g: GroupConsumer, done: u64) -> Vec<PartitionO
 /// Commits the accepted offsets. During a rebalance this still commits with the current generation, which
 /// the coordinator accepts until the group moves on: the records you finished stay finished.
 pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Commit needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if g.live.generation_id < 0 {
+    if !g.live.member.has_generation() {
         return .Rebalancing
     }
     if !g.uncommitted {
@@ -358,8 +392,8 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
     }
     let req = kafka.protocol.OffsetCommitRequest {
         group_id: g.group.group_id.clone(),
-        generation_id: g.live.generation_id,
-        member_id: g.live.member_id.clone(),
+        generation_id: g.live.member.generation(),
+        member_id: g.live.member.id(),
         group_instance_id: g.group.membership.instance_id(),
         topics,
     }
@@ -389,7 +423,7 @@ pub fn GroupConsumer.commit_accepted(mut g: GroupConsumer, mut c: Client) -> Com
         }
         let err = kafka.protocol.KafkaError { code }
         if err.needs_coordinator_refresh() {
-            g.live.coordinator = -1
+            g.live.coordinator = .None
         }
         if !err.is_retriable() || attempt >= c.config.retries {
             fail ClientError.Broker { context: "commit offsets of ${g.group.group_id}", error: err, message: .None }
@@ -434,8 +468,8 @@ pub fn GroupConsumer.seek(mut g: GroupConsumer, topic: str, partition: i32, offs
 pub fn GroupConsumer.close(move g: GroupConsumer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock, std.sys.Random } {
     let committed = try g.commit_accepted(mut c)
     let left = try g.leave(mut c)
-    let GroupConsumer { group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted } = g
-    let _ = (group, consumer, topics, live, joined, pending, leased, seq, settled, processed, uncommitted)
+    let GroupConsumer { group, consumer, topics, live, pending, leased, seq, settled, processed, uncommitted } = g
+    let _ = (group, consumer, topics, live, pending, leased, seq, settled, processed, uncommitted)
     match move committed {
         .Err(e) => .Some(e)
         .Ok(_) => left.err()
@@ -483,26 +517,23 @@ pub fn Lease.keep_alive(mut l: Lease, mut c: Client) -> Membership needs { Netwo
 
 /// Heartbeats if due. Connection errors forget the coordinator and fail; the next call finds it again.
 fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if lv.rebalancing || lv.lost {
-        return .Rebalancing
-    }
+    let .Joined { id, generation } = lv.member else { return .Rebalancing }
+    let member_id = id.clone()
+    let generation_id = generation
     let now = std.sys.Clock.now()
     if now - lv.last_heartbeat_ns < lv.interval_ns {
         return .Stable
     }
-    if lv.coordinator < 0 {
-        lv.coordinator = c.find_coordinator(lv.group_id)?
-    }
+    let coordinator = lv.coordinator_node(mut c)?
     let feature: Option<kafka.protocol.Feature<kafka.protocol.HeartbeatApi>> = if lv.group_instance_id.is_some() { .Some(kafka.protocol.STATIC_HEARTBEAT) } else { .None }
     let group_id = lv.group_id.clone()
-    let generation_id = lv.generation_id
-    let member_id = lv.member_id.clone()
     let instance = lv.group_instance_id.clone()
-    let r = try c.call_from(lv.coordinator, kafka.protocol.CallOptions { feature }) { h => kafka.protocol.encode_heartbeat_request(h, group_id, generation_id, member_id, instance) }
+    let heartbeat_id = member_id.clone()
+    let r = try c.call_from(coordinator, kafka.protocol.CallOptions { feature }) { h => kafka.protocol.encode_heartbeat_request(h, group_id, generation_id, heartbeat_id, instance) }
     let reply = match move r {
         .Ok(b) => b
         .Err(e) => {
-            lv.coordinator = -1
+            lv.coordinator = .None
             fail e
         }
     }
@@ -516,16 +547,12 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
     let err = kafka.protocol.KafkaError { code }
     match err.reaction() {
         .Rejoin => {
-            if code == kafka.protocol.REBALANCE_IN_PROGRESS {
-                lv.rebalancing = true
-            } else {
-                lv.lost = true
-            }
+            lv.member = if code == kafka.protocol.REBALANCE_IN_PROGRESS { Member.Rebalancing { id: member_id, generation: generation_id } } else { Member.Lost }
             .Rebalancing
         }
         // The membership stands: the next heartbeat goes to the coordinator found again.
         .RefreshCoordinator => {
-            lv.coordinator = -1
+            lv.coordinator = .None
             .Stable
         }
         .Retry | .RefreshMetadata => .Stable
@@ -533,28 +560,26 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
     }
 }
 
-/// Applies what a heartbeat learned: a rebalance means rejoining, a loss means rejoining as a new member.
-fn GroupConsumer.adopt_liveness(mut g: GroupConsumer) {
-    if g.live.lost {
-        g.live.member_id = ""
-        g.live.generation_id = -1
-        g.joined = false
-    } else if g.live.rebalancing {
-        g.joined = false
+/// The coordinator, found first if it isn't known.
+fn Liveness.coordinator_node(mut lv: Liveness, mut c: Client) -> i32 needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    if lv.coordinator is .Some(node) {
+        return node
     }
+    let node = c.find_coordinator(lv.group_id)?
+    lv.coordinator = .Some(node)
+    node
 }
 
 /// Heartbeats when due and rejoins if needed, reporting a rejoin as a `Rebalance`.
 fn GroupConsumer.ensure_member(mut g: GroupConsumer, mut c: Client) -> Option<Rebalance> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if g.joined {
+    if g.live.member is .Joined { .. } {
         let _ = g.live.beat(mut c)?
-        g.adopt_liveness()
     }
-    if g.joined {
+    if g.live.member is .Joined { .. } {
         return .None
     }
     let revoked = g.owned()
-    let lost = g.live.lost
+    let lost = g.live.member is .Lost
     g.join(mut c)?
     .Some(Rebalance { revoked, assigned: g.owned(), lost })
 }
@@ -657,18 +682,16 @@ fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) -> bool
 
 /// LeaveGroup, unless this is a static member: those keep their partitions through restarts.
 fn GroupConsumer.leave(mut g: GroupConsumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if g.live.generation_id < 0 || g.group.membership is .Static { .. } {
+    if !g.live.member.has_generation() || g.group.membership is .Static { .. } {
         return
     }
     let group_id = g.group.group_id.clone()
-    let member_id = g.live.member_id.clone()
+    let member_id = g.live.member.id()
     let reply = g.call_coordinator(mut c) { h => kafka.protocol.encode_leave_group_request(h, group_id, member_id, .None) }?
     let _ = try { kafka.protocol.decode_leave_group_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("leave group response", move e)
     }
-    g.joined = false
-    g.live.member_id = ""
-    g.live.generation_id = -1
+    g.live.member = .Unjoined
 }
 
 /// Reacts to an error code that means this member must rejoin (`Reaction.Rejoin`). Returns whether it
@@ -678,55 +701,58 @@ fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: i16) -> bool {
     if err.reaction() != .Rejoin {
         return false
     }
-    g.joined = false
     if code != kafka.protocol.REBALANCE_IN_PROGRESS {
-        g.live.lost = true
-        g.live.member_id = ""
-        g.live.generation_id = -1
+        g.live.member = .Lost
+    } else if g.live.member is .Joined { id, generation } {
+        g.live.member = .Rebalancing { id: id.clone(), generation }
     }
     true
 }
 
 /// Reacts to a coordinator's error code during a join. Returns whether to send the request again:
-/// after a rejoin code, a coordinator lookup, or a backoff.
-fn GroupConsumer.retry_join(mut g: GroupConsumer, code: i16) -> bool {
+/// after a rejoin code (one that ends the membership also drops `member_id`), a coordinator lookup,
+/// or a backoff.
+fn GroupConsumer.retry_join(mut g: GroupConsumer, code: i16, mut member_id: str) -> bool {
     if g.lost_membership(code) {
+        if g.live.member is .Lost {
+            member_id = ""
+        }
         return true
     }
     let err = kafka.protocol.KafkaError { code }
     if err.needs_coordinator_refresh() {
-        g.live.coordinator = -1
+        g.live.coordinator = .None
     }
     err.is_retriable()
 }
 
 /// Takes in what a lease's heartbeats learned while the consumer was lent out.
 fn Liveness.merge(mut lv: Liveness, move from: Liveness) {
-    if from.last_heartbeat_ns > lv.last_heartbeat_ns {
-        lv.last_heartbeat_ns = from.last_heartbeat_ns
+    let Liveness { member, coordinator, last_heartbeat_ns, .. } = from
+    if last_heartbeat_ns > lv.last_heartbeat_ns {
+        lv.last_heartbeat_ns = last_heartbeat_ns
     }
-    if from.coordinator < 0 {
-        lv.coordinator = -1
+    if coordinator.is_none() {
+        lv.coordinator = .None
     }
-    lv.rebalancing = lv.rebalancing || from.rebalancing
-    lv.lost = lv.lost || from.lost
+    if member.rank() > lv.member.rank() {
+        lv.member = member
+    }
 }
 
 /// Sends to the coordinator, finding it first if needed. A connection failure forgets the coordinator.
 /// A static member needs versions that carry its instance id.
 fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsumer, mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    if g.live.coordinator < 0 {
-        g.live.coordinator = c.find_coordinator(g.group.group_id)?
-    }
+    let coordinator = g.live.coordinator_node(mut c)?
     let api = A.api()
     let feature: Option<kafka.protocol.Feature<A>> = if g.group.membership is .Static { .. } { kafka.protocol.static_membership<A>() } else { .None }
     // The coordinator holds JoinGroup until every member has joined, up to the rebalance timeout.
     let timeout = if api.key == kafka.protocol.JOIN_GROUP.key { std.time.nanos(duration_ns(g.group.rebalance_timeout) + 5_000_000_000) } else { c.config.request_timeout }
-    let r = try c.call_from(g.live.coordinator, kafka.protocol.CallOptions { feature, timeout: .Some(timeout) }, encode)
+    let r = try c.call_from(coordinator, kafka.protocol.CallOptions { feature, timeout: .Some(timeout) }, encode)
     match move r {
         .Ok(reply) => reply
         .Err(e) => {
-            g.live.coordinator = -1
+            g.live.coordinator = .None
             fail e
         }
     }
@@ -736,20 +762,21 @@ fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsume
 /// each assigned partition at the group's committed offset (or per the reset policy).
 fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     c.ensure_topics(g.topics)?
+    let member_id = g.live.member.id()
     let attempts: u32 = 0
     loop {
         attempts += 1
         if attempts > 50 {
             fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.REBALANCE_IN_PROGRESS }, message: .Some("gave up after 50 attempts") }
         }
-        let join = g.send_join(mut c)?
+        let join = g.send_join(mut c, member_id)?
         if kafka.protocol.ErrorCode.encode(join.error) == kafka.protocol.MEMBER_ID_REQUIRED {
             // Brokers from 2.2 hand out the member id first and expect us to rejoin with it.
-            g.live.member_id = join.member_id.clone()
+            member_id = join.member_id.clone()
             continue
         }
         if join.error.is_some() {
-            if g.retry_join(kafka.protocol.ErrorCode.encode(join.error)) {
+            if g.retry_join(kafka.protocol.ErrorCode.encode(join.error), mut member_id) {
                 std.sys.Clock.sleep(c.config.retry_backoff)
                 continue
             }
@@ -758,12 +785,12 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
         if join.protocol_name != RANGE {
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.INCONSISTENT_GROUP_PROTOCOL }, message: .Some("group chose ${join.protocol_name}") }
         }
-        g.live.member_id = join.member_id.clone()
-        g.live.generation_id = join.generation_id
+        member_id = join.member_id.clone()
+        let generation = join.generation_id
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(mut c, join)? } else { [] }
-        let sync = g.send_sync(mut c, assignments)?
+        let sync = g.send_sync(mut c, member_id, generation, assignments)?
         if sync.error.is_some() {
-            if g.retry_join(kafka.protocol.ErrorCode.encode(sync.error)) {
+            if g.retry_join(kafka.protocol.ErrorCode.encode(sync.error), mut member_id) {
                 continue
             }
             fail ClientError.Broker { context: "sync group ${g.group.group_id}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(sync.error) }, message: .None }
@@ -772,22 +799,20 @@ fn GroupConsumer.join(mut g: GroupConsumer, mut c: Client) needs { Network, std.
             e => fail decode_error("group assignment", move e)
         }
         g.take_assignment(mut c, assignment)?
-        g.joined = true
+        g.live.member = .Joined { id: member_id.clone(), generation }
         g.live.last_heartbeat_ns = std.sys.Clock.now()
-        g.live.rebalancing = false
-        g.live.lost = false
         break
     }
 }
 
-fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protocol.JoinGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client, member_id: str) -> kafka.protocol.JoinGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let metadata = kafka.protocol.encode_subscription(kafka.protocol.Subscription { topics: g.topics.clone() })
     let protocols: Vec<kafka.protocol.GroupProtocol> = [kafka.protocol.GroupProtocol { name: RANGE, metadata }]
     let req = kafka.protocol.JoinGroupRequest {
         group_id: g.group.group_id.clone(),
         session_timeout_ms: wire_ms(g.group.session_timeout),
         rebalance_timeout_ms: wire_ms(g.group.rebalance_timeout),
-        member_id: g.live.member_id.clone(),
+        member_id: member_id.clone(),
         group_instance_id: g.group.membership.instance_id(),
         protocols,
     }
@@ -797,11 +822,11 @@ fn GroupConsumer.send_join(mut g: GroupConsumer, mut c: Client) -> kafka.protoco
     }
 }
 
-fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+fn GroupConsumer.send_sync(mut g: GroupConsumer, mut c: Client, member_id: str, generation: i32, move assignments: Vec<kafka.protocol.SyncGroupAssignment>) -> kafka.protocol.SyncGroupResponse needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let req = kafka.protocol.SyncGroupRequest {
         group_id: g.group.group_id.clone(),
-        generation_id: g.live.generation_id,
-        member_id: g.live.member_id.clone(),
+        generation_id: generation,
+        member_id: member_id.clone(),
         group_instance_id: g.group.membership.instance_id(),
         protocol_type: .Some("consumer"),
         protocol_name: .Some(RANGE),
@@ -892,7 +917,7 @@ fn GroupConsumer.fetch_committed(mut g: GroupConsumer, mut c: Client, fetch: [ka
         }
         let err = kafka.protocol.KafkaError { code }
         if err.needs_coordinator_refresh() {
-            g.live.coordinator = -1
+            g.live.coordinator = .None
         }
         if !err.is_retriable() || attempt >= c.config.retries {
             fail ClientError.Broker { context: "fetch committed offsets of ${g.group.group_id}", error: err, message: .None }

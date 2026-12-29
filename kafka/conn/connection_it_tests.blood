@@ -42,7 +42,7 @@ fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, 
 test "broker: the broker agrees on the newest version of every API both sides speak" {
     provide { std.sys.Host } {
         let bootstrap = it_bootstrap()?
-        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
+        let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
         let t = handshake(mut c)?
         assert agreed_newest<kafka.protocol.ProduceApi>(t)
@@ -73,7 +73,7 @@ test "broker: the broker agrees on the newest version of every API both sides sp
 test "broker: an ApiVersions v0 request gets the broker's ranges" {
     provide { std.sys.Host } {
         let bootstrap = it_bootstrap()?
-        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
+        let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
         // What a client gets when it retries after UNSUPPORTED_VERSION, at the oldest version.
         let v0 = kafka.protocol.Versions.from_broker([kafka.protocol.ApiVersionRange { key: 18, min: 0, max: 0 }]).get<kafka.protocol.ApiVersionsApi>()?
@@ -90,7 +90,7 @@ test "broker: an ApiVersions v0 request gets the broker's ranges" {
 test "broker: Metadata lists the broker" {
     provide { std.sys.Host } {
         let bootstrap = it_bootstrap()?
-        let c = Connection.open(bootstrap.0, bootstrap.1, -1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
+        let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
         let t = handshake(mut c)?
         let v = try { t.get<kafka.protocol.MetadataApi>()? } catch { e => fail ClientError.Unsupported { error: e } }
