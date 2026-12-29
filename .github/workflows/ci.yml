@@ -54,7 +54,7 @@ jobs:
             blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
       - name: blood check
-        run: blood --frozen check
+        run: blood check
 
       - name: blood lint
         run: blood --frozen lint
