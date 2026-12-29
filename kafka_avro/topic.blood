@@ -40,11 +40,14 @@ pub fn frame_id(bytes: [u8]) -> i32 fails { avro.AvroError } {
 /// A topic of `K` keys (any `kafka.format.Format`) and Avro `V` values.
 pub struct AvroTopic<K, V> {
     pub name: str
+    /// The subject writers settle `V`'s schema under.
+    pub value_naming: SubjectNaming = .TopicName
 }
 
-/// The registry subject for the topic's values: `<topic>-value`, Confluent's default naming.
-pub fn AvroTopic.value_subject<K, V>(t: AvroTopic<K, V>) -> str {
-    "${t.name}-value"
+/// The registry subject for the topic's values: `<topic>-value` by default, Confluent's naming;
+/// see `SubjectNaming` for the others.
+pub fn AvroTopic.value_subject<K, V: avro.Avro>(t: AvroTopic<K, V>) -> str fails { RegistryError } {
+    subject_name(t.value_naming, t.name, .Value, V.avro_schema())?
 }
 
 /// Registers `V`'s schema under the topic's value subject and returns a writer for it. Fails with
@@ -56,7 +59,7 @@ pub fn AvroTopic.writer<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>
 /// A writer whose schema is settled with the registry as `config` says: registered, looked up
 /// only, or the subject's latest version. See `writer_schema`.
 pub fn AvroTopic.writer_with<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>, config: WriterConfig) -> AvroWriter<K, V> needs { Registry } fails { RegistryError } {
-    let ws = writer_schema(t.value_subject(), V.avro_schema(), config)?
+    let ws = writer_schema(t.value_subject()?, V.avro_schema(), config)?
     AvroWriter { topic: t.name.clone(), id: ws.id, target: ws.target }
 }
 
@@ -148,14 +151,18 @@ priv fn read_framed<T: avro.Avro>(bytes: [u8]) -> Result<T, str> needs { Registr
 /// Change a key schema only with a new topic.
 pub struct AvroKeyTopic<K, V> {
     pub name: str
+    /// The subjects writers settle `K`'s and `V`'s schemas under, as Java's
+    /// `key.subject.name.strategy` and `value.subject.name.strategy`.
+    pub key_naming: SubjectNaming = .TopicName
+    pub value_naming: SubjectNaming = .TopicName
 }
 
-pub fn AvroKeyTopic.key_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
-    "${t.name}-key"
+pub fn AvroKeyTopic.key_subject<K: avro.Avro, V>(t: AvroKeyTopic<K, V>) -> str fails { RegistryError } {
+    subject_name(t.key_naming, t.name, .Key, K.avro_schema())?
 }
 
-pub fn AvroKeyTopic.value_subject<K, V>(t: AvroKeyTopic<K, V>) -> str {
-    "${t.name}-value"
+pub fn AvroKeyTopic.value_subject<K, V: avro.Avro>(t: AvroKeyTopic<K, V>) -> str fails { RegistryError } {
+    subject_name(t.value_naming, t.name, .Value, V.avro_schema())?
 }
 
 /// Registers `K`'s and `V`'s schemas and returns a writer for them.
@@ -165,8 +172,8 @@ pub fn AvroKeyTopic.writer<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>) ->
 
 /// A writer whose key and value schemas are settled with the registry as `config` says.
 pub fn AvroKeyTopic.writer_with<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>, config: WriterConfig) -> AvroKeyWriter<K, V> needs { Registry } fails { RegistryError } {
-    let k = writer_schema(t.key_subject(), K.avro_schema(), config)?
-    let v = writer_schema(t.value_subject(), V.avro_schema(), config)?
+    let k = writer_schema(t.key_subject()?, K.avro_schema(), config)?
+    let v = writer_schema(t.value_subject()?, V.avro_schema(), config)?
     AvroKeyWriter { topic: t.name.clone(), key_id: k.id, value_id: v.id, key_target: k.target, value_target: v.target }
 }
 

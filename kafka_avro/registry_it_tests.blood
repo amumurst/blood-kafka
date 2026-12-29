@@ -431,3 +431,32 @@ test "java avro: a value schema that takes shop.Money from another subject by re
         }
     }
 }
+
+@tag("it", "registry")
+test "registry: subjects named after the record, alone or with the topic" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let topic = "it-naming-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+            let orders: AvroTopic<str, Order> = AvroTopic { name: topic.clone(), value_naming: .TopicRecordName }
+            let invoices: AvroTopic<str, Invoice> = AvroTopic { name: topic.clone(), value_naming: .TopicRecordName }
+            let o = orders.writer()?.schema_id()
+            let i = invoices.writer()?.schema_id()
+            assert subject_exists(url, "$topic-shop.Order")? && subject_exists(url, "$topic-shop.Invoice")?
+            assert !subject_exists(url, "$topic-value")?
+            assert Registry.latest("$topic-shop.Order")?.id == o && Registry.latest("$topic-shop.Invoice")?.id == i
+
+            // `shop.Order` is shared by every run: the same schema registers as the same version.
+            let shared: AvroTopic<str, Order> = AvroTopic { name: topic.clone(), value_naming: .RecordName }
+            let s = shared.writer()?.schema_id()
+            assert s == o
+            assert Registry.lookup("shop.Order", Order.avro_schema(), SchemaOptions {})? == s
+            assert shared.writer_with(WriterConfig { mode: .LookUp })?.schema_id() == s
+
+            let keyed: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: topic.clone(), key_naming: .TopicRecordName }
+            let w = keyed.writer()?
+            assert subject_exists(url, "$topic-shop.InvoiceKey")? && subject_exists(url, "$topic-value")?
+            assert w.value_schema_id() == o
+        }
+    }
+}

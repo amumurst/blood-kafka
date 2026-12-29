@@ -1,0 +1,47 @@
+/// How a topic's keys and values are named as registry subjects: Confluent's subject name strategies.
+namespace kafka.avro
+
+/// Which subject a topic's key or value schema goes under.
+@derive(Copy, Eq)
+pub enum SubjectNaming {
+    /// `<topic>-key` or `<topic>-value` (`TopicNameStrategy`, the default). One schema, and
+    /// versions of it, per topic.
+    TopicName
+    /// The record's full name, `shop.Order` (`RecordNameStrategy`). The subject is shared by every
+    /// topic carrying that record, and one topic may carry several record types.
+    RecordName
+    /// `<topic>-<full name>`, `orders-shop.Order` (`TopicRecordNameStrategy`). Several record types
+    /// per topic, each with its own versions on each topic.
+    TopicRecordName
+}
+
+/// The key or the value of a record.
+@derive(Copy, Eq)
+pub enum KeyOrValue {
+    Key
+    Value
+}
+
+priv fn KeyOrValue.word(k: KeyOrValue) -> str {
+    match k {
+        .Key => "key"
+        .Value => "value"
+    }
+}
+
+/// The subject `schema` goes under as the key or value of `topic`. Naming after the record, as
+/// Java's strategies do, needs a record: any other schema fails with `Unusable`.
+pub fn subject_name(naming: SubjectNaming, topic: str, part: KeyOrValue, schema: avro.Schema) -> str fails { RegistryError } {
+    match naming {
+        .TopicName => "$topic-${part.word()}"
+        .RecordName => record_name(schema, part)?
+        .TopicRecordName => "$topic-${record_name(schema, part)?}"
+    }
+}
+
+priv fn record_name(schema: avro.Schema, part: KeyOrValue) -> str fails { RegistryError } {
+    match schema.node(schema.root()) {
+        .Record { name, .. } => name.clone()
+        _ => fail RegistryError.Unusable { reason: "a subject named after the record needs a record schema, and the ${part.word()}'s is ${schema.json()}" }
+    }
+}

@@ -216,6 +216,27 @@ The same operations are on the `Registry` service: `Registry.register(subject, s
 `version`, `id` and the parsed `schema`). `Registry.Memory` answers like Confluent: versions count from 1 per
 subject, ids are shared across subjects, and a lookup or `latest` tells a missing subject from a missing schema.
 
+### Subject names
+
+A topic's schemas go under `<topic>-value` and `<topic>-key` by default (Confluent's `TopicNameStrategy`). A
+`SubjectNaming` on the topic picks one of the others:
+
+```blood
+let orders: kafka.avro.AvroTopic<str, Order> = kafka.avro.AvroTopic { name: "events", value_naming: .TopicRecordName }
+let invoices: kafka.avro.AvroKeyTopic<InvoiceKey, Invoice> = kafka.avro.AvroKeyTopic { name: "invoices", key_naming: .RecordName }
+```
+
+| `SubjectNaming` | Confluent | Subject |
+|---|---|---|
+| `TopicName` (the default) | `TopicNameStrategy` | `<topic>-value`, `<topic>-key` |
+| `RecordName` | `RecordNameStrategy` | the record's full name, `shop.Order`, shared by every topic that carries it |
+| `TopicRecordName` | `TopicRecordNameStrategy` | `<topic>-<full name>`, `events-shop.Order` |
+
+The last two let one topic carry several record types, each with its own versions. As in Java, they need a record: a
+schema of another kind fails with `Unusable`. `kafka.avro.subject_name(naming, topic, .Value, schema)` gives the
+subject for any schema, for calling `Registry` directly. Decoding doesn't care how a schema was named: the record
+carries its id.
+
 ### Schema references
 
 A Confluent schema may take named types from other subjects instead of defining them: its `references` list each

@@ -1,0 +1,47 @@
+namespace kafka.avro
+
+test "naming: topic, record and topic-record subjects, for keys and values" {
+    let names: Vec<str> = [
+        subject_name(.TopicName, "orders", .Value, Order.avro_schema())?,
+        subject_name(.TopicName, "orders", .Key, avro.Schema.int())?,
+        subject_name(.RecordName, "orders", .Value, Order.avro_schema())?,
+        subject_name(.TopicRecordName, "orders", .Value, Order.avro_schema())?,
+        subject_name(.RecordName, "invoices", .Key, InvoiceKey.avro_schema())?,
+    ]
+    let want: Vec<str> = ["orders-value", "orders-key", "shop.Order", "orders-shop.Order", "shop.InvoiceKey"]
+    assert names == want
+}
+
+test "naming: after the record, a schema that isn't one is refused, as Java's strategies refuse it" {
+    let s = try { let _ = subject_name(.RecordName, "names", .Value, avro.Schema.string())?; "" } catch { e => registry_failure(e) }
+    assert s == "unusable: a subject named after the record needs a record schema, and the value's is \"string\""
+    let e = try { let _ = subject_name(.TopicRecordName, "orders", .Key, Status.avro_schema())?; "" } catch { e => registry_failure(e) }
+    assert e.starts_with("unusable: a subject named after the record needs a record schema, and the key's is {\"name\":\"kafka.avro.Status\"")
+}
+
+test "naming: writers register under the topic's naming, and several record types share a topic" {
+    provide { Registry.Memory } {
+        let orders: AvroTopic<str, Order> = AvroTopic { name: "events", value_naming: .TopicRecordName }
+        let invoices: AvroTopic<str, Invoice> = AvroTopic { name: "events", value_naming: .TopicRecordName }
+        let o = orders.writer()?.schema_id()
+        let i = invoices.writer()?.schema_id()
+        assert Registry.latest("events-shop.Order")?.id == o
+        assert Registry.latest("events-shop.Invoice")?.id == i
+        assert orders.value_subject()? == "events-shop.Order"
+
+        // Named after the record alone, another topic finds the same subject.
+        let shared: AvroTopic<str, Order> = AvroTopic { name: "audit", value_naming: .RecordName }
+        assert shared.writer()?.schema_id() == o
+        assert shared.writer_with(WriterConfig { mode: .LookUp })?.schema_id() == o
+        assert Registry.latest("shop.Order")?.id == o
+
+        let keyed: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "keyed", key_naming: .RecordName }
+        let w = keyed.writer()?
+        assert Registry.latest("shop.InvoiceKey")?.id == w.key_schema_id()
+        assert Registry.latest("keyed-value")?.id == w.value_schema_id()
+
+        let strings: AvroTopic<str, str> = AvroTopic { name: "names", value_naming: .RecordName }
+        let refused = try { let _ = strings.writer()?; "" } catch { e => registry_failure(e) }
+        assert refused == "unusable: a subject named after the record needs a record schema, and the value's is \"string\""
+    }
+}
