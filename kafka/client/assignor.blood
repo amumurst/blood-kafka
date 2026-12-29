@@ -1,26 +1,140 @@
-/// The "range" partition assignor, matching the Java client's `RangeAssignor` (without rack awareness).
+/// Partition assignors for the classic group protocol, matching the Java client's: `range`,
+/// `roundrobin`, `sticky` and `cooperative-sticky` (without rack awareness), so a Blood member and a
+/// Java member can share a group with the same assignor. The leader runs one of them over every
+/// member's subscription; see `Rebalancing` for how a member picks them.
 namespace kafka
 
-/// The assignor's protocol name in JoinGroup, the same as the Java client's, so both can share a group.
+/// The range assignor's protocol name in JoinGroup, the same as the Java client's.
 pub const RANGE: str = "range"
+/// The round robin assignor's protocol name (Java's `RoundRobinAssignor`).
+pub const ROUND_ROBIN: str = "roundrobin"
+/// The eager sticky assignor's protocol name (Java's `StickyAssignor`).
+pub const STICKY: str = "sticky"
+/// The cooperative sticky assignor's protocol name (Java's `CooperativeStickyAssignor`).
+pub const COOPERATIVE_STICKY: str = "cooperative-sticky"
 
-/// A group member and the topics it subscribes to, as `range_assign` takes it.
+/// A partition assignor, as Java's `partition.assignment.strategy` names one by class.
+@derive(Copy, Eq, Show)
+pub enum Assignor {
+    /// `RangeAssignor`: per topic, each subscriber takes a contiguous range of partitions. Members
+    /// subscribed to the same topics get the same partition numbers of each, which suits joins
+    /// between co-partitioned topics.
+    Range
+    /// `RoundRobinAssignor`: every partition of every subscribed topic in turn, to the next member
+    /// subscribed to it. Spreads partitions most evenly; moves many of them at each rebalance.
+    RoundRobin
+    /// `StickyAssignor`: balanced like round robin, and keeps each member's partitions where it can.
+    /// Runs the eager protocol: every member still gives up all its partitions at each rebalance.
+    Sticky
+    /// `CooperativeStickyAssignor`: the sticky assignment, done in two rounds so that no partition
+    /// moves straight from one member to another (KIP-429). Use it through `Rebalancing.Cooperative`.
+    CooperativeSticky
+}
+
+/// The assignor's protocol name, as JoinGroup carries it and the Java client names it.
+pub fn Assignor.name(a: Assignor) -> str {
+    match a {
+        .Range => RANGE
+        .RoundRobin => ROUND_ROBIN
+        .Sticky => STICKY
+        .CooperativeSticky => COOPERATIVE_STICKY
+    }
+}
+
+/// The assignor a JoinGroup response chose, by protocol name, if it is one of `offered`.
+pub fn chosen_assignor(name: str, offered: [Assignor]) -> Option<Assignor> {
+    for a in offered {
+        if a.name() == name {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+/// How the member rebalances, and which assignors it offers the group (Java's
+/// `partition.assignment.strategy`, where the list of classes also decides the protocol).
+pub enum Rebalancing {
+    /// Every member gives up all its partitions before it rejoins, and gets a new set after: the
+    /// classic protocol's original behaviour. `assignors` in order of preference, at least one, no
+    /// repeats; the group runs the one every member offers that most members prefer. Listing
+    /// `CooperativeSticky` here runs it with the eager protocol: that is the first step of moving a
+    /// running group from an eager assignor to `Cooperative` (`[.CooperativeSticky, .Range]`, then
+    /// `.Cooperative` once every member offers it), as Java's upgrade path does.
+    Eager { assignors: Vec<Assignor> }
+    /// Incremental cooperative rebalancing (KIP-429) with the cooperative sticky assignor: a member
+    /// keeps the partitions it is assigned again, with their positions and accepted progress, and gives
+    /// up only those that move, which another member gets in a second round. Every member of the group
+    /// must offer `cooperative-sticky`.
+    Cooperative
+}
+
+/// The assignors the member offers, in order of preference.
+pub fn Rebalancing.assignors(r: Rebalancing) -> Vec<Assignor> {
+    match r {
+        .Eager { assignors } => assignors.clone()
+        .Cooperative => [Assignor.CooperativeSticky]
+    }
+}
+
+/// Whether the member keeps the partitions it is assigned again through a rebalance.
+pub fn Rebalancing.is_cooperative(r: Rebalancing) -> bool {
+    r is .Cooperative
+}
+
+/// A group member and the topics it subscribes to, as an assignor takes it.
 pub struct MemberSubscription {
     pub member_id: str
     pub group_instance_id: Option<str>
     pub topics: Vec<str>
+    /// The partitions the member says it owns (the sticky assignors keep them where they can).
+    pub owned: Vec<kafka.protocol.TopicPartitions> = []
+    /// The generation `owned` comes from, -1 for none. Of two members claiming a partition, the one
+    /// with the newer generation keeps it.
+    pub generation: i32 = -1
 }
 
-/// The partitions `range_assign` gives one member.
+/// The partitions an assignor gives one member.
 pub struct MemberAssignment {
     pub member_id: str
     pub partitions: Vec<kafka.protocol.TopicPartitions>
 }
 
-/// How many partitions a topic has, as `range_assign` takes it.
+/// How many partitions a topic has, as an assignor takes it.
 pub struct TopicPartitionCount {
     pub topic: str
     pub partitions: u32
+}
+
+/// What `assignor` reads from a member's subscription: its topics, and for the sticky assignors what
+/// it owned and when. The eager sticky assignor finds that in its user data (an eager member owns
+/// nothing while it joins), the cooperative one in the subscription's own fields (version 2 and up) or
+/// else its user data, as Java's assignors do.
+pub fn member_subscription(assignor: Assignor, member_id: str, group_instance_id: Option<str>, s: kafka.protocol.Subscription) -> MemberSubscription {
+    let base = MemberSubscription { member_id: member_id.clone(), group_instance_id: group_instance_id.clone(), topics: s.topics.clone() }
+    match assignor {
+        .Range | .RoundRobin => base
+        .Sticky => {
+            let .Some(data) = s.user_data else { return base }
+            let .Some((owned, generation)) = kafka.protocol.decode_sticky_user_data(data) else { return base }
+            MemberSubscription { owned, generation, ..base }
+        }
+        .CooperativeSticky => {
+            let from_data: i32 = if s.user_data is .Some(data) { kafka.protocol.decode_cooperative_user_data(data) ?? -1 } else { -1 }
+            let generation = if s.generation_id >= 0 { s.generation_id } else { from_data }
+            MemberSubscription { owned: s.owned_partitions.clone(), generation, ..base }
+        }
+    }
+}
+
+/// Runs `assignor` over `members`. Every member gets an entry, possibly empty. Topics missing from
+/// `counts` are skipped.
+pub fn assign(assignor: Assignor, members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
+    match assignor {
+        .Range => range_assign(members, counts)
+        .RoundRobin => round_robin_assign(members, counts)
+        .Sticky => sticky_assign(members, counts)
+        .CooperativeSticky => cooperative_sticky_assign(members, counts)
+    }
 }
 
 /// Java's member order: static members (by instance id) first, then dynamic members by member id.
@@ -33,6 +147,66 @@ priv fn member_order(a: MemberSubscription, b: MemberSubscription) -> Ordering {
     }
 }
 
+/// The partition count of `topic` in `counts`, 0 if it isn't there.
+priv fn count_of(counts: [TopicPartitionCount], topic: str) -> u32 {
+    for c in counts {
+        if c.topic == topic {
+            return c.partitions
+        }
+    }
+    0
+}
+
+/// Every topic some member subscribes to and `counts` gives partitions, sorted.
+priv fn subscribed_topics(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<str> {
+    let topics: Vec<str> = []
+    for m in members {
+        for t in m.topics {
+            if !topics.contains(t) && count_of(counts, t) > 0 {
+                topics.push(t.clone())
+            }
+        }
+    }
+    topics.sort()
+    topics
+}
+
+/// `partitions` grouped by topic: topics sorted, partitions ascending.
+priv fn group_partitions(partitions: [TopicPartition]) -> Vec<kafka.protocol.TopicPartitions> {
+    let sorted = partitions.to_vec()
+    sorted.sort_by { a, b => tp_order(a, b) }
+    let out: Vec<kafka.protocol.TopicPartitions> = []
+    for tp in sorted {
+        let n = out.len()
+        if n > 0 && out[n - 1].topic == tp.topic {
+            out[n - 1].partitions.push(tp.partition)
+        } else {
+            out.push(kafka.protocol.TopicPartitions { topic: tp.topic.clone(), partitions: [tp.partition] })
+        }
+    }
+    out
+}
+
+/// `tps` as one `TopicPartition` each.
+priv fn flatten_partitions(tps: [kafka.protocol.TopicPartitions]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for tp in tps {
+        for p in tp.partitions {
+            out.push(TopicPartition { topic: tp.topic.clone(), partition: p })
+        }
+    }
+    out
+}
+
+/// By topic, then partition.
+priv fn tp_order(a: TopicPartition, b: TopicPartition) -> Ordering {
+    let by_topic = a.topic.cmp(b.topic)
+    if by_topic != .Equal {
+        return by_topic
+    }
+    a.partition.cmp(b.partition)
+}
+
 /// For each topic, its subscribers in member order split the partitions into contiguous ranges;
 /// the first `partitions % members` subscribers get one extra. Topics missing from `counts` are skipped.
 pub fn range_assign(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
@@ -42,30 +216,13 @@ pub fn range_assign(members: [MemberSubscription], counts: [TopicPartitionCount]
     for m in sorted {
         out.push(MemberAssignment { member_id: m.member_id.clone(), partitions: [] })
     }
-    let topics: Vec<str> = []
-    for m in sorted {
-        for t in m.topics {
-            if !topics.contains(t) {
-                topics.push(t.clone())
-            }
-        }
-    }
-    topics.sort()
-    for topic in topics {
-        let total: u32 = 0
-        for c in counts {
-            if c.topic == topic {
-                total = c.partitions
-            }
-        }
+    for topic in subscribed_topics(sorted, counts) {
+        let total = count_of(counts, topic)
         let subscribers: Vec<u64> = []
         for i in 0..sorted.len() {
             if sorted[i].topics.contains(topic) {
                 subscribers.push(i)
             }
-        }
-        if total == 0 || subscribers.is_empty() {
-            continue
         }
         let n = subscribers.len().to_u32()
         let per = total / n
@@ -83,6 +240,33 @@ pub fn range_assign(members: [MemberSubscription], counts: [TopicPartitionCount]
             }
             out[subscribers[k]].partitions.push(kafka.protocol.TopicPartitions { topic: topic.clone(), partitions: ps })
         }
+    }
+    out
+}
+
+/// Java's `RoundRobinAssignor`: members in member order (static first), every partition of every
+/// subscribed topic (topics sorted) in turn to the next member subscribed to its topic.
+pub fn round_robin_assign(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
+    let sorted = members.to_vec()
+    sorted.sort_by { a, b => member_order(a, b) }
+    let given: Vec<Vec<TopicPartition>> = []
+    for _ in sorted {
+        given.push([])
+    }
+    let n = sorted.len()
+    let next: u64 = 0
+    for topic in subscribed_topics(sorted, counts) {
+        for p in 0..count_of(counts, topic) {
+            while !sorted[next].topics.contains(topic) {
+                next = (next + 1) % n
+            }
+            given[next].push(TopicPartition { topic: topic.clone(), partition: p.to_i32() })
+            next = (next + 1) % n
+        }
+    }
+    let out: Vec<MemberAssignment> = []
+    for i in 0..n {
+        out.push(MemberAssignment { member_id: sorted[i].member_id.clone(), partitions: group_partitions(given[i]) })
     }
     out
 }

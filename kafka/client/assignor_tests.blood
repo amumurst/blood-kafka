@@ -1,5 +1,44 @@
 namespace kafka
 
+// Expected assignments come from the Java client's assignors (tools/java-reference/assignor.scala),
+// pasted as it prints them: `<assignor> <case> <member> topic:p,p topic:p`.
+
+const ASSIGNOR_TRIALS: u64 = 150
+
+fn member(id: str, topics: Vec<str>) -> MemberSubscription {
+    MemberSubscription { member_id: id.clone(), group_instance_id: .None, topics: topics.clone() }
+}
+
+/// A member owning `owned` (`topic:p` each) from `generation`.
+fn owning(id: str, topics: Vec<str>, owned: Vec<str>, generation: i32) -> MemberSubscription {
+    let tps: Vec<TopicPartition> = []
+    for o in owned {
+        let parts = o.split(":")
+        tps.push(TopicPartition { topic: parts[0].clone(), partition: (std.num.parse_i64(parts[1]) ?? 0).to_i32() })
+    }
+    MemberSubscription { member_id: id.clone(), group_instance_id: .None, topics: topics.clone(), owned: group_partitions(tps), generation }
+}
+
+fn counts_of(pairs: Vec<(str, u32)>) -> Vec<TopicPartitionCount> {
+    [TopicPartitionCount { topic: p.0.clone(), partitions: p.1 } for p in pairs]
+}
+
+/// The assignment as the Java reference prints it, one line per member, sorted by member id.
+fn shown(assignor: Assignor, label: str, a: [MemberAssignment]) -> Vec<str> {
+    let sorted = a.to_vec()
+    sorted.sort_by { x, y => x.member_id.cmp(y.member_id) }
+    let out: Vec<str> = []
+    for m in sorted {
+        let line = "${assignor.name()} $label ${m.member_id}"
+        for tp in m.partitions {
+            let ps = [std.text.show(p) for p in tp.partitions]
+            line.push(" ${tp.topic}:${std.text.join(ps, ",")}")
+        }
+        out.push(line)
+    }
+    out
+}
+
 fn assigned(a: [MemberAssignment], member: str, topic: str) -> Vec<i32> {
     for m in a {
         if m.member_id == member {
@@ -13,44 +52,379 @@ fn assigned(a: [MemberAssignment], member: str, topic: str) -> Vec<i32> {
     []
 }
 
-// Expected assignment from the Java client's RangeAssignor (tools/java-reference/assignor.scala).
-test "range assignment matches the Java client, static members first" {
+fn mixed_members() -> Vec<MemberSubscription> {
     let both: Vec<str> = ["orders", "users"]
     let orders_only: Vec<str> = ["orders"]
-    let members: Vec<MemberSubscription> = [
-        MemberSubscription { member_id: "m-b", group_instance_id: .None, topics: both.clone() },
-        MemberSubscription { member_id: "m-a", group_instance_id: .None, topics: both },
+    [
+        member("m-b", both),
+        member("m-a", both),
         MemberSubscription { member_id: "s-1", group_instance_id: .Some("i-1"), topics: orders_only },
     ]
-    let counts: Vec<TopicPartitionCount> = [
-        TopicPartitionCount { topic: "orders", partitions: 7 },
-        TopicPartitionCount { topic: "users", partitions: 2 },
-    ]
-    let a = range_assign(members, counts)
-    let s1: Vec<i32> = [0, 1, 2]
-    let ma_orders: Vec<i32> = [3, 4]
-    let mb_orders: Vec<i32> = [5, 6]
-    let ma_users: Vec<i32> = [0]
-    let mb_users: Vec<i32> = [1]
-    assert assigned(a, "s-1", "orders") == s1
-    assert assigned(a, "m-a", "orders") == ma_orders
-    assert assigned(a, "m-b", "orders") == mb_orders
-    assert assigned(a, "m-a", "users") == ma_users
-    assert assigned(a, "m-b", "users") == mb_users
-    assert assigned(a, "s-1", "users").is_empty()
+}
+
+test "range assignment matches the Java client, static members first" {
+    let a = range_assign(mixed_members(), counts_of([("orders", 7), ("users", 2)]))
+    let want: Vec<str> = ["range mixed m-a orders:3,4 users:0", "range mixed m-b orders:5,6 users:1", "range mixed s-1 orders:0,1,2"]
+    assert shown(.Range, "mixed", a) == want
 }
 
 test "more members than partitions leaves some members empty" {
     let t: Vec<str> = ["orders"]
-    let members: Vec<MemberSubscription> = [
-        MemberSubscription { member_id: "a", group_instance_id: .None, topics: t.clone() },
-        MemberSubscription { member_id: "b", group_instance_id: .None, topics: t.clone() },
-        MemberSubscription { member_id: "c", group_instance_id: .None, topics: t },
-    ]
-    let counts: Vec<TopicPartitionCount> = [TopicPartitionCount { topic: "orders", partitions: 2 }]
-    let a = range_assign(members, counts)
+    let members: Vec<MemberSubscription> = [member("a", t), member("b", t), member("c", t)]
+    let a = range_assign(members, counts_of([("orders", 2)]))
     assert a.len() == 3
     assert assigned(a, "a", "orders").len() == 1
     assert assigned(a, "b", "orders").len() == 1
     assert assigned(a, "c", "orders").is_empty()
+}
+
+test "round robin assignment matches the Java client" {
+    let mixed = round_robin_assign(mixed_members(), counts_of([("orders", 7), ("users", 2)]))
+    let want_mixed: Vec<str> = ["roundrobin mixed m-a orders:1,4 users:0", "roundrobin mixed m-b orders:2,5 users:1", "roundrobin mixed s-1 orders:0,3,6"]
+    assert shown(.RoundRobin, "mixed", mixed) == want_mixed
+    // RoundRobinAssignorTest.testMultipleConsumersMixedTopics
+    let members: Vec<MemberSubscription> = [member("c1", ["t1"]), member("c2", ["t1", "t2"]), member("c3", ["t1"])]
+    let a = assign(.RoundRobin, members, counts_of([("t1", 3), ("t2", 2)]))
+    let want: Vec<str> = ["roundrobin mixed-topics c1 t1:0", "roundrobin mixed-topics c2 t1:1 t2:0,1", "roundrobin mixed-topics c3 t1:2"]
+    assert shown(.RoundRobin, "mixed-topics", a) == want
+}
+
+test "sticky assignment keeps owned partitions, as the Java client does" {
+    let t: Vec<str> = ["t"]
+    let joins: Vec<MemberSubscription> = [
+        owning("c1", t, ["t:0", "t:1", "t:2"], 1),
+        owning("c2", t, ["t:3", "t:4", "t:5"], 1),
+        member("c3", t),
+    ]
+    let six = counts_of([("t", 6)])
+    let want_joins: Vec<str> = ["sticky third-joins c1 t:0,1", "sticky third-joins c2 t:3,4", "sticky third-joins c3 t:2,5"]
+    assert shown(.Sticky, "third-joins", assign(.Sticky, joins, six)) == want_joins
+    let leaves: Vec<MemberSubscription> = [owning("c1", t, ["t:0", "t:1"], 3), owning("c3", t, ["t:4", "t:5"], 3)]
+    let want_leaves: Vec<str> = ["sticky one-leaves c1 t:0,1,2", "sticky one-leaves c3 t:3,4,5"]
+    assert shown(.Sticky, "one-leaves", assign(.Sticky, leaves, six)) == want_leaves
+    let general: Vec<MemberSubscription> = [
+        owning("c1", ["t1", "t2"], ["t1:0", "t1:1", "t1:2", "t2:0", "t2:1", "t2:2"], 1),
+        member("c2", ["t2"]),
+    ]
+    let want_general: Vec<str> = ["sticky general c1 t1:0,1,2", "sticky general c2 t2:0,1,2"]
+    assert shown(.Sticky, "general", assign(.Sticky, general, counts_of([("t1", 3), ("t2", 3)]))) == want_general
+    // AbstractStickyAssignorTest.testOneConsumerMultipleTopics, testTwoConsumersOneTopicOnePartition
+    let one: Vec<MemberSubscription> = [member("c", ["t1", "t2"])]
+    let want_one: Vec<str> = ["sticky one-consumer c t1:0 t2:0,1"]
+    assert shown(.Sticky, "one-consumer", assign(.Sticky, one, counts_of([("t1", 1), ("t2", 2)]))) == want_one
+    let two: Vec<MemberSubscription> = [member("c1", t), member("c2", t)]
+    let want_two: Vec<str> = ["sticky one-partition c1 t:0", "sticky one-partition c2"]
+    assert shown(.Sticky, "one-partition", assign(.Sticky, two, counts_of([("t", 1)]))) == want_two
+}
+
+test "cooperative sticky assignment moves partitions in two rounds, as the Java client does" {
+    let t: Vec<str> = ["t"]
+    let six = counts_of([("t", 6)])
+    let joins: Vec<MemberSubscription> = [
+        owning("c1", t, ["t:0", "t:1", "t:2"], 1),
+        owning("c2", t, ["t:3", "t:4", "t:5"], 1),
+        member("c3", t),
+    ]
+    let want_first: Vec<str> = ["cooperative-sticky third-joins c1 t:0,1", "cooperative-sticky third-joins c2 t:3,4", "cooperative-sticky third-joins c3"]
+    assert shown(.CooperativeSticky, "third-joins", assign(.CooperativeSticky, joins, six)) == want_first
+    let second: Vec<MemberSubscription> = [
+        owning("c1", t, ["t:0", "t:1"], 2),
+        owning("c2", t, ["t:3", "t:4"], 2),
+        owning("c3", t, [], 2),
+    ]
+    let want_second: Vec<str> = ["cooperative-sticky third-joins-round-2 c1 t:0,1", "cooperative-sticky third-joins-round-2 c2 t:3,4", "cooperative-sticky third-joins-round-2 c3 t:2,5"]
+    assert shown(.CooperativeSticky, "third-joins-round-2", assign(.CooperativeSticky, second, six)) == want_second
+    let leaves: Vec<MemberSubscription> = [owning("c1", t, ["t:0", "t:1"], 3), owning("c3", t, ["t:4", "t:5"], 3)]
+    let want_leaves: Vec<str> = ["cooperative-sticky one-leaves c1 t:0,1,2", "cooperative-sticky one-leaves c3 t:3,4,5"]
+    assert shown(.CooperativeSticky, "one-leaves", assign(.CooperativeSticky, leaves, six)) == want_leaves
+    let general: Vec<MemberSubscription> = [
+        owning("c1", ["t1", "t2"], ["t1:0", "t1:1", "t1:2", "t2:0", "t2:1", "t2:2"], 1),
+        member("c2", ["t2"]),
+    ]
+    let want_general: Vec<str> = ["cooperative-sticky general c1 t1:0,1,2", "cooperative-sticky general c2"]
+    assert shown(.CooperativeSticky, "general", assign(.CooperativeSticky, general, counts_of([("t1", 3), ("t2", 3)]))) == want_general
+    // The newer generation keeps a partition both claim.
+    let claims: Vec<MemberSubscription> = [owning("c1", t, ["t:0", "t:1"], 4), owning("c2", t, ["t:1", "t:2"], 3)]
+    let want_claims: Vec<str> = ["cooperative-sticky newer-claim c1 t:0,1", "cooperative-sticky newer-claim c2 t:2,3"]
+    assert shown(.CooperativeSticky, "newer-claim", assign(.CooperativeSticky, claims, counts_of([("t", 4)]))) == want_claims
+}
+
+test "each assignor reads what it keeps from the subscription, as the Java client writes it" {
+    let owned: Vec<kafka.protocol.TopicPartitions> = [kafka.protocol.TopicPartitions { topic: "orders", partitions: [0, 2] }]
+    let sticky_sub = kafka.protocol.Subscription { topics: ["orders"], user_data: .Some(kafka.protocol.encode_sticky_user_data(owned, 5)) }
+    let s = member_subscription(.Sticky, "m", .None, sticky_sub)
+    assert s.generation == 5
+    assert flatten_partitions(s.owned).len() == 2
+    // Cooperative: the subscription's own fields first, else the generation in the user data.
+    let coop = kafka.protocol.Subscription { topics: ["orders"], owned_partitions: owned.clone(), generation_id: 7, user_data: .Some(kafka.protocol.encode_cooperative_user_data(5)) }
+    assert member_subscription(.CooperativeSticky, "m", .None, coop).generation == 7
+    let old = kafka.protocol.Subscription { topics: ["orders"], owned_partitions: owned, user_data: .Some(kafka.protocol.encode_cooperative_user_data(5)), version: 1 }
+    let c = member_subscription(.CooperativeSticky, "m", .None, old)
+    assert c.generation == 5
+    assert flatten_partitions(c.owned).len() == 2
+    assert member_subscription(.Range, "m", .None, sticky_sub).owned.is_empty()
+}
+
+test "assignor names and preference lists" {
+    assert Assignor.CooperativeSticky.name() == "cooperative-sticky"
+    assert Assignor.RoundRobin.name() == "roundrobin"
+    let offered: Vec<Assignor> = [.CooperativeSticky, .Range]
+    assert chosen_assignor("range", offered) == .Some(Assignor.Range)
+    assert chosen_assignor("sticky", offered).is_none()
+    let eager = Rebalancing.Eager { assignors: offered }
+    assert !eager.is_cooperative()
+    assert eager.assignors().len() == 2
+    let coop = Rebalancing.Cooperative
+    assert coop.is_cooperative()
+    let only: Vec<Assignor> = [.CooperativeSticky]
+    assert coop.assignors() == only
+}
+
+// Random groups: what every assignor must give, and what the sticky ones must keep.
+
+/// A random group: up to five members over three topics, each owning what a previous assignment gave
+/// it (possibly from an older generation, possibly claimed twice).
+struct AssignorCase {
+    members: Vec<MemberSubscription>
+    counts: Vec<TopicPartitionCount>
+}
+
+fn draw_case(mut t: std.Tape) -> AssignorCase {
+    let names: Vec<str> = ["a", "b", "c"]
+    let counts: Vec<TopicPartitionCount> = []
+    for n in names {
+        counts.push(TopicPartitionCount { topic: n.clone(), partitions: t.pick(6).to_u32() })
+    }
+    let equal = t.bool()
+    let n = t.pick(5) + 1
+    let members: Vec<MemberSubscription> = []
+    for i in 0..n {
+        let topics: Vec<str> = []
+        for name in names {
+            if equal || t.pick(3) > 0 {
+                topics.push(name.clone())
+            }
+        }
+        if topics.is_empty() {
+            topics.push("a")
+        }
+        members.push(MemberSubscription { member_id: "m$i", group_instance_id: .None, topics, generation: t.pick(3).to_i32() + 1 })
+    }
+    // Claims: each partition to a random member or nobody.
+    let claims: Vec<Vec<TopicPartition>> = [Vec.new() for _ in 0..n]
+    for c in counts {
+        for p in 0..c.partitions {
+            let who = t.pick(n + 2)
+            if who < n {
+                claims[who].push(TopicPartition { topic: c.topic.clone(), partition: p.to_i32() })
+            }
+        }
+    }
+    for i in 0..n {
+        members[i].owned = group_partitions(claims[i])
+    }
+    AssignorCase { members, counts }
+}
+
+/// The partitions each member got, in `c.members` order.
+fn per_member(c: AssignorCase, a: [MemberAssignment]) -> Vec<Vec<TopicPartition>> {
+    let out: Vec<Vec<TopicPartition>> = []
+    for m in c.members {
+        let mine = for x in a {
+            if x.member_id == m.member_id {
+                break flatten_partitions(x.partitions)
+            }
+        } else { Vec.new() }
+        out.push(mine)
+    }
+    out
+}
+
+/// No partition twice, only to subscribers, and (unless `partial`) every partition of a subscribed
+/// topic to someone.
+fn valid(c: AssignorCase, got: [Vec<TopicPartition>], partial: bool) -> Option<str> {
+    let seen: Vec<TopicPartition> = []
+    for i in 0..got.len() {
+        for tp in got[i] {
+            if seen.contains(tp) {
+                return .Some("${tp.topic}-${tp.partition} assigned twice")
+            }
+            if !c.members[i].topics.contains(tp.topic) {
+                return .Some("${tp.topic}-${tp.partition} given to ${c.members[i].member_id}, which doesn't subscribe to it")
+            }
+            seen.push(tp.clone())
+        }
+    }
+    if partial {
+        return .None
+    }
+    for count in c.counts {
+        let wanted = c.members.any { m => m.topics.contains(count.topic) }
+        for p in 0..count.partitions {
+            let tp = TopicPartition { topic: count.topic.clone(), partition: p.to_i32() }
+            if wanted && !seen.contains(tp) {
+                return .Some("${tp.topic}-${tp.partition} assigned to nobody")
+            }
+        }
+    }
+    .None
+}
+
+/// Java's balance: no member could take a partition from one with two more.
+fn balanced(c: AssignorCase, got: [Vec<TopicPartition>]) -> Option<str> {
+    for i in 0..got.len() {
+        for j in 0..got.len() {
+            if got[i].len() + 1 < got[j].len() {
+                for tp in got[j] {
+                    if c.members[i].topics.contains(tp.topic) {
+                        return .Some("${c.members[i].member_id} holds ${got[i].len()} and could take ${tp.topic}-${tp.partition} from ${c.members[j].member_id}, which holds ${got[j].len()}")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The member a partition goes back to after the claims are settled: the newest single claim.
+fn rightful_owner(c: AssignorCase, tp: TopicPartition) -> Option<u64> {
+    let best: Option<u64> = .None
+    let tie = false
+    for i in 0..c.members.len() {
+        if !flatten_partitions(c.members[i].owned).contains(tp) {
+            continue
+        }
+        match best {
+            .None => best = .Some(i)
+            .Some(b) => {
+                if c.members[i].generation > c.members[b].generation {
+                    best = .Some(i)
+                    tie = false
+                } else if c.members[i].generation == c.members[b].generation {
+                    tie = true
+                }
+            }
+        }
+    }
+    if tie { .None } else { best }
+}
+
+/// The cooperative rule: a partition some member claims goes to no other member this round.
+fn no_direct_moves(c: AssignorCase, got: [Vec<TopicPartition>]) -> Option<str> {
+    for i in 0..got.len() {
+        for tp in got[i] {
+            for j in 0..c.members.len() {
+                if j != i && flatten_partitions(c.members[j].owned).contains(tp) {
+                    return .Some("${tp.topic}-${tp.partition} moves straight from ${c.members[j].member_id} to ${c.members[i].member_id}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// With equal subscriptions, a member keeps every rightful partition up to the lower quota.
+fn sticky_enough(c: AssignorCase, got: [Vec<TopicPartition>]) -> Option<str> {
+    if !(c.members.all { m => same_topics(m.topics, c.members[0].topics) }) {
+        return .None
+    }
+    let total: u64 = 0
+    for count in c.counts {
+        if c.members[0].topics.contains(count.topic) {
+            total += count.partitions.to_u64()
+        }
+    }
+    let quota = total / c.members.len()
+    for i in 0..c.members.len() {
+        let rightful: Vec<TopicPartition> = []
+        for tp in flatten_partitions(c.members[i].owned) {
+            if c.members[i].topics.contains(tp.topic) && rightful_owner(c, tp) == .Some(i) {
+                rightful.push(tp.clone())
+            }
+        }
+        let kept = rightful.filter { tp => got[i].contains(tp) }
+        if kept.len() < std.num.min(rightful.len(), quota) {
+            return .Some("${c.members[i].member_id} kept ${kept.len()} of its ${rightful.len()} partitions, below the quota $quota")
+        }
+    }
+    .None
+}
+
+/// The cooperative second round: each member owns what the first round gave it, in a newer generation.
+fn second_round(c: AssignorCase, got: [Vec<TopicPartition>]) -> AssignorCase {
+    let members: Vec<MemberSubscription> = []
+    for i in 0..c.members.len() {
+        let m = c.members[i].clone()
+        members.push(MemberSubscription { owned: group_partitions(got[i]), generation: 10, ..m })
+    }
+    AssignorCase { members, counts: c.counts.clone() }
+}
+
+fn assignor_violation(c: AssignorCase) -> Option<str> {
+    for assignor in [Assignor.Range, Assignor.RoundRobin, Assignor.Sticky] {
+        let got = per_member(c, assign(assignor, c.members, c.counts))
+        if valid(c, got, false) is .Some(why) {
+            return .Some("${assignor.name()}: $why")
+        }
+    }
+    let rr = per_member(c, assign(.RoundRobin, c.members, c.counts))
+    if (c.members.all { m => same_topics(m.topics, c.members[0].topics) }) && balanced(c, rr) is .Some(why) {
+        return .Some("roundrobin: $why")
+    }
+    let sticky = per_member(c, assign(.Sticky, c.members, c.counts))
+    if balanced(c, sticky) is .Some(why) {
+        return .Some("sticky: $why")
+    }
+    if sticky_enough(c, sticky) is .Some(why) {
+        return .Some("sticky: $why")
+    }
+    // The cooperative assignor gives the sticky assignment minus what moves; the second round all of it.
+    let first = per_member(c, assign(.CooperativeSticky, c.members, c.counts))
+    if valid(c, first, true) is .Some(why) {
+        return .Some("cooperative-sticky: $why")
+    }
+    if no_direct_moves(c, first) is .Some(why) {
+        return .Some("cooperative-sticky: $why")
+    }
+    // Each later round starts from what the one before gave; as in Java, the general case can take a
+    // third round (the second may move what the first left in place).
+    let round = second_round(c, first)
+    for n in 2..6 {
+        let got = per_member(round, assign(.CooperativeSticky, round.members, round.counts))
+        if valid(round, got, true) is .Some(why) {
+            return .Some("cooperative-sticky, round $n: $why")
+        }
+        if no_direct_moves(round, got) is .Some(why) {
+            return .Some("cooperative-sticky, round $n: $why")
+        }
+        if valid(round, got, false).is_none() {
+            if balanced(round, got) is .Some(why) {
+                return .Some("cooperative-sticky, round $n: $why")
+            }
+            return .None
+        }
+        round = second_round(round, got)
+    }
+    .Some("cooperative-sticky: not every partition assigned after five rounds")
+}
+
+fn describe_case(c: AssignorCase) -> Vec<str> {
+    let out: Vec<str> = []
+    for count in c.counts {
+        out.push("${count.topic}: ${count.partitions} partitions")
+    }
+    for m in c.members {
+        let owned = [std.text.show(tp.partition) for tp in flatten_partitions(m.owned)]
+        out.push("${m.member_id} gen ${m.generation} topics ${std.text.join(m.topics, ",")} owns ${std.text.join(owned, ",")} (${m.owned.len()} topics)")
+    }
+    out
+}
+
+test "assignors: every partition once to a subscriber, balanced, sticky, and cooperative without direct moves" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 7_919 + 3, trials: ASSIGNOR_TRIALS, name: "assignor properties" }) { mut t =>
+        let c = draw_case(mut t)
+        let violation = assignor_violation(c)
+        report_trial(mut t, violation, describe_case(c))
+    }
+    check_model(proof)
 }

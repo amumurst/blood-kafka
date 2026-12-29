@@ -1,0 +1,602 @@
+/// The sticky assignors (Java's `AbstractStickyAssignor`, `StickyAssignor` and
+/// `CooperativeStickyAssignor`, without rack awareness). The assignment is balanced: when every member
+/// subscribes to the same topics, partition counts differ by at most one; otherwise no member could
+/// take a partition from one that has two more. Within that, each member keeps as many of the
+/// partitions it owned as it can. Members are visited in member id order where Java walks a hash map,
+/// so the outcome is deterministic; with several equally good assignments it may pick another one than
+/// Java, which is just as valid.
+namespace kafka
+
+/// The members of a sticky assignment, sorted by member id, and what they validly own.
+priv struct StickyInput {
+    members: Vec<MemberSubscription>
+    /// Topics some member subscribes to that have partitions, with their counts.
+    counts: Vec<TopicPartitionCount>
+    /// Per member: the partitions it owns that still exist and that no newer claim beats.
+    owned: Vec<Vec<TopicPartition>>
+    /// Partitions claimed by two members in the same generation: owned by neither.
+    contested: Vec<TopicPartition>
+    max_generation: i32
+    /// Whether every member subscribes to the same topics (Java's constrained case).
+    equal: bool
+}
+
+/// An assignment per member (in `StickyInput.members` order), and the partitions it gives a member
+/// that another one owned, which the cooperative assignor holds back for a round.
+priv struct StickyResult {
+    assigned: Vec<Vec<TopicPartition>>
+    transferring: Vec<TopicPartition>
+}
+
+/// Java's `StickyAssignor`.
+pub fn sticky_assign(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
+    let input = sticky_input(members, counts)
+    let result = sticky_run(input)
+    sticky_output(input, result.assigned)
+}
+
+/// Java's `CooperativeStickyAssignor`: the sticky assignment, minus every partition it moves from one
+/// member to another. Those stay unassigned this round; the member that owned them gives them up and
+/// rejoins, and the next round assigns them.
+pub fn cooperative_sticky_assign(members: [MemberSubscription], counts: [TopicPartitionCount]) -> Vec<MemberAssignment> {
+    let input = sticky_input(members, counts)
+    let result = sticky_run(input)
+    let moving = if input.equal { result.transferring.clone() } else { transferring_ownership(input.members, result.assigned) }
+    let held: Vec<Vec<TopicPartition>> = []
+    for a in result.assigned {
+        let kept = a.clone()
+        kept.retain { tp => !moving.contains(tp) }
+        held.push(kept)
+    }
+    sticky_output(input, held)
+}
+
+/// Java's `computePartitionsTransferringOwnership`: partitions a member is given that it didn't own
+/// and that some member owned and isn't given back.
+priv fn transferring_ownership(members: [MemberSubscription], assigned: [Vec<TopicPartition>]) -> Vec<TopicPartition> {
+    let added: Vec<TopicPartition> = []
+    let revoked: Vec<TopicPartition> = []
+    for i in 0..members.len() {
+        let owned = flatten_partitions(members[i].owned)
+        for tp in assigned[i] {
+            if !owned.contains(tp) {
+                added.push(tp.clone())
+            }
+        }
+        for tp in owned {
+            if !assigned[i].contains(tp) {
+                revoked.push(tp.clone())
+            }
+        }
+    }
+    added.retain { tp => revoked.contains(tp) }
+    added
+}
+
+priv fn sticky_output(input: StickyInput, assigned: [Vec<TopicPartition>]) -> Vec<MemberAssignment> {
+    let out: Vec<MemberAssignment> = []
+    for i in 0..input.members.len() {
+        out.push(MemberAssignment { member_id: input.members[i].member_id.clone(), partitions: group_partitions(assigned[i]) })
+    }
+    out
+}
+
+priv fn sticky_run(input: StickyInput) -> StickyResult {
+    if input.members.is_empty() {
+        return StickyResult { assigned: [], transferring: [] }
+    }
+    if input.equal { constrained_assign(input) } else { general_assign(input) }
+}
+
+/// Java's `allSubscriptionsEqual`: sorts the members, keeps the claims on partitions that exist, and
+/// settles partitions claimed twice: the newer generation wins, and two claims of one generation cancel.
+priv fn sticky_input(members: [MemberSubscription], counts: [TopicPartitionCount]) -> StickyInput {
+    let sorted = members.to_vec()
+    sorted.sort_by { a, b => a.member_id.cmp(b.member_id) }
+    let topics = subscribed_topics(sorted, counts)
+    let live: Vec<TopicPartitionCount> = []
+    for t in topics {
+        live.push(TopicPartitionCount { topic: t.clone(), partitions: count_of(counts, t) })
+    }
+    let equal = for m in sorted {
+        if !same_topics(m.topics, sorted[0].topics) {
+            break false
+        }
+    } else { true }
+    let owned: Vec<Vec<TopicPartition>> = []
+    for _ in sorted {
+        owned.push([])
+    }
+    let contested: Vec<TopicPartition> = []
+    let owner: Map<TopicPartition, u64> = Map.new()
+    let max_generation: i32 = -1
+    for c in 0..sorted.len() {
+        let generation = sorted[c].generation
+        if generation > max_generation {
+            max_generation = generation
+        }
+        for tp in flatten_partitions(sorted[c].owned) {
+            if tp.partition < 0 || tp.partition.to_u64() >= count_of(live, tp.topic).to_u64() {
+                continue
+            }
+            match owner.lookup(tp) {
+                .None => {
+                    owned[c].push(tp.clone())
+                    owner.insert(tp.clone(), c)
+                }
+                .Some(other) => {
+                    let theirs = sorted[other].generation
+                    if generation == theirs {
+                        if !contested.contains(tp) {
+                            contested.push(tp.clone())
+                        }
+                        owned[other] = without_partition(owned[other], tp)
+                        let _ = owner.replace(tp.clone(), c)
+                    } else if generation > theirs {
+                        owned[c].push(tp.clone())
+                        owned[other] = without_partition(owned[other], tp)
+                        let _ = owner.replace(tp.clone(), c)
+                    }
+                }
+            }
+        }
+    }
+    StickyInput { members: sorted, counts: live, owned, contested, max_generation, equal }
+}
+
+priv fn same_topics(a: Vec<str>, b: Vec<str>) -> bool {
+    for t in a {
+        if !b.contains(t) {
+            return false
+        }
+    }
+    for t in b {
+        if !a.contains(t) {
+            return false
+        }
+    }
+    true
+}
+
+/// Every partition of `counts`' topics, in the order of `topics`.
+priv fn all_partitions(topics: [str], counts: [TopicPartitionCount]) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for t in topics {
+        for p in 0..count_of(counts, t) {
+            out.push(TopicPartition { topic: t.clone(), partition: p.to_i32() })
+        }
+    }
+    out
+}
+
+/// By partition, then topic: the order Java keeps owned partitions in when it trims them to a quota.
+priv fn partition_first(a: TopicPartition, b: TopicPartition) -> Ordering {
+    let by_partition = a.partition.cmp(b.partition)
+    if by_partition != .Equal {
+        return by_partition
+    }
+    a.topic.cmp(b.topic)
+}
+
+/// The members still taking partitions in the constrained assignment, and how many are at the higher
+/// quota.
+priv struct Quotas {
+    min: u64
+    max: u64
+    expected_over: u64
+    over: u64 = 0
+    /// Below the lower quota, in member id order.
+    under: Vec<u64> = []
+    /// At the lower quota, may take one more while fewer than `expected_over` are over it.
+    exact: Vec<u64> = []
+}
+
+/// Java's `ConstrainedAssignmentBuilder` (every member subscribes to the same topics): each member
+/// keeps its owned partitions up to its quota, then the rest go round robin to members below the
+/// lower quota, and one each to members at it until enough have the higher one.
+priv fn constrained_assign(input: StickyInput) -> StickyResult {
+    let n = input.members.len()
+    let total: u64 = 0
+    for c in input.counts {
+        total += c.partitions.to_u64()
+    }
+    let q = Quotas { min: total / n, max: (total + n - 1) / n, expected_over: total % n }
+    let assigned: Vec<Vec<TopicPartition>> = []
+    let maybe_revoked: Map<TopicPartition, u64> = Map.new()
+    let taken: Vec<TopicPartition> = []
+    for c in 0..n {
+        let owned = input.owned[c].clone()
+        owned.retain { tp => !input.contested.contains(tp) }
+        owned.sort_by { a, b => partition_first(a, b) }
+        let len = owned.len()
+        let keep = if len < q.min {
+            q.under.push(c)
+            len
+        } else if len >= q.max && q.over < q.expected_over {
+            q.over += 1
+            if q.over == q.expected_over {
+                q.exact.clear()
+            }
+            q.max
+        } else {
+            if q.over < q.expected_over {
+                q.exact.push(c)
+            }
+            q.min
+        }
+        let mine: Vec<TopicPartition> = []
+        for i in 0..len {
+            if i < keep {
+                mine.push(owned[i].clone())
+                taken.push(owned[i].clone())
+            } else {
+                maybe_revoked.insert(owned[i].clone(), c)
+            }
+        }
+        assigned.push(mine)
+    }
+    let topics = subscribed_topics(input.members, input.counts)
+    let unassigned = all_partitions(topics, input.counts)
+    unassigned.retain { tp => !taken.contains(tp) }
+    let transferring: Vec<TopicPartition> = []
+    // Java's assignRoundRobin: an iterator over `under` that starts again at its head when it runs out.
+    let next: u64 = 0
+    for tp in unassigned {
+        let consumer = if next < q.under.len() {
+            next += 1
+            q.under[next - 1]
+        } else if q.under.is_empty() {
+            if q.exact.is_empty() {
+                break
+            }
+            let first = q.exact[0]
+            q.exact.retain { x => x != first }
+            first
+        } else {
+            next = 1
+            q.under[0]
+        }
+        assigned[consumer].push(tp.clone())
+        let moving = match maybe_revoked.lookup(tp) {
+            .Some(from) => from != consumer
+            .None => false
+        }
+        if moving || input.contested.contains(tp) {
+            transferring.push(tp.clone())
+        }
+        let count = assigned[consumer].len()
+        if count == q.min {
+            if next > 0 && next <= q.under.len() && q.under[next - 1] == consumer {
+                q.under.retain { x => x != consumer }
+                next -= 1
+            }
+            q.exact.push(consumer)
+        } else if count == q.max {
+            q.over += 1
+        }
+    }
+    StickyResult { assigned, transferring }
+}
+
+/// Where the general assignment stands: who holds what, and which members and partitions take part in
+/// balancing.
+priv struct General {
+    members: Vec<MemberSubscription>
+    counts: Vec<TopicPartitionCount>
+    /// Per topic (in `counts` order): the members subscribed to it.
+    subscribers: Vec<Vec<u64>>
+    assigned: Vec<Vec<TopicPartition>>
+    owner: Map<TopicPartition, u64>
+    /// Members set aside from balancing: they hold every partition of their topics, and nobody else
+    /// subscribes to those.
+    fixed: Vec<bool>
+    /// Each partition's owner in an older generation, and that generation.
+    previous: Map<TopicPartition, (u64, i32)>
+    /// Moves made while balancing: a partition, where it came from, and where it went.
+    moves: Vec<(TopicPartition, u64, u64)> = []
+}
+
+/// The index of `topic` in `counts`.
+priv fn topic_index(counts: [TopicPartitionCount], topic: str) -> Option<u64> {
+    for i in 0..counts.len() {
+        if counts[i].topic == topic {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn General.subscribers_of(g: General, topic: str) -> Vec<u64> {
+    match topic_index(g.counts, topic) {
+        .Some(i) => g.subscribers[i].clone()
+        .None => []
+    }
+}
+
+priv fn General.size(g: General, c: u64) -> u64 {
+    g.assigned[c].len()
+}
+
+/// The members taking part in balancing, by how many partitions they hold, then member id (Java's
+/// `sortedCurrentSubscriptions`).
+priv fn General.by_load(g: General) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..g.members.len() {
+        if !g.fixed[c] {
+            out.push(c)
+        }
+    }
+    out.sort_by { a, b =>
+        let by_size = g.assigned[a].len().cmp(g.assigned[b].len())
+        if by_size != .Equal { by_size } else { g.members[a].member_id.cmp(g.members[b].member_id) }
+    }
+    out
+}
+
+/// How many partitions `c` could hold at most: every partition of its topics.
+priv fn General.capacity(g: General, c: u64) -> u64 {
+    let n: u64 = 0
+    for t in g.members[c].topics {
+        n += count_of(g.counts, t).to_u64()
+    }
+    n
+}
+
+priv fn General.subscribes(g: General, c: u64, topic: str) -> bool {
+    g.members[c].topics.contains(topic) && topic_index(g.counts, topic).is_some()
+}
+
+/// Java's `isBalanced`: no member could take a partition from one that holds two more than it.
+priv fn General.is_balanced(g: General) -> bool {
+    let order = g.by_load()
+    if order.is_empty() {
+        return true
+    }
+    let min = g.size(order[0])
+    let max = g.size(order[order.len() - 1])
+    if min + 1 >= max {
+        return true
+    }
+    for c in order {
+        let count = g.size(c)
+        if count == g.capacity(c) {
+            continue
+        }
+        for t in g.members[c].topics {
+            for p in 0..count_of(g.counts, t) {
+                let tp = TopicPartition { topic: t.clone(), partition: p.to_i32() }
+                if g.assigned[c].contains(tp) {
+                    continue
+                }
+                if g.owner.lookup(tp) is .Some(other) && !g.fixed[other] && count + 1 < g.size(other) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Java's `getBalanceScore`: the sum of the differences in load between every two members.
+priv fn General.score(g: General) -> u64 {
+    let order = g.by_load()
+    let score: u64 = 0
+    for i in 0..order.len() {
+        for j in (i + 1)..order.len() {
+            let a = g.size(order[i])
+            let b = g.size(order[j])
+            score += if a > b { a - b } else { b - a }
+        }
+    }
+    score
+}
+
+/// Moves `tp` from its owner to `to`, recording the move (Java's `processPartitionMovement`).
+priv fn General.move_to(mut g: General, tp: TopicPartition, to: u64) {
+    let .Some(from) = g.owner.lookup(tp) else { return }
+    g.assigned[from] = without_partition(g.assigned[from], tp)
+    g.assigned[to].push(tp.clone())
+    let _ = g.owner.replace(tp.clone(), to)
+    // A partition moved again keeps its first source; one moved back home has no move left.
+    let earlier = for m in g.moves {
+        if m.0 == tp {
+            break Option<u64>.Some(m.1)
+        }
+    } else { .None }
+    g.moves.retain { m => m.0 != tp }
+    let source = earlier ?? from
+    if source != to {
+        g.moves.push((tp.clone(), source, to))
+    }
+}
+
+/// Java's `getTheActualPartitionToBeMoved`: rather than move `tp` from `from` to `to` while another
+/// partition of its topic already moved from `to` towards `from`, move that one back.
+priv fn General.actual_partition(g: General, tp: TopicPartition, from: u64, to: u64) -> TopicPartition {
+    let source = for m in g.moves {
+        if m.0 == tp {
+            break m.1
+        }
+    } else { from }
+    let back: Vec<TopicPartition> = []
+    for m in g.moves {
+        if m.0.topic == tp.topic && m.1 == to && m.2 == source {
+            back.push(m.0.clone())
+        }
+    }
+    if back.is_empty() {
+        return tp.clone()
+    }
+    back.sort_by { a, b => tp_order(a, b) }
+    back[0].clone()
+}
+
+priv fn General.reassign(mut g: General, tp: TopicPartition, to: u64) {
+    let .Some(from) = g.owner.lookup(tp) else { return }
+    let actual = g.actual_partition(tp, from, to)
+    g.move_to(actual, to)
+}
+
+/// The least loaded member taking part in balancing that subscribes to `topic`.
+priv fn General.least_loaded(g: General, topic: str) -> Option<u64> {
+    for c in g.by_load() {
+        if g.subscribes(c, topic) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Java's `performReassignments`: while unbalanced, moves partitions of `candidates` to their previous
+/// owner or to the least loaded member that can take them. Returns whether anything moved.
+priv fn General.perform(mut g: General, candidates: [TopicPartition]) -> bool {
+    let moved = false
+    let passes: u64 = 0
+    loop {
+        let modified = false
+        passes += 1
+        for tp in candidates {
+            if g.is_balanced() {
+                break
+            }
+            let .Some(c) = g.owner.lookup(tp) else { continue }
+            if g.fixed[c] {
+                continue
+            }
+            if g.previous.lookup(tp) is .Some((prev, _)) && !g.fixed[prev] && g.subscribes(prev, tp.topic) && g.size(c) > g.size(prev) + 1 {
+                g.reassign(tp, prev)
+                moved = true
+                modified = true
+                continue
+            }
+            let lighter = for other in g.subscribers_of(tp.topic) {
+                if !g.fixed[other] && g.size(c) > g.size(other) + 1 {
+                    break true
+                }
+            } else { false }
+            if lighter {
+                if g.least_loaded(tp.topic) is .Some(to) {
+                    g.reassign(tp, to)
+                    moved = true
+                    modified = true
+                }
+            }
+        }
+        // Each pass that moves something improves the balance; the cap only guards against a cycle.
+        if !modified || passes > 1000 {
+            break
+        }
+    }
+    moved
+}
+
+/// Java's `GeneralAssignmentBuilder` (members subscribe to different topics): keep what each member
+/// owns of its topics, give the rest to the least loaded subscribers, then move partitions until no
+/// member could take one from a member with two more, undoing that if it didn't improve the balance.
+priv fn general_assign(input: StickyInput) -> StickyResult {
+    let n = input.members.len()
+    let subscribers: Vec<Vec<u64>> = []
+    for t in input.counts {
+        let subs: Vec<u64> = []
+        for c in 0..n {
+            if input.members[c].topics.contains(t.topic) {
+                subs.push(c)
+            }
+        }
+        subscribers.push(subs)
+    }
+    // Java's prepopulateCurrentAssignments: claims older than the newest generation remember an owner.
+    let previous: Map<TopicPartition, (u64, i32)> = Map.new()
+    for c in 0..n {
+        let generation = input.members[c].generation
+        if generation >= input.max_generation {
+            continue
+        }
+        for tp in flatten_partitions(input.members[c].owned) {
+            let newer = match previous.lookup(tp) {
+                .Some((_, seen)) => generation > seen
+                .None => true
+            }
+            if newer {
+                let _ = previous.replace(tp.clone(), (c, generation))
+            }
+        }
+    }
+    let assigned: Vec<Vec<TopicPartition>> = []
+    let owner: Map<TopicPartition, u64> = Map.new()
+    let revocation_required = false
+    for c in 0..n {
+        let mine: Vec<TopicPartition> = []
+        for tp in input.owned[c] {
+            if input.members[c].topics.contains(tp.topic) {
+                mine.push(tp.clone())
+                owner.insert(tp.clone(), c)
+            } else {
+                revocation_required = true
+            }
+        }
+        assigned.push(mine)
+    }
+    let fixed: Vec<bool> = []
+    for _ in 0..n {
+        fixed.push(false)
+    }
+    let g = General { members: input.members.clone(), counts: input.counts.clone(), subscribers, assigned, owner, fixed, previous }
+    // Topics by how many members subscribe to them, then name.
+    let topics: Vec<str> = []
+    for t in input.counts {
+        topics.push(t.topic.clone())
+    }
+    topics.sort_by { a, b =>
+        let by_subs = g.subscribers_of(a).len().cmp(g.subscribers_of(b).len())
+        if by_subs != .Equal { by_subs } else { a.cmp(b) }
+    }
+    let sorted_all = all_partitions(topics, input.counts)
+    let unassigned = sorted_all.clone()
+    unassigned.retain { tp => !g.owner.contains(tp) }
+    let busiest = g.by_load()
+    let initializing = g.size(busiest[busiest.len() - 1]) == 0
+    for tp in unassigned {
+        if g.least_loaded(tp.topic) is .Some(c) {
+            g.assigned[c].push(tp.clone())
+            g.owner.insert(tp.clone(), c)
+        }
+    }
+    // Partitions of topics with fewer than two subscribers can't move.
+    let movable_all = sorted_all.clone()
+    movable_all.retain { tp => g.subscribers_of(tp.topic).len() >= 2 }
+    let movable_unassigned = unassigned.clone()
+    movable_unassigned.retain { tp => g.subscribers_of(tp.topic).len() >= 2 }
+    for c in 0..n {
+        let full = g.size(c) >= g.capacity(c)
+        let shared = for tp in g.assigned[c] {
+            if g.subscribers_of(tp.topic).len() >= 2 {
+                break true
+            }
+        } else { false }
+        if full && !shared {
+            g.fixed[c] = true
+        }
+    }
+    let before = g.assigned.clone()
+    let before_score = g.score()
+    if !revocation_required {
+        let _ = g.perform(movable_unassigned)
+    }
+    let moved = g.perform(movable_all)
+    if !initializing && moved && g.score() >= before_score {
+        g.assigned = before
+    }
+    StickyResult { assigned: g.assigned.clone(), transferring: [] }
+}
+
+/// `v` without `tp`.
+priv fn without_partition(v: [TopicPartition], tp: TopicPartition) -> Vec<TopicPartition> {
+    let out: Vec<TopicPartition> = []
+    for x in v {
+        if x != tp {
+            out.push(x.clone())
+        }
+    }
+    out
+}
