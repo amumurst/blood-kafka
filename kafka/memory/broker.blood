@@ -10,7 +10,7 @@
 /// `MemoryControl.add_member` only exist to be assigned partitions. Transactions are coordinated
 /// like on a real broker (epochs and fencing, commit and abort markers, offsets that commit with the
 /// transaction, read_committed fetches up to the last stable offset), but sequence numbers aren't
-/// checked.
+/// checked. CreateTopics and DeleteTopics are answered as a one-broker cluster would.
 namespace kafka
 
 /// The memory broker's node id, host and port.
@@ -25,7 +25,7 @@ pub service MemoryControl {
     fn drop_next(api_key: i16);
     /// The next request for `api_key` is answered with `error_code` (for every topic or partition in
     /// it). Supported for Metadata, FindCoordinator, JoinGroup, SyncGroup, Heartbeat, OffsetCommit,
-    /// OffsetFetch, ListOffsets, Fetch, Produce and the transaction APIs.
+    /// OffsetFetch, ListOffsets, Fetch, Produce, CreateTopics, DeleteTopics and the transaction APIs.
     fn error_next(api_key: i16, error_code: i16);
     /// A member that only exists to be assigned partitions. Starts a rebalance.
     fn add_member(group_id: str, member_id: str, topics: Vec<str>);
@@ -116,6 +116,7 @@ fn MemTxn.is_open(t: MemTxn) -> bool {
 
 struct MemTopic {
     name: str
+    id: [u8; 16]
     partitions: Vec<MemPartition>
 }
 
@@ -160,6 +161,7 @@ struct MemState {
     next_link: u64 = 1
     next_member: u64 = 1
     next_producer_id: i64 = 1000
+    next_topic: u64 = 1
     /// Links the broker closed; their requests fail.
     closed: Vec<u64> = []
 }
@@ -228,7 +230,9 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Net, std.sys.Po
     }
 
     fn create_topic(name: str, partitions: i32) {
-        state.with_mutex { s => s.create_topic(name, partitions) }
+        state.with_mutex { s =>
+            let _ = s.create_topic(name, partitions)
+        }
     }
 
     fn drop_next(api_key: i16) {
@@ -327,17 +331,139 @@ fn committed_in_group(g: MemGroup, topic: str, partition: i32) -> i64 {
     -1
 }
 
-fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) {
+/// Creates a topic unless one of that name exists. Returns its id.
+fn MemState.create_topic(mut s: MemState, name: str, partitions: i32) -> [u8; 16] {
     for t in s.topics {
         if t.name == name {
-            return
+            return t.id
         }
     }
     let parts: Vec<MemPartition> = []
     for _ in 0..partitions {
         parts.push(MemPartition {})
     }
-    s.topics.push(MemTopic { name: name.clone(), partitions: parts })
+    let id = memory_topic_id(s.next_topic)
+    s.next_topic += 1
+    s.topics.push(MemTopic { name: name.clone(), id, partitions: parts })
+    id
+}
+
+/// A topic id that is never all zeros (the null id): a fixed first byte, then the topic's number.
+fn memory_topic_id(n: u64) -> [u8; 16] {
+    let id: [u8; 16] = [0; 16]
+    id[0] = 0xb1
+    for i in 0..8u64 {
+        id[15 - i] = ((n >> (8 * i)) & 0xff).to_u8()
+    }
+    id
+}
+
+/// CreateTopics as a single-broker cluster answers it: -1 takes the defaults (one partition, one
+/// replica), more replicas than brokers is refused, and `validate_only` checks without creating.
+fn MemState.create_topics(mut s: MemState, req: kafka.protocol.CreateTopicsRequest, err: i16) -> Vec<kafka.protocol.CreatedTopic> {
+    let out: Vec<kafka.protocol.CreatedTopic> = []
+    for t in req.topics {
+        let refused = if err != kafka.protocol.NONE { MemRefusal { code: err, message: .None } } else { s.refuse_topic(req.topics, t) }
+        if refused.code != kafka.protocol.NONE {
+            out.push(kafka.protocol.CreatedTopic { name: t.name.clone(), topic_id: [0; 16], error_code: refused.code, error_message: refused.message, partitions: -1, replication_factor: -1 })
+            continue
+        }
+        let partitions = if t.partitions == -1 { 1 } else { t.partitions }
+        let id: [u8; 16] = if req.validate_only { [0; 16] } else { s.create_topic(t.name, partitions) }
+        out.push(kafka.protocol.CreatedTopic { name: t.name.clone(), topic_id: id, error_code: kafka.protocol.NONE, error_message: .None, partitions, replication_factor: 1 })
+    }
+    out
+}
+
+/// Why a topic can't be created: an error code (`NONE` if it can) and the broker's message.
+struct MemRefusal {
+    code: i16
+    message: Option<str>
+}
+
+/// Checks `t`, one of `all`, in the order a KRaft controller does.
+fn MemState.refuse_topic(s: MemState, all: [kafka.protocol.CreatableTopic], t: kafka.protocol.CreatableTopic) -> MemRefusal {
+    if !valid_topic_name(t.name) {
+        return MemRefusal { code: kafka.protocol.INVALID_TOPIC_EXCEPTION, message: .Some("Topic name '${t.name}' is illegal: it must be 1 to 249 of ASCII alphanumerics, '.', '_' and '-', and not '.' or '..'.") }
+    }
+    let named: u64 = 0
+    for x in all {
+        if x.name == t.name {
+            named += 1
+        }
+    }
+    if named > 1 {
+        return MemRefusal { code: kafka.protocol.INVALID_REQUEST, message: .Some("Duplicate topic name.") }
+    }
+    if s.topic_view(t.name).is_some() {
+        return MemRefusal { code: kafka.protocol.TOPIC_ALREADY_EXISTS, message: .Some("Topic '${t.name}' already exists.") }
+    }
+    if t.partitions == 0 || t.partitions < -1 {
+        return MemRefusal { code: kafka.protocol.INVALID_PARTITIONS, message: .Some("Number of partitions was set to an invalid non-positive value.") }
+    }
+    if t.replication_factor == 0 || t.replication_factor < -1 {
+        return MemRefusal { code: kafka.protocol.INVALID_REPLICATION_FACTOR, message: .Some("Replication factor must be larger than 0, or -1 to use the default value.") }
+    }
+    if t.replication_factor > 1 {
+        let rf = t.replication_factor
+        return MemRefusal { code: kafka.protocol.INVALID_REPLICATION_FACTOR, message: .Some("Unable to replicate the partition $rf time(s): The target replication factor of $rf cannot be reached because only 1 broker(s) are registered.") }
+    }
+    MemRefusal { code: kafka.protocol.NONE, message: .None }
+}
+
+/// Kafka's rule: 1 to 249 characters of ASCII letters, digits, '.', '_' and '-', but not "." or "..".
+fn valid_topic_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 249 || name == "." || name == ".." {
+        return false
+    }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// DeleteTopics: the topic, its records and the groups' committed offsets for it are gone, and
+/// metadata no longer lists it.
+fn MemState.delete_topics(mut s: MemState, req: kafka.protocol.DeleteTopicsRequest, err: i16) -> Vec<kafka.protocol.DeletedTopic> {
+    let out: Vec<kafka.protocol.DeletedTopic> = []
+    for t in req.topics {
+        let found = for i in 0..s.topics.len() {
+            let mt = s.topics[i]
+            let same = match t.name {
+                .Some(n) => mt.name == n
+                .None => mt.id == t.topic_id
+            }
+            if same {
+                break Option<u64>.Some(i)
+            }
+        } else { .None }
+        let unknown: i16 = if t.name.is_some() { kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION } else { kafka.protocol.UNKNOWN_TOPIC_ID }
+        let code = if err != kafka.protocol.NONE { err } else if found.is_none() { unknown } else { kafka.protocol.NONE }
+        if code != kafka.protocol.NONE {
+            let message = if code == kafka.protocol.UNKNOWN_TOPIC_OR_PARTITION { "This server does not host this topic-partition." } else { kafka.protocol.KafkaError { code }.name() }
+            out.push(kafka.protocol.DeletedTopic { name: t.name.clone(), topic_id: t.topic_id, error_code: code, error_message: .Some(message) })
+            continue
+        }
+        let .Some(i) = found else { continue }
+        let name = s.topics[i].name.clone()
+        let id = s.topics[i].id
+        s.drop_topic(name)
+        out.push(kafka.protocol.DeletedTopic { name: .Some(name), topic_id: id, error_code: kafka.protocol.NONE, error_message: .None })
+    }
+    out
+}
+
+fn MemState.drop_topic(mut s: MemState, name: str) {
+    s.topics.retain { t => t.name != name }
+    let ids: Vec<str> = s.groups.keys_view().to_vec()
+    for id in ids {
+        let g = s.take_group(id)
+        g.committed.retain { o => o.topic != name }
+        s.put_group(g)
+    }
 }
 
 /// Takes the group out of the state (a new, empty one if unknown). Hand it back with `put_group`.
@@ -504,7 +630,15 @@ fn MemState.dispatch(mut s: MemState, link: u64, mut d: kafka.wire.Decoder) -> M
         let code = if err != kafka.protocol.NONE { err } else { s.end_txn_request(req) }
         return .Reply { frame: kafka.protocol.encode_txn_error_response(kafka.protocol.END_TXN, id, code) }
     }
-    // Not implemented here (admin, SASL): close, as for anything unparseable.
+    if key == kafka.protocol.CREATE_TOPICS.key {
+        let req = kafka.protocol.decode_create_topics_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_create_topics_response(id, s.create_topics(req, err)) }
+    }
+    if key == kafka.protocol.DELETE_TOPICS.key {
+        let req = kafka.protocol.decode_delete_topics_request(mut d)?
+        return .Reply { frame: kafka.protocol.encode_delete_topics_response(id, s.delete_topics(req, err)) }
+    }
+    // Not implemented here (SASL, other admin requests): close, as for anything unparseable.
     .Drop
 }
 
@@ -515,6 +649,7 @@ fn api_versions() -> kafka.protocol.ApiVersionsResponse {
         kafka.protocol.JOIN_GROUP, kafka.protocol.HEARTBEAT, kafka.protocol.LEAVE_GROUP, kafka.protocol.SYNC_GROUP,
         kafka.protocol.API_VERSIONS, kafka.protocol.INIT_PRODUCER_ID, kafka.protocol.ADD_PARTITIONS_TO_TXN,
         kafka.protocol.ADD_OFFSETS_TO_TXN, kafka.protocol.END_TXN, kafka.protocol.TXN_OFFSET_COMMIT,
+        kafka.protocol.CREATE_TOPICS, kafka.protocol.DELETE_TOPICS,
     ]
     let apis: Vec<kafka.protocol.ApiVersionRange> = []
     for a in pinned {

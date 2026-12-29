@@ -26,11 +26,29 @@ fn Client.controller_node(mut c: Client) -> i32 needs { Network, std.sys.Random 
 /// Creates topics, failing with the first topic's error. A topic that exists already fails with
 /// `TOPIC_ALREADY_EXISTS` unless `exists_ok`. `timeout_ms` is how long the controller may take.
 pub fn Client.create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, exists_ok: bool = false) needs { Network, std.sys.Random } fails { ClientError } {
+    c.send_create_topics(topics, timeout_ms, .Create { exists_ok })?
+}
+
+/// Checks that `create_topics` would succeed, without creating anything: the controller validates names,
+/// partitions, replication factors and configs, and answers as if it had created them.
+pub fn Client.validate_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64) needs { Network, std.sys.Random } fails { ClientError } {
+    c.send_create_topics(topics, timeout_ms, .Validate)?
+}
+
+/// What a CreateTopics request is for. Validating has no `exists_ok`: an existing topic is the answer.
+@derive(Copy, Eq)
+enum CreateMode {
+    Create { exists_ok: bool }
+    Validate
+}
+
+fn Client.send_create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64, mode: CreateMode) needs { Network, std.sys.Random } fails { ClientError } {
     let creatable: Vec<kafka.protocol.CreatableTopic> = []
     for t in topics {
         creatable.push(kafka.protocol.CreatableTopic { name: t.name.clone(), partitions: t.partitions, replication_factor: t.replication_factor, configs: t.configs.clone() })
     }
-    let request = kafka.protocol.CreateTopicsRequest { topics: creatable, timeout_ms: timeout_ms.to_i32() }
+    let request = kafka.protocol.CreateTopicsRequest { topics: creatable, timeout_ms: timeout_ms.to_i32(), validate_only: mode == .Validate }
+    let exists_ok = mode == .Create { exists_ok: true }
     let attempt: u32 = 0
     loop {
         let node = c.controller_node()?

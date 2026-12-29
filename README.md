@@ -24,7 +24,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   serializers; records that don't decode come back as values, ready for a dead-letter topic (see below).
 - Avro values with a Confluent-compatible schema registry: schemas derived from Blood types, schema evolution on
   read, the same bytes as Confluent's serializers (see below).
-- Admin: create and delete topics.
+- Admin: create, validate and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
 Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: aliases and field
@@ -391,9 +391,16 @@ test "a rebalance during a lease is seen, and the commit still lands" {
 It can also tell you what happened: `committed`, `generation`, `requests`, `transaction_open`. The memory broker
 speaks exactly the API versions this client pins. It covers producing, fetching, offsets, consumer groups and
 transactions (fencing, commit and abort markers, offsets committed with the transaction, read_committed fetches),
-but not admin requests or sequence-number checks. See `kafka/memory/broker_tests.blood`.
+and CreateTopics and DeleteTopics, but not sequence-number checks. See `kafka/memory/broker_tests.blood`.
 
-The transaction scenarios in `kafka/client/txn_it_tests.blood` are functions of a `Client`, run twice: against
+Admin requests get real answers, so `create_topics`, `validate_topics` and `delete_topics` work in tests:
+`TOPIC_ALREADY_EXISTS`, `INVALID_PARTITIONS`, `INVALID_REPLICATION_FACTOR` (it has one broker, so one replica
+at most), `INVALID_TOPIC_EXCEPTION` for bad names, and `-1` for the defaults (one partition, one replica).
+Validating checks the same without creating anything. Deleting drops the records and the groups' committed
+offsets, and metadata no longer lists the topic. See `kafka/client/admin_tests.blood`.
+
+The transaction scenarios in `kafka/client/txn_it_tests.blood`, and the producer, consumer and group scenarios in
+`kafka/client/client_it_tests.blood`, are functions of a `Client`, run twice: against
 the memory broker in the unit run, and against a real broker under `--tag broker`. That keeps the memory broker
 honest. They use `check(ok, what)` rather than `assert`, because a failing `assert` outside a test block skips
 the `defer` that closes the producer. (`std.sys.Net` and `std.sys.Poll` are provided only so
@@ -429,17 +436,16 @@ Without one they fail (naming the missing variable) instead of passing without c
 
 ```sh
 podman run -d --name kafka -p 9092:9092 -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" docker.io/apache/kafka:3.9.0
-for t in it-produce:3 it-offsets:1 it-txn:1; do
-  podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic ${t%:*} --partitions ${t#*:}
-done
+podman exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic it-txn --partitions 1
 scala tools/java-reference/txn-producer.scala -- localhost:9092   # transactions for the read_committed test
 KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker
 ```
 
-The transactional producer tests create their own topic (`it-txn-blood`). To see what a Java read_committed
+The tests create the other topics they use (`it-produce`, `it-offsets`, `it-txn-blood`) with `create_topics`. To see what a Java read_committed
 consumer makes of them: `scala tools/java-reference/read-committed.scala -- it-txn-blood localhost:9092`.
 
-A group shared with a Java consumer (run the Java member first, then the test):
+A group shared with a Java consumer (run the Java member first, then the test; `it-produce` exists once the
+broker tests have run):
 
 ```sh
 scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce 40 &

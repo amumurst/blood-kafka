@@ -1,12 +1,22 @@
 namespace kafka
 
 // Transactional producing against a broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
-// The tests create topic `it-txn-blood` (2 partitions) themselves.
+// The tests create topic `it-txn-blood` (2 partitions) themselves, on the memory broker too.
 
 const TXN_TOPIC: str = "it-txn-blood"
 
 fn txn_client() -> Client needs { std.sys.Env, Network, std.sys.Random } fails { ClientError } {
     let c = it_client()?
+    with_txn_topic(move c)?
+}
+
+fn memory_txn_client() -> Client needs { Network, std.sys.Random } fails { ClientError } {
+    let c = memory_client()?
+    with_txn_topic(move c)?
+}
+
+/// Creates `TXN_TOPIC` unless it exists. Closes the client if that fails.
+fn with_txn_topic(move c: Client) -> Client needs { Network, std.sys.Random } fails { ClientError } {
     let made = try c.create_topics([NewTopic { name: TXN_TOPIC, partitions: 2 }], 10_000, true)
     if made is .Err(e) {
         c.close()
@@ -83,8 +93,7 @@ test "txn broker: committed records become visible together, aborted ones never 
 
 test "memory: committed records become visible together, aborted ones never do" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
+        let c = memory_txn_client()?
         defer c.close()
         scenario_committed_records_become_visible_together_aborted(mut c)?
     }
@@ -132,8 +141,7 @@ test "txn broker: a second producer with the same transactional id fences the fi
 
 test "memory: a second producer with the same transactional id fences the first" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
+        let c = memory_txn_client()?
         defer c.close()
         scenario_a_second_producer_with_the_same(mut c)?
     }
@@ -185,8 +193,7 @@ test "txn broker: offsets sent with a transaction are committed only if it commi
 
 test "memory: offsets sent with a transaction are committed only if it commits" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
+        let c = memory_txn_client()?
         defer c.close()
         scenario_offsets_sent_with_a_transaction_are(mut c)?
     }
@@ -240,8 +247,7 @@ test "txn broker: a Txn of another producer is refused" {
 
 test "memory: a Txn of another producer is refused" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
+        let c = memory_txn_client()?
         defer c.close()
         scenario_a_txn_of_another_producer_is(mut c)?
     }
@@ -274,8 +280,7 @@ test "txn broker: consume, transform, produce: an aborted transaction's input co
 
 test "memory: consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
+        let c = memory_txn_client()?
         defer c.close()
         scenario_consume_transform_produce_an_aborted_transaction(mut c)?
     }

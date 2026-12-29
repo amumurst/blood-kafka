@@ -748,3 +748,93 @@ pub fn decode_txn_offset_commit_request(mut d: kafka.wire.Decoder) -> TxnOffsetC
 pub fn encode_txn_offset_commit_response(correlation_id: i32, results: [PartitionError]) -> Vec<u8> {
     encode_partition_errors(TXN_OFFSET_COMMIT, correlation_id, results)
 }
+
+// ---------------------------------------------------------------- Admin
+
+pub fn decode_create_topics_request(mut d: kafka.wire.Decoder) -> CreateTopicsRequest fails { kafka.wire.WireError } {
+    let topics: Vec<CreatableTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let name = d.compact_string()?
+        let partitions = d.i32()?
+        let replication_factor = d.i16()?
+        // Manual replica assignments aren't modelled: a single broker has nowhere else to put them.
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let _partition = d.i32()?
+            for _ in 0..(d.compact_array_len()? ?? 0) {
+                let _broker = d.i32()?
+            }
+            d.skip_tagged_fields()?
+        }
+        let configs: Vec<TopicConfig> = []
+        for _ in 0..(d.compact_array_len()? ?? 0) {
+            let config_name = d.compact_string()?
+            let value = d.compact_nullable_string()?
+            d.skip_tagged_fields()?
+            configs.push(TopicConfig { name: config_name, value })
+        }
+        d.skip_tagged_fields()?
+        topics.push(CreatableTopic { name, partitions, replication_factor, configs })
+    }
+    let timeout_ms = d.i32()?
+    let validate_only = d.bool()?
+    d.skip_tagged_fields()?
+    CreateTopicsRequest { topics, timeout_ms, validate_only }
+}
+
+pub fn encode_create_topics_response(correlation_id: i32, topics: [CreatedTopic]) -> Vec<u8> {
+    let e = begin_response(CREATE_TOPICS, correlation_id)
+    e.i32(0)
+    e.compact_array_len(topics.len())
+    for t in topics {
+        e.compact_string(t.name)
+        e.uuid(t.topic_id)
+        e.i16(t.error_code)
+        e.compact_nullable_string(t.error_message)
+        e.i32(t.partitions)
+        e.i16(t.replication_factor)
+        // No configs reported back.
+        e.compact_array_len(0)
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}
+
+/// A topic to delete: by name, or by id when the name is null.
+pub struct DeletableTopic {
+    pub name: Option<str>
+    pub topic_id: [u8; 16]
+}
+
+pub struct DeleteTopicsRequest {
+    pub topics: Vec<DeletableTopic>
+    pub timeout_ms: i32
+}
+
+pub fn decode_delete_topics_request(mut d: kafka.wire.Decoder) -> DeleteTopicsRequest fails { kafka.wire.WireError } {
+    let topics: Vec<DeletableTopic> = []
+    for _ in 0..(d.compact_array_len()? ?? 0) {
+        let name = d.compact_nullable_string()?
+        let topic_id = d.uuid()?
+        d.skip_tagged_fields()?
+        topics.push(DeletableTopic { name, topic_id })
+    }
+    let timeout_ms = d.i32()?
+    d.skip_tagged_fields()?
+    DeleteTopicsRequest { topics, timeout_ms }
+}
+
+pub fn encode_delete_topics_response(correlation_id: i32, topics: [DeletedTopic]) -> Vec<u8> {
+    let e = begin_response(DELETE_TOPICS, correlation_id)
+    e.i32(0)
+    e.compact_array_len(topics.len())
+    for t in topics {
+        e.compact_nullable_string(t.name)
+        e.uuid(t.topic_id)
+        e.i16(t.error_code)
+        e.compact_nullable_string(t.error_message)
+        e.no_tagged_fields()
+    }
+    e.no_tagged_fields()
+    finish_response(move e)
+}

@@ -538,3 +538,51 @@ test "server: TxnOffsetCommit round trip" {
     assert rd.is_empty()
     assert back.len() == 1 && back[0].partition == 1
 }
+
+test "server: CreateTopics round trip" {
+    let configs: Vec<TopicConfig> = [TopicConfig { name: "cleanup.policy", value: .Some("compact") }]
+    let req = CreateTopicsRequest { topics: [CreatableTopic { name: "orders", partitions: 3, configs }, CreatableTopic { name: "users" }], timeout_ms: 5000, validate_only: true }
+    let body = frame_body(encode_create_topics_request(13, "app", req))?
+    let d = kafka.wire.Decoder.new(body)
+    assert check_header(decode_request_header(mut d)?, CREATE_TOPICS, 13)
+    let got = decode_create_topics_request(mut d)?
+    assert d.is_empty()
+    assert got.topics.len() == 2 && got.timeout_ms == 5000 && got.validate_only
+    assert got.topics[0].name == "orders" && got.topics[0].partitions == 3 && got.topics[0].replication_factor == -1
+    assert got.topics[0].configs.len() == 1 && got.topics[0].configs[0].value == .Some("compact")
+    assert got.topics[1].partitions == -1 && got.topics[1].configs.is_empty()
+
+    let id: [u8; 16] = [7; 16]
+    let created: Vec<CreatedTopic> = [
+        CreatedTopic { name: "orders", topic_id: id, error_code: NONE, error_message: .None, partitions: 3, replication_factor: 1 },
+        CreatedTopic { name: "users", topic_id: [0; 16], error_code: TOPIC_ALREADY_EXISTS, error_message: .Some("Topic 'users' already exists."), partitions: -1, replication_factor: -1 },
+    ]
+    let rd = kafka.wire.Decoder.new(frame_body(encode_create_topics_response(13, created))?)
+    assert read_response_header(mut rd, CREATE_TOPICS)? == 13
+    let r = decode_create_topics_response(mut rd)?
+    assert rd.is_empty()
+    assert r.len() == 2 && r[0].topic_id[15] == 7 && r[0].partitions == 3 && r[0].replication_factor == 1
+    assert r[1].error_code == TOPIC_ALREADY_EXISTS && r[1].error_message == .Some("Topic 'users' already exists.")
+}
+
+test "server: DeleteTopics round trip" {
+    let names: Vec<str> = ["orders", "users"]
+    let body = frame_body(encode_delete_topics_request(14, "app", names, 3000))?
+    let d = kafka.wire.Decoder.new(body)
+    assert check_header(decode_request_header(mut d)?, DELETE_TOPICS, 14)
+    let got = decode_delete_topics_request(mut d)?
+    assert d.is_empty()
+    assert got.timeout_ms == 3000 && got.topics.len() == 2
+    assert got.topics[1].name == .Some("users") && got.topics[1].topic_id[0] == 0
+
+    let deleted: Vec<DeletedTopic> = [
+        DeletedTopic { name: .Some("orders"), topic_id: [9; 16], error_code: NONE, error_message: .None },
+        DeletedTopic { name: .Some("users"), topic_id: [0; 16], error_code: UNKNOWN_TOPIC_OR_PARTITION, error_message: .Some("This server does not host this topic-partition.") },
+    ]
+    let rd = kafka.wire.Decoder.new(frame_body(encode_delete_topics_response(14, deleted))?)
+    assert read_response_header(mut rd, DELETE_TOPICS)? == 14
+    let r = decode_delete_topics_response(mut rd)?
+    assert rd.is_empty()
+    assert r.len() == 2 && r[0].topic_id[3] == 9 && r[0].error_code == NONE
+    assert r[1].name == .Some("users") && r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+}
