@@ -227,6 +227,8 @@ struct MemGroup {
     members: Vec<MemMember> = []
     rebalancing: bool = false
     committed: Vec<kafka.protocol.CommittedOffset> = []
+    /// Member ids handed out with MEMBER_ID_REQUIRED, waiting for the member to join with them.
+    pending: Vec<str> = []
 }
 
 @derive(Copy)
@@ -854,12 +856,14 @@ fn MemState.answer(mut s: MemState, node: i32, h: kafka.protocol.RequestHeader, 
     if key == kafka.protocol.SYNC_GROUP.key {
         let .Some(v) = h.version<kafka.protocol.SyncGroupApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_sync_group_request(mut d, v)?
+        s.forget_refused(req.group_id, req.member_id, err)
         let code = s.coordinator_error(node, req.group_id, err)
         return .Reply { frame: kafka.protocol.encode_sync_group_response(v, id, s.sync(req, code)) }
     }
     if key == kafka.protocol.HEARTBEAT.key {
         let .Some(v) = h.version<kafka.protocol.HeartbeatApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_heartbeat_request(mut d, v)?
+        s.forget_refused(req.group_id, req.member_id, err)
         let routed = s.coordinator_error(node, req.group_id, err)
         let code = if routed != kafka.protocol.NONE { routed } else { s.membership_error(req.group_id, req.member_id, req.generation_id, true) }
         return .Reply { frame: kafka.protocol.encode_heartbeat_response(v, id, code) }
@@ -1032,6 +1036,13 @@ fn MemState.topic_view(s: MemState, name: str) -> Option<view MemTopic> from { s
 fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: i16) -> kafka.protocol.JoinGroupResponse {
     let fresh_id = "member-${s.next_member}"
     let g = s.take_group(req.group_id)
+    if err == kafka.protocol.MEMBER_ID_REQUIRED && req.member_id == "" {
+        // As a broker from Kafka 2.2 on does: hand out the id and expect the member to join with it.
+        g.pending.push(fresh_id.clone())
+        s.put_group(g)
+        s.next_member += 1
+        return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error_code: err, generation_id: -1, protocol_name: "", leader: "", member_id: fresh_id, members: [] }
+    }
     if err != kafka.protocol.NONE {
         s.put_group(g)
         return kafka.protocol.JoinGroupResponse { throttle_time_ms: 0, error_code: err, generation_id: -1, protocol_name: "", leader: "", member_id: req.member_id.clone(), members: [] }
@@ -1041,7 +1052,9 @@ fn MemState.join(mut s: MemState, req: kafka.protocol.JoinGroupRequest, err: i16
             break true
         }
     } else { false }
-    let member_id = if req.member_id != "" && known { req.member_id.clone() } else { fresh_id }
+    let handed_out = req.member_id != "" && g.pending.contains(req.member_id)
+    g.pending.retain { id => id != req.member_id }
+    let member_id = if req.member_id != "" && (known || handed_out) { req.member_id.clone() } else { fresh_id }
     let metadata: Vec<u8> = if req.protocols.is_empty() { [] } else { req.protocols[0].metadata.clone() }
     let protocol_name = if req.protocols.is_empty() { "" } else { req.protocols[0].name.clone() }
     if known {
@@ -1097,6 +1110,18 @@ fn MemState.sync(mut s: MemState, req: kafka.protocol.SyncGroupRequest, err: i16
     } else { Vec.new() }
     s.put_group(g)
     kafka.protocol.SyncGroupResponse { throttle_time_ms: 0, error_code: kafka.protocol.NONE, protocol_type: req.protocol_type.clone(), protocol_name: req.protocol_name.clone(), assignment: mine }
+}
+
+/// A scripted UNKNOWN_MEMBER_ID or ILLEGAL_GENERATION makes the coordinator forget the member, so the
+/// state matches the answer: the member rejoins as a new one, and the old one isn't left behind to
+/// lead the next generation (a real broker drops it once its session times out).
+fn MemState.forget_refused(mut s: MemState, group_id: str, member_id: str, err: i16) {
+    if err != kafka.protocol.UNKNOWN_MEMBER_ID && err != kafka.protocol.ILLEGAL_GENERATION {
+        return
+    }
+    let g = s.take_group(group_id)
+    g.members.retain { m => m.ghost || m.member_id != member_id }
+    s.put_group(g)
 }
 
 /// The error a member's request gets: unknown member, stale generation, or (for heartbeats) a rebalance.

@@ -356,3 +356,23 @@ test "memory faults: a group member follows its coordinator to another node" {
         assert MemoryControl.committed("g", "t", 0) == 1
     }
 }
+
+test "memory faults: a transactional produce whose reply is lost is written once and committed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "lost-produce" })?
+        defer p.close(mut c)
+        let t = p.begin(mut c)?
+        MemoryControl.drop_reply_next(kafka.protocol.PRODUCE.key)
+        let sent = try p.send(mut c, t, [memory_record(0, "a"), memory_record(0, "b")])
+        let committed = try p.commit(mut c, t)
+        assert sent is .Ok(_)
+        assert committed is .Ok(_)
+        // One record batch and one commit marker.
+        assert MemoryControl.batch_count("t", 0) == 2
+        let want: Vec<str> = ["a", "b"]
+        assert values_in(mut c, "t", kafka.protocol.READ_COMMITTED)? == want
+    }
+}

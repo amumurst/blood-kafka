@@ -1,0 +1,343 @@
+namespace kafka
+
+// Client paths the scenario tests don't reach: error codes on produce, InitProducerId, SyncGroup,
+// Heartbeat and JoinGroup, offset resets, and pausing, resuming and unassigning partitions.
+
+/// The values `cons` returns until a poll comes back empty.
+fn drain_values(mut cons: Consumer, mut c: Client) -> Vec<str> needs { Network, std.sys.Random } fails { ClientError } {
+    let found: Vec<str> = []
+    loop {
+        let got = cons.poll(mut c)?
+        if got.is_empty() {
+            break
+        }
+        for r in got {
+            found.push(text(r.value))
+        }
+    }
+    found
+}
+
+/// The values of a lease, handed back as done and committed.
+fn lease_values(mut g: GroupConsumer, mut c: Client) -> Vec<str> needs { Network, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let l = g.poll(mut c)?
+    let out: Vec<str> = []
+    for i in 0..l.len() {
+        out.push(text(l.records[i].value))
+    }
+    let _ = g.commit(mut c, l.done())?
+    out
+}
+
+test "paths: a produce refused with NOT_LEADER_OR_FOLLOWER refreshes metadata and is written once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        let lookups = MemoryControl.requests(kafka.protocol.METADATA.key)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        let meta = p.send(mut c, [memory_record(0, "a")])?
+        assert meta[0].offset == 0
+        assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
+        // One metadata request loads the topic, one more follows the refusal.
+        assert MemoryControl.requests(kafka.protocol.METADATA.key) == lookups + 2
+        assert MemoryControl.batch_count("t", 0) == 1
+    }
+}
+
+test "paths: REQUEST_TIMED_OUT on produce is retried, and the idempotent retry keeps its sequence" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.REQUEST_TIMED_OUT)
+        let first = p.send(mut c, [memory_record(0, "a")])?
+        // A later send carries on from the retried batch's sequence: a gap would be refused.
+        let second = p.send(mut c, [memory_record(0, "b")])?
+        assert first[0].offset == 0
+        assert second[0].offset == 1
+        assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 3
+        assert MemoryControl.batch_count("t", 0) == 2
+    }
+}
+
+test "paths: DUPLICATE_SEQUENCE_NUMBER on produce counts as written, with the offset unknown" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.DUPLICATE_SEQUENCE_NUMBER)
+        let meta = p.send(mut c, [memory_record(0, "a")])?
+        assert meta[0].offset == -1
+        assert meta[0].partition == 0
+        assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 1
+    }
+}
+
+test "paths: CONCURRENT_TRANSACTIONS on InitProducerId is retried until the coordinator is ready" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let init = kafka.protocol.INIT_PRODUCER_ID.key
+        MemoryControl.error_next(init, kafka.protocol.CONCURRENT_TRANSACTIONS)
+        MemoryControl.error_next(init, kafka.protocol.CONCURRENT_TRANSACTIONS)
+        let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "concurrent" })?
+        defer p.close(mut c)
+        assert MemoryControl.requests(init) == 3
+        assert p.producer_id() >= 0
+        assert p.state() == .Ready
+    }
+}
+
+test "paths: CONCURRENT_TRANSACTIONS on the idempotent InitProducerId is retried too" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let p = Producer.new(ProducerConfig {})
+        MemoryControl.error_next(kafka.protocol.INIT_PRODUCER_ID.key, kafka.protocol.CONCURRENT_TRANSACTIONS)
+        let meta = p.send(mut c, [memory_record(0, "a")])?
+        assert meta[0].offset == 0
+        assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 2
+        assert p.producer_id() >= 0
+    }
+}
+
+test "paths: REBALANCE_IN_PROGRESS on SyncGroup rejoins with the same member id" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.REBALANCE_IN_PROGRESS)
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
+        assert MemoryControl.requests(kafka.protocol.SYNC_GROUP.key) == 2
+        assert g.member_id() == "member-1"
+        assert g.generation_id() == 2
+        assert g.assignment().len() == 2
+    }
+}
+
+test "paths: UNKNOWN_MEMBER_ID on SyncGroup rejoins as a new member" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.UNKNOWN_MEMBER_ID)
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
+        assert g.member_id() == "member-2"
+        assert g.assignment().len() == 2
+    }
+}
+
+test "paths: ILLEGAL_GENERATION on SyncGroup rejoins as a new member" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.ILLEGAL_GENERATION)
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
+        assert g.member_id() == "member-2"
+        assert g.assignment().len() == 2
+    }
+}
+
+test "paths: REBALANCE_IN_PROGRESS on a heartbeat keeps the member id and the next poll rejoins" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.REBALANCE_IN_PROGRESS)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        assert g.tick(mut c)? == .Rebalancing
+        let next = g.poll(mut c)?
+        let kept = next.rebalance is .Some(r) && !r.lost && r.assigned.len() == 2
+        let _ = g.accept(next.release())
+        assert kept
+        assert g.member_id() == "member-1"
+        assert MemoryControl.generation("g") == 2
+    }
+}
+
+test "paths: UNKNOWN_MEMBER_ID on a heartbeat loses the partitions and rejoins as a new member" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.UNKNOWN_MEMBER_ID)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        assert g.tick(mut c)? == .Rebalancing
+        let next = g.poll(mut c)?
+        let lost = next.rebalance is .Some(r) && r.lost && r.revoked.len() == 2
+        let _ = g.accept(next.release())
+        assert lost
+        assert g.member_id() == "member-2"
+    }
+}
+
+test "paths: ILLEGAL_GENERATION on a heartbeat loses the partitions and rejoins as a new member" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.ILLEGAL_GENERATION)
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        assert g.tick(mut c)? == .Rebalancing
+        let next = g.poll(mut c)?
+        let lost = next.rebalance is .Some(r) && r.lost
+        let _ = g.accept(next.release())
+        assert lost
+        assert g.member_id() == "member-2"
+    }
+}
+
+test "paths: MEMBER_ID_REQUIRED hands out a member id and the client joins again with it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, kafka.protocol.MEMBER_ID_REQUIRED)
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
+        assert g.member_id() == "member-1"
+        assert MemoryControl.generation("g") == 1
+    }
+}
+
+test "paths: a position past the end is OFFSET_OUT_OF_RANGE and resets to the earliest offset" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Earliest })
+        cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
+        let reset = cons.poll(mut c)?
+        assert reset.is_empty()
+        assert cons.position("t", 0).is_none()
+        let want: Vec<str> = ["a", "b"]
+        assert drain_values(mut cons, mut c)? == want
+        assert cons.position("t", 0) == .Some(2)
+    }
+}
+
+test "paths: OFFSET_OUT_OF_RANGE with reset Latest skips to the end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Latest })
+        cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
+        // The first poll finds the position out of range, the second resolves the end.
+        assert cons.poll(mut c)?.is_empty()
+        assert cons.poll(mut c)?.is_empty()
+        assert cons.position("t", 0) == .Some(2)
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "c")])?
+        let want: Vec<str> = ["c"]
+        assert drain_values(mut cons, mut c)? == want
+    }
+}
+
+test "paths: OFFSET_OUT_OF_RANGE with reset Fail fails the poll, naming the position" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0, reset: .Fail })
+        cons.assign(mut c, "t", .Some([0]), .Offset { offset: 100 })?
+        let r = try cons.poll(mut c)
+        let refused = r is .Err(ClientError.Broker { error, message: .Some(m), .. }) && error.code == kafka.protocol.OFFSET_OUT_OF_RANGE && m.contains("100")
+        assert refused
+        assert cons.position("t", 0) == .Some(100)
+    }
+}
+
+test "paths: a paused partition keeps its position and isn't fetched until resumed; an unassigned one is gone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "x")])?
+        let cons = Consumer.new(ConsumerConfig { max_wait_ms: 0 })
+        cons.assign(mut c, "t", .None, .Earliest)?
+        cons.pause("t", 1)
+        let only_first: Vec<str> = ["a"]
+        assert drain_values(mut cons, mut c)? == only_first
+        assert cons.position("t", 1) == .Some(0)
+        cons.resume("t", 1)
+        let then_second: Vec<str> = ["x"]
+        assert drain_values(mut cons, mut c)? == then_second
+        cons.unassign("t", 0)
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "b"), memory_record(1, "y")])?
+        let without_first: Vec<str> = ["y"]
+        assert drain_values(mut cons, mut c)? == without_first
+        assert cons.position("t", 0).is_none()
+        assert cons.positions.len() == 1
+    }
+}
+
+test "paths: GroupConsumer.tick heartbeats only when one is due and reports a rebalance" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let c = memory_client()?
+        defer c.close()
+        let fresh = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
+        let before_join = try fresh.tick(mut c)
+        let _ = fresh.close(mut c)
+        assert before_join is .Ok(Membership.Rebalancing)
+
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let beats = MemoryControl.requests(kafka.protocol.HEARTBEAT.key)
+        assert g.tick(mut c)? == .Stable
+        assert MemoryControl.requests(kafka.protocol.HEARTBEAT.key) == beats
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        assert g.tick(mut c)? == .Stable
+        assert MemoryControl.requests(kafka.protocol.HEARTBEAT.key) == beats + 1
+        MemoryControl.rebalance("g")
+        std.sys.Clock.Test.advance(std.time.millis(3_001))
+        assert g.tick(mut c)? == .Rebalancing
+        // Once known, the rebalance is reported without asking again.
+        assert g.tick(mut c)? == .Rebalancing
+        assert MemoryControl.requests(kafka.protocol.HEARTBEAT.key) == beats + 2
+    }
+}
+
+test "paths: GroupConsumer.pause stops a partition and drops what was fetched of it; resume brings it back" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        let c = memory_client()?
+        defer c.close()
+        let g = joined_consumer(mut c, "g")?
+        defer g.close(mut c)
+        let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(1, "x")])?
+        g.pause("t", 0)
+        let first = lease_values(mut g, mut c)?
+        let only_second: Vec<str> = ["x"]
+        assert first == only_second
+        assert lease_values(mut g, mut c)?.is_empty()
+        g.resume("t", 0)
+        let resumed: Vec<str> = ["a"]
+        assert lease_values(mut g, mut c)? == resumed
+        assert MemoryControl.committed("g", "t", 0) == 1
+        assert MemoryControl.committed("g", "t", 1) == 1
+    }
+}
