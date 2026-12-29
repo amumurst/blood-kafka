@@ -184,6 +184,11 @@ pub fn Version.flexible<A: ApiKind>(v: Version<A>) -> bool {
     A.api().is_flexible(v.number)
 }
 
+/// The encoding of a message in this version: compact for flexible versions, classic otherwise.
+pub fn Version.encoding<A: ApiKind>(v: Version<A>) -> kafka.wire.Encoding {
+    if v.flexible() { .Compact } else { .Classic }
+}
+
 /// The response header that comes with this version: v1 for flexible versions, v0 otherwise and for
 /// every ApiVersions response.
 pub fn Version.response_header<A: ApiKind>(v: Version<A>) -> ResponseHeader {
@@ -336,8 +341,7 @@ pub enum ResponseHeader {
 /// Starts a size-prefixed request with header v2 (v1 for a non-flexible version). Write the body,
 /// then call `finish_request`.
 pub fn begin_request<A: ApiKind>(h: Header<A>) -> kafka.wire.Encoder {
-    let flexible = h.version.flexible()
-    let e = kafka.wire.Encoder { out: std.bytes.Bytes.new(), flexible }
+    let e = kafka.wire.Encoder { out: std.bytes.Bytes.new(), encoding: h.version.encoding() }
     e.i32(0)
     e.i16(A.api().key)
     e.i16(h.version.number)
@@ -366,5 +370,5 @@ pub fn read_response_header(mut d: kafka.wire.Decoder, header: ResponseHeader) -
 
 /// Points `d` at a response body of version `v`.
 pub fn reading<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) {
-    d.flexible = v.flexible()
+    d.encoding = v.encoding()
 }

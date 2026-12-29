@@ -65,19 +65,19 @@ test "wire: strings and bytes round-trip in every encoding, nulls included" (see
 
 test "wire: the version-following encodings match the decoder's, classic and flexible" (seed: u64) {
     verify.property(verify.TrialOptions { seed: seed + 300, trials: 400 }) { mut t =>
-        let flexible = t.bool()
+        let encoding = if t.bool() { Encoding.Compact } else { Encoding.Classic }
         let s = t.utf8(30)
         let ns: Option<str> = if t.bool() { .Some(t.ascii(30)) } else { .None }
         let b = t.bytes(30)
         let n = t.uint_span(0, 300)
-        let e = Encoder { out: std.bytes.Bytes.new(), flexible }
+        let e = Encoder { out: std.bytes.Bytes.new(), encoding }
         e.str(s)
         e.opt_str(ns)
         e.blob(b)
         e.count(n)
         e.null_count()
         e.tags()
-        let d = Decoder { r: std.bytes.Reader.new(e.view_of()), flexible }
+        let d = Decoder { r: std.bytes.Reader.new(e.view_of()), encoding }
         let ok = try {
             let same = d.str()? == s && d.opt_str()? == ns && d.blob()? == b && d.count()? == .Some(n) && d.count()?.is_none()
             d.tags()?

@@ -44,7 +44,7 @@ pub fn RequestHeader.version<A: ApiKind>(h: RequestHeader, offered: [ApiVersionR
 /// Starts a size-prefixed response: header v1 for a flexible version, v0 for ApiVersions and
 /// non-flexible ones. Write the body in `v`, then call `finish_response`.
 pub fn begin_response<A: ApiKind>(v: Version<A>, correlation_id: i32) -> kafka.wire.Encoder {
-    let e = kafka.wire.Encoder { out: std.bytes.Bytes.new(), flexible: v.flexible() }
+    let e = kafka.wire.Encoder { out: std.bytes.Bytes.new(), encoding: v.encoding() }
     e.i32(0)
     e.i32(correlation_id)
     if v.response_header() == .V1 {
@@ -62,7 +62,7 @@ pub fn finish_response(move e: kafka.wire.Encoder) -> Vec<u8> {
 
 /// Points `d` at a request body of version `v`.
 fn serving<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) {
-    d.flexible = v.flexible()
+    d.encoding = v.encoding()
 }
 
 // ---------------------------------------------------------------- ApiVersions

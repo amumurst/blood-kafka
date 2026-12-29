@@ -89,13 +89,22 @@ fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + timeout_ms * 1_000_000
 }
 
-/// Waits until the socket is readable (or also writable, with `write`). False at the deadline.
-fn wait_ready(mut poll: std.sys.Poller, fd: i32, write: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// Waiting for the socket to become readable.
+const READ: std.sys.Interest = std.sys.Interest.of(.Readable)
+/// Waiting for the socket to become readable or writable.
+const READ_WRITE: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+
+/// What a TLS stream waits for: writable too when it has records to send.
+fn tls_interest(wants_write: bool) -> std.sys.Interest {
+    if wants_write { READ_WRITE } else { READ }
+}
+
+/// Waits until the socket is ready for `interest`. False at the deadline.
+fn wait_ready(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     if now >= deadline_ns {
         return false
     }
-    let interest = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
     std.sys.Poll.modify(mut poll, fd, SOCKET, interest)?
     let events: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut poll, mut events, .Some(deadline_ns - now))?
@@ -137,7 +146,7 @@ fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { ConnectionError } 
 fn prepare_socket(fd: std.os.Fd, raw_fd: i32) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let poll = std.sys.Poll.open()?
-    let registered = try std.sys.Poll.register(mut poll, raw_fd, SOCKET, std.sys.Interest.of(.Readable))
+    let registered = try std.sys.Poll.register(mut poll, raw_fd, SOCKET, READ)
     if registered is .Err(e) {
         std.sys.Poll.close(mut poll) ?? ()
         fail e
@@ -209,7 +218,7 @@ fn tls_handshake(mut poll: std.sys.Poller, raw_fd: i32, move fd: std.os.Fd, host
         match drive {
             tls.io.Drive.Open { stream } => break stream
             tls.io.Drive.Waiting { hs: next } => {
-                let ready = try wait_ready(mut poll, raw_fd, next.wants_write(), deadline)
+                let ready = try wait_ready(mut poll, raw_fd, tls_interest(next.wants_write()), deadline)
                 match ready {
                     .Ok(true) => continue(next)
                     .Ok(false) => {
@@ -276,7 +285,7 @@ fn drain_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, deadli
         match wire.drain() {
             .Ok(true) => return wire
             .Ok(false) => {
-                let ready = try wait_ready(mut poll, fd, true, deadline)
+                let ready = try wait_ready(mut poll, fd, READ_WRITE, deadline)
                 if ready is .Ok(true) {
                     continue
                 }
@@ -299,7 +308,7 @@ fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, fram
         let (s, flow) = current.write(frame)
         match flow {
             tls.io.Flow.Moved { .. } => break s
-            tls.io.Flow.Blocked => continue(wait_tls(mut poll, fd, move s, true, deadline, op)?)
+            tls.io.Flow.Blocked => continue(wait_tls(mut poll, fd, move s, READ_WRITE, deadline, op)?)
             tls.io.Flow.Ended => {
                 s.close()
                 fail ConnectionError.Closed
@@ -316,7 +325,7 @@ fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, fram
         }
         match current.flush() {
             tls.io.Flush.Done => break current
-            tls.io.Flush.Pending => continue(wait_tls(mut poll, fd, move current, true, deadline, op)?)
+            tls.io.Flush.Pending => continue(wait_tls(mut poll, fd, move current, READ_WRITE, deadline, op)?)
             tls.io.Flush.Failed { error } => {
                 current.close()
                 fail ConnectionError.Tls { reason: "$op: ${std.text.show(error)}" }
@@ -326,8 +335,8 @@ fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, fram
 }
 
 /// Waits for the socket, closing the stream when the deadline passes or polling fails.
-fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, write: bool, deadline: u64, op: str) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
-    let ready = try wait_ready(mut poll, fd, write, deadline)
+fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, interest: std.sys.Interest, deadline: u64, op: str) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+    let ready = try wait_ready(mut poll, fd, interest, deadline)
     if ready is .Ok(true) {
         return stream
     }
@@ -416,7 +425,7 @@ fn read_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, mut rx:
                 return wire
             }
             tls.io.Flow.Blocked => {
-                let ready = try wait_ready(mut poll, fd, false, deadline)
+                let ready = try wait_ready(mut poll, fd, READ, deadline)
                 if ready is .Ok(true) {
                     continue
                 }
@@ -445,8 +454,8 @@ fn read_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, mut r
         match flow {
             tls.io.Flow.Moved { .. } => break s
             tls.io.Flow.Blocked => {
-                let write = s.wants_write()
-                continue(wait_tls(mut poll, fd, move s, write, deadline, op)?)
+                let interest = tls_interest(s.wants_write())
+                continue(wait_tls(mut poll, fd, move s, interest, deadline, op)?)
             }
             tls.io.Flow.Ended => {
                 s.close()
