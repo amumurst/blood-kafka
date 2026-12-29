@@ -1,0 +1,90 @@
+namespace kafka.wire
+
+// Round-trip properties: whatever the encoder writes, the decoder reads back exactly, to the last byte.
+
+/// A random byte string of up to 40 bytes, or none.
+fn maybe_bytes(mut t: std.Tape) -> Option<Vec<u8>> {
+    if t.bool() { .Some(t.bytes(40)) } else { .None }
+}
+
+test "wire: uvarints and zig-zag varints round-trip, in at most 10 bytes" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 100, trials: 500 }) { mut t =>
+        let u = t.draw<u64>()
+        let i = t.draw<i64>()
+        let e = Encoder.new()
+        e.uvarint(u)
+        let u_len = e.len()
+        e.varint(i)
+        let d = Decoder.new(e.view_of())
+        let u_back = d.uvarint() ?? 0
+        let i_back = d.varint() ?? 0
+        u_back == u && i_back == i && d.is_empty() && u_len >= 1 && u_len <= 10 && e.len() - u_len <= 10
+    }
+}
+
+test "wire: small varints take one byte" {
+    for v in -64..64i64 {
+        let e = Encoder.new()
+        e.varint(v)
+        std.test.assert_eq("varint $v length", e.len(), 1u64)
+    }
+}
+
+test "wire: strings and bytes round-trip in every encoding, nulls included" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 200, trials: 400 }) { mut t =>
+        let s = t.utf8(40)
+        let ns: Option<str> = if t.bool() { .Some(t.utf8(40)) } else { .None }
+        let b = t.bytes(40)
+        let nb = maybe_bytes(mut t)
+        let e = Encoder.new()
+        e.string(s)
+        e.nullable_string(ns)
+        e.compact_string(s)
+        e.compact_nullable_string(ns)
+        e.bytes(b)
+        e.nullable_bytes(nb)
+        e.compact_bytes(b)
+        e.compact_nullable_bytes(nb)
+        let d = Decoder.new(e.view_of())
+        let ok = try {
+            let same = d.string()? == s
+                && d.nullable_string()? == ns
+                && d.compact_string()? == s
+                && d.compact_nullable_string()? == ns
+                && d.bytes()? == b
+                && d.nullable_bytes()? == nb
+                && d.compact_bytes()? == b
+                && d.compact_nullable_bytes()? == nb
+            same && d.is_empty()
+        } catch {
+            WireError.Truncated { .. } | WireError.Invalid { .. } => false
+        }
+        ok
+    }
+}
+
+test "wire: the version-following encodings match the decoder's, classic and flexible" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 300, trials: 400 }) { mut t =>
+        let flexible = t.bool()
+        let s = t.utf8(30)
+        let ns: Option<str> = if t.bool() { .Some(t.ascii(30)) } else { .None }
+        let b = t.bytes(30)
+        let n = t.uint_span(0, 300)
+        let e = Encoder { out: std.bytes.Bytes.new(), flexible }
+        e.str(s)
+        e.opt_str(ns)
+        e.blob(b)
+        e.count(n)
+        e.null_count()
+        e.tags()
+        let d = Decoder { r: std.bytes.Reader.new(e.view_of()), flexible }
+        let ok = try {
+            let same = d.str()? == s && d.opt_str()? == ns && d.blob()? == b && d.count()? == .Some(n) && d.count()?.is_none()
+            d.tags()?
+            same && d.is_empty()
+        } catch {
+            WireError.Truncated { .. } | WireError.Invalid { .. } => false
+        }
+        ok
+    }
+}

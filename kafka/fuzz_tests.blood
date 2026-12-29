@@ -5,6 +5,12 @@ namespace kafka.protocol
 
 fn decode_everything(bytes: [u8]) -> bool {
     let _ = try kafka.records.decode_batches(bytes)
+    decode_messages(bytes)
+}
+
+/// Every protocol message decoder, client and server side, in every version. Record batches (which may
+/// call native codecs) are left to `decode_everything`, so this also runs on the VM for `--fuzz`.
+fn decode_messages(bytes: [u8]) -> bool {
     for n in API_VERSIONS.min..=API_VERSIONS.max {
         let _ = try decode_api_versions_response(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
@@ -55,6 +61,18 @@ fn decode_everything(bytes: [u8]) -> bool {
     }
     for n in END_TXN.min..=END_TXN.max {
         let _ = try decode_txn_error_response(mut kafka.wire.Decoder.new(bytes), ver<EndTxnApi>(n))
+    }
+    for n in ADD_OFFSETS_TO_TXN.min..=ADD_OFFSETS_TO_TXN.max {
+        let _ = try decode_txn_error_response(mut kafka.wire.Decoder.new(bytes), ver<AddOffsetsToTxnApi>(n))
+    }
+    for n in TXN_OFFSET_COMMIT.min..=TXN_OFFSET_COMMIT.max {
+        let _ = try decode_txn_offset_commit_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in HEARTBEAT.min..=HEARTBEAT.max {
+        let _ = try decode_heartbeat_response(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in LEAVE_GROUP.min..=LEAVE_GROUP.max {
+        let _ = try decode_leave_group_response(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
     let _ = try decode_subscription(bytes)
     let _ = try decode_assignment(bytes)
@@ -111,14 +129,26 @@ fn decode_everything(bytes: [u8]) -> bool {
     for n in TXN_OFFSET_COMMIT.min..=TXN_OFFSET_COMMIT.max {
         let _ = try decode_txn_offset_commit_request(mut kafka.wire.Decoder.new(bytes), ver(n))
     }
+    for n in CREATE_TOPICS.min..=CREATE_TOPICS.max {
+        let _ = try decode_create_topics_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
+    for n in DELETE_TOPICS.min..=DELETE_TOPICS.max {
+        let _ = try decode_delete_topics_request(mut kafka.wire.Decoder.new(bytes), ver(n))
+    }
     true
 }
 
-test "decoders survive random bytes" {
-    verify.property(verify.TrialOptions { seed: 4242, trials: 2000 }) { mut t =>
+test "decoders survive random bytes" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 4242, trials: 500 }) { mut t =>
         let bytes = t.bytes(256)
         decode_everything(bytes)
     }
+}
+
+/// A fuzz target for `blood test --fuzz`: coverage-guided random bytes into every message decoder.
+test "fuzz target: message decoders survive random bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert decode_messages(t.bytes(512))
 }
 
 fn some_batch(codec: kafka.records.Compression) -> Vec<u8> {

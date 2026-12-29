@@ -778,7 +778,25 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 blood test --skip-tag it
 ```
 
-This includes the client tests against the memory broker (`memory:`).
+This includes the client tests against the memory broker (`memory:`), and property and fuzz tests that run
+a fixed number of trials per seed (seeds 0 to 7):
+- `kafka/fuzz_tests.blood`: random bytes into every decoder, and corrupted record batches behind a valid CRC.
+- `kafka/protocol/corpus_fuzz_tests.blood`: the Java vectors (below) as a mutation corpus, per API and version.
+  What decodes must round-trip through the server-side encoders (and the client's request encoders where they
+  take the decoded struct).
+- `kafka/wire/wire_property_tests.blood` and `kafka/records/records_property_tests.blood`: varints, strings and
+  bytes, and record batches with random records, headers, nulls and codecs, round-trip.
+
+For a longer campaign, sweep more seeds or let the coverage-guided search run (it needs the VM, which the
+`fuzz target` tests use; record batches call native codecs, so they sweep seeds instead):
+
+```sh
+blood test --seeds 0:2000 -k "corpus fuzz:"          # 2000 seeds x 1500 trials
+blood test --seeds 0:500 -k "records: random"
+blood test --fuzz 600s -k "fuzz target"              # coverage-guided, 10 minutes per target
+```
+
+A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
 
 Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
 Without one they fail (naming the missing variable) instead of passing without checking anything:

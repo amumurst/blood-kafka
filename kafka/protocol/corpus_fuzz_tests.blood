@@ -1,0 +1,460 @@
+namespace kafka.protocol
+
+// The Java client's messages (java_vectors_tests.blood) as a mutation corpus: each trial takes one
+// API's vector for one version, mutates it a little, and decodes it in that version. A decode must
+// return a value or an error, never trap. When it returns a value and a server-side encoder exists, the
+// value must round-trip: encoding it and decoding that gives a value that encodes to the same bytes,
+// and the decoder reads every byte the encoder wrote. (The message structs don't derive `Eq`, so values
+// are compared by their encoding.)
+//
+// The `(seed: u64)` tests also serve as fuzz targets: `blood test --fuzz 300s -k "corpus fuzz"`.
+
+/// One API's vectors: every version from `api.min`, requests as whole frames, responses as bodies.
+struct CorpusSeeds {
+    api: Api
+    request: bool
+    /// The version of the first vector.
+    first: i16
+    vectors: Vec<str>
+}
+
+fn corpus_seeds() -> Vec<CorpusSeeds> {
+    [
+        CorpusSeeds { api: API_VERSIONS, request: true, first: 0, vectors: java_api_versions_req() },
+        CorpusSeeds { api: API_VERSIONS, request: false, first: 0, vectors: java_api_versions_resp() },
+        CorpusSeeds { api: METADATA, request: true, first: 7, vectors: java_metadata_req() },
+        CorpusSeeds { api: METADATA, request: false, first: 7, vectors: java_metadata_resp() },
+        CorpusSeeds { api: PRODUCE, request: true, first: 7, vectors: java_produce_req() },
+        CorpusSeeds { api: PRODUCE, request: false, first: 7, vectors: java_produce_resp() },
+        CorpusSeeds { api: LIST_OFFSETS, request: true, first: 4, vectors: java_list_offsets_req() },
+        CorpusSeeds { api: LIST_OFFSETS, request: false, first: 4, vectors: java_list_offsets_resp() },
+        CorpusSeeds { api: FETCH, request: true, first: 10, vectors: java_fetch_req() },
+        CorpusSeeds { api: FETCH, request: false, first: 10, vectors: java_fetch_resp() },
+        CorpusSeeds { api: OFFSET_COMMIT, request: true, first: 6, vectors: java_offset_commit_req() },
+        CorpusSeeds { api: OFFSET_COMMIT, request: false, first: 6, vectors: java_offset_commit_resp() },
+        CorpusSeeds { api: OFFSET_FETCH, request: true, first: 5, vectors: java_offset_fetch_req() },
+        CorpusSeeds { api: OFFSET_FETCH, request: false, first: 5, vectors: java_offset_fetch_resp() },
+        CorpusSeeds { api: FIND_COORDINATOR, request: true, first: 2, vectors: java_find_coordinator_req() },
+        CorpusSeeds { api: FIND_COORDINATOR, request: false, first: 2, vectors: java_find_coordinator_resp() },
+        CorpusSeeds { api: JOIN_GROUP, request: true, first: 3, vectors: java_join_group_req() },
+        CorpusSeeds { api: JOIN_GROUP, request: false, first: 3, vectors: java_join_group_resp() },
+        CorpusSeeds { api: SYNC_GROUP, request: true, first: 2, vectors: java_sync_group_req() },
+        CorpusSeeds { api: SYNC_GROUP, request: false, first: 2, vectors: java_sync_group_resp() },
+        CorpusSeeds { api: HEARTBEAT, request: true, first: 2, vectors: java_heartbeat_req() },
+        CorpusSeeds { api: HEARTBEAT, request: false, first: 2, vectors: java_heartbeat_resp() },
+        CorpusSeeds { api: LEAVE_GROUP, request: true, first: 2, vectors: java_leave_group_req() },
+        CorpusSeeds { api: LEAVE_GROUP, request: false, first: 2, vectors: java_leave_group_resp() },
+        CorpusSeeds { api: LEAVE_GROUP, request: false, first: 2, vectors: java_leave_group_resp_plain() },
+        CorpusSeeds { api: SASL_HANDSHAKE, request: false, first: 1, vectors: java_sasl_handshake_resp() },
+        CorpusSeeds { api: SASL_AUTHENTICATE, request: false, first: 0, vectors: java_sasl_authenticate_resp() },
+        CorpusSeeds { api: CREATE_TOPICS, request: true, first: 3, vectors: java_create_topics_req() },
+        CorpusSeeds { api: CREATE_TOPICS, request: false, first: 3, vectors: java_create_topics_resp() },
+        CorpusSeeds { api: CREATE_TOPICS, request: false, first: 3, vectors: java_create_topics_resp_served() },
+        CorpusSeeds { api: DELETE_TOPICS, request: true, first: 3, vectors: java_delete_topics_req() },
+        CorpusSeeds { api: DELETE_TOPICS, request: true, first: 6, vectors: java_delete_topics_by_id_req() },
+        CorpusSeeds { api: DELETE_TOPICS, request: false, first: 3, vectors: java_delete_topics_resp() },
+        CorpusSeeds { api: INIT_PRODUCER_ID, request: true, first: 1, vectors: java_init_producer_id_req() },
+        CorpusSeeds { api: INIT_PRODUCER_ID, request: false, first: 1, vectors: java_init_producer_id_resp() },
+        CorpusSeeds { api: ADD_PARTITIONS_TO_TXN, request: true, first: 1, vectors: java_add_partitions_to_txn_req() },
+        CorpusSeeds { api: ADD_PARTITIONS_TO_TXN, request: false, first: 1, vectors: java_add_partitions_to_txn_resp() },
+        CorpusSeeds { api: ADD_OFFSETS_TO_TXN, request: true, first: 1, vectors: java_add_offsets_to_txn_req() },
+        CorpusSeeds { api: ADD_OFFSETS_TO_TXN, request: false, first: 1, vectors: java_add_offsets_to_txn_resp() },
+        CorpusSeeds { api: END_TXN, request: true, first: 1, vectors: java_end_txn_req() },
+        CorpusSeeds { api: END_TXN, request: false, first: 1, vectors: java_end_txn_resp() },
+        CorpusSeeds { api: TXN_OFFSET_COMMIT, request: true, first: 2, vectors: java_txn_offset_commit_req() },
+        CorpusSeeds { api: TXN_OFFSET_COMMIT, request: false, first: 2, vectors: java_txn_offset_commit_resp() },
+    ]
+}
+
+/// Where a request frame's body starts: after the size prefix and the header. 0 if the header doesn't parse.
+fn request_body_start(frame: [u8]) -> u64 {
+    if frame.len() < 4 {
+        return 0
+    }
+    let d = kafka.wire.Decoder.new(frame[4..frame.len()])
+    let h = try decode_request_header(mut d)
+    if h is .Err(_) {
+        return 0
+    }
+    4 + d.pos()
+}
+
+/// The body of a frame a server-side encoder wrote, after its size prefix and response header.
+fn served_body<A: ApiKind>(frame: [u8], v: Version<A>) -> Vec<u8> {
+    let d = kafka.wire.Decoder.new(frame)
+    let _ = d.i32() ?? 0
+    let _ = try read_response_header(mut d, v.response_header())
+    frame[d.pos()..frame.len()].to_vec()
+}
+
+/// The body of a frame a client-side request encoder wrote.
+fn sent_body(frame: [u8]) -> Vec<u8> {
+    let at = request_body_start(frame)
+    frame[at..frame.len()].to_vec()
+}
+
+const INTERESTING_BYTES: [u8; 6] = [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff]
+const INTERESTING_I32S: [u32; 6] = [0x0000_0000, 0x0000_0001, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x0001_0000]
+
+/// `seed` with one to four small mutations at or after `keep`: a byte set to a random or boundary value,
+/// a 4-byte length overwritten with a boundary value, bytes inserted, bytes deleted, or the tail cut off.
+fn mutate(mut t: std.Tape, seed: [u8], keep: u64) -> Vec<u8> {
+    let out = seed.to_vec()
+    let ops = t.uint_span(1, 4)
+    for _ in 0..ops {
+        if out.len() <= keep {
+            break
+        }
+        let at = t.uint_span(keep, out.len() - 1)
+        match t.pick(6) {
+            0 => out.set(at, t.draw<u8>()) ?? ()
+            1 => out.set(at, INTERESTING_BYTES[t.pick(6)]) ?? ()
+            2 => {
+                let v = INTERESTING_I32S[t.pick(6)]
+                for k in 0..4u64 {
+                    if at + k < out.len() {
+                        out.set(at + k, ((v >> (8 * (3 - k).to_u32())) & 0xff).to_u8()) ?? ()
+                    }
+                }
+            }
+            3 => {
+                let n = t.uint_span(1, 8)
+                for _ in 0..n {
+                    out.insert(at, t.draw<u8>()) ?? ()
+                }
+            }
+            4 => {
+                let n = std.num.min(t.uint_span(1, 8), out.len() - at)
+                let kept: Vec<u8> = []
+                for i in 0..out.len() {
+                    if i < at || i >= at + n {
+                        kept.push(out[i])
+                    }
+                }
+                out = kept
+            }
+            _ => out.truncate(at)
+        }
+    }
+    out
+}
+
+/// Whether the decoded request in `b1` (a client encoder's body) decodes again, to the end, into a value
+/// that encodes to `b1` once more. `again` re-encodes the second decode, or `.None` if it fails.
+fn stable(b1: [u8], again: Option<Vec<u8>>) -> bool {
+    match again {
+        .Some(b2) => b2.view_of() == b1
+        .None => false
+    }
+}
+
+/// Decodes a request body of version `n` of `key` with the server's decoder and, where the client has an
+/// encoder taking the decoded struct, checks the round trip. True unless the round trip breaks.
+fn request_holds(key: i16, n: i16, body: [u8]) -> bool {
+    let d = kafka.wire.Decoder.new(body)
+    if key == API_VERSIONS.key {
+        let _ = try decode_api_versions_request(mut d, ver(n))
+    } else if key == METADATA.key {
+        let _ = try decode_metadata_request(mut d, ver(n))
+    } else if key == FIND_COORDINATOR.key {
+        let _ = try decode_find_coordinator_request(mut d, ver(n))
+    } else if key == HEARTBEAT.key {
+        let _ = try decode_heartbeat_request(mut d, ver(n))
+    } else if key == LEAVE_GROUP.key {
+        let _ = try decode_leave_group_request(mut d, ver(n))
+    } else if key == OFFSET_FETCH.key {
+        let _ = try decode_offset_fetch_request(mut d, ver(n))
+    } else if key == LIST_OFFSETS.key {
+        let _ = try decode_list_offsets_request(mut d, ver(n))
+    } else if key == INIT_PRODUCER_ID.key {
+        let _ = try decode_init_producer_id_request(mut d, ver(n))
+    } else if key == ADD_PARTITIONS_TO_TXN.key {
+        let _ = try decode_add_partitions_to_txn_request(mut d, ver(n))
+    } else if key == ADD_OFFSETS_TO_TXN.key {
+        let _ = try decode_add_offsets_to_txn_request(mut d, ver(n))
+    } else if key == END_TXN.key {
+        let _ = try decode_end_txn_request(mut d, ver(n))
+    } else if key == DELETE_TOPICS.key {
+        let _ = try decode_delete_topics_request(mut d, ver(n))
+    } else if key == PRODUCE.key {
+        let r = try decode_produce_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_produce_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_produce_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_produce_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == FETCH.key {
+        let r = try decode_fetch_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_fetch_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_fetch_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_fetch_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == JOIN_GROUP.key {
+        let r = try decode_join_group_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_join_group_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_join_group_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_join_group_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == SYNC_GROUP.key {
+        let r = try decode_sync_group_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_sync_group_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_sync_group_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_sync_group_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == OFFSET_COMMIT.key {
+        let r = try decode_offset_commit_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_offset_commit_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_offset_commit_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_offset_commit_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == TXN_OFFSET_COMMIT.key {
+        let r = try decode_txn_offset_commit_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_txn_offset_commit_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_txn_offset_commit_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_txn_offset_commit_request(hdr(n, 7), r2))), .Err(_) => .None })
+    } else if key == CREATE_TOPICS.key {
+        let r = try decode_create_topics_request(mut d, ver(n))
+        let .Ok(req) = r else { return true }
+        let b1 = sent_body(encode_create_topics_request(hdr(n, 7), req))
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_topics_request(mut d2, ver(n))
+        return d2.is_empty() && stable(b1, match again { .Ok(r2) => .Some(sent_body(encode_create_topics_request(hdr(n, 7), r2))), .Err(_) => .None })
+    }
+    true
+}
+
+/// Decodes a response body of version `n` of `key` with the client's decoder and, where the memory broker
+/// has an encoder, checks the round trip. True unless the round trip breaks.
+fn response_holds(key: i16, n: i16, body: [u8]) -> bool {
+    let d = kafka.wire.Decoder.new(body)
+    if key == SASL_HANDSHAKE.key {
+        let _ = try decode_sasl_handshake_response(mut d, ver(n))
+        return true
+    }
+    if key == SASL_AUTHENTICATE.key {
+        let _ = try decode_sasl_authenticate_response(mut d, ver(n))
+        return true
+    }
+    if key == API_VERSIONS.key {
+        let v = ver<ApiVersionsApi>(n)
+        let r = try decode_api_versions_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_api_versions_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_api_versions_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_api_versions_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == METADATA.key {
+        let v = ver<MetadataApi>(n)
+        let r = try decode_metadata_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_metadata_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_metadata_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_metadata_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == PRODUCE.key {
+        let v = ver<ProduceApi>(n)
+        let r = try decode_produce_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_produce_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_produce_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_produce_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == LIST_OFFSETS.key {
+        let v = ver<ListOffsetsApi>(n)
+        let r = try decode_list_offsets_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_list_offsets_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_list_offsets_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_list_offsets_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == FETCH.key {
+        let v = ver<FetchApi>(n)
+        let r = try decode_fetch_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_fetch_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_fetch_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_fetch_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == OFFSET_COMMIT.key {
+        let v = ver<OffsetCommitApi>(n)
+        let r = try decode_offset_commit_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_offset_commit_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_offset_commit_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_offset_commit_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == OFFSET_FETCH.key {
+        let v = ver<OffsetFetchApi>(n)
+        let r = try decode_offset_fetch_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_offset_fetch_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_offset_fetch_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_offset_fetch_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == FIND_COORDINATOR.key {
+        let v = ver<FindCoordinatorApi>(n)
+        let r = try decode_find_coordinator_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_find_coordinator_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_find_coordinator_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_find_coordinator_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == JOIN_GROUP.key {
+        let v = ver<JoinGroupApi>(n)
+        let r = try decode_join_group_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_join_group_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_join_group_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_join_group_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == SYNC_GROUP.key {
+        let v = ver<SyncGroupApi>(n)
+        let r = try decode_sync_group_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_sync_group_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_sync_group_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_sync_group_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == HEARTBEAT.key {
+        let v = ver<HeartbeatApi>(n)
+        let r = try decode_heartbeat_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_heartbeat_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_heartbeat_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_heartbeat_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == LEAVE_GROUP.key {
+        let v = ver<LeaveGroupApi>(n)
+        let r = try decode_leave_group_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_leave_group_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_leave_group_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_leave_group_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == CREATE_TOPICS.key {
+        let v = ver<CreateTopicsApi>(n)
+        let r = try decode_create_topics_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_create_topics_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_create_topics_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_create_topics_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == DELETE_TOPICS.key {
+        let v = ver<DeleteTopicsApi>(n)
+        let r = try decode_delete_topics_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_delete_topics_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_delete_topics_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_delete_topics_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == INIT_PRODUCER_ID.key {
+        let v = ver<InitProducerIdApi>(n)
+        let r = try decode_init_producer_id_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_init_producer_id_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_init_producer_id_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_init_producer_id_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == ADD_PARTITIONS_TO_TXN.key {
+        let v = ver<AddPartitionsToTxnApi>(n)
+        let r = try decode_add_partitions_to_txn_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_add_partitions_to_txn_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_add_partitions_to_txn_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_add_partitions_to_txn_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == ADD_OFFSETS_TO_TXN.key {
+        let v = ver<AddOffsetsToTxnApi>(n)
+        let r = try decode_txn_error_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_txn_error_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_txn_error_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_txn_error_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == END_TXN.key {
+        let v = ver<EndTxnApi>(n)
+        let r = try decode_txn_error_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_txn_error_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_txn_error_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_txn_error_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    if key == TXN_OFFSET_COMMIT.key {
+        let v = ver<TxnOffsetCommitApi>(n)
+        let r = try decode_txn_offset_commit_response(mut d, v)
+        let .Ok(x) = r else { return true }
+        let b1 = served_body(encode_txn_offset_commit_response(v, 7, x), v)
+        let d2 = kafka.wire.Decoder.new(b1)
+        let again = try decode_txn_offset_commit_response(mut d2, v)
+        return d2.is_empty() && stable(b1, match again { .Ok(y) => .Some(served_body(encode_txn_offset_commit_response(v, 7, y), v)), .Err(_) => .None })
+    }
+    true
+}
+
+/// One trial: a seed vector picked from the corpus, mutated, decoded in its version.
+fn corpus_trial(mut t: std.Tape) -> bool {
+    let all = corpus_seeds()
+    let s = all[t.pick(all.len())]
+    let i = t.pick(s.vectors.len())
+    let n = s.first + i.to_i16()
+    let seed = hex(s.vectors[i])
+    if s.request {
+        let keep = request_body_start(seed)
+        let frame = mutate(mut t, seed, keep)
+        request_holds(s.api.key, n, frame[keep..frame.len()])
+    } else {
+        let body = mutate(mut t, seed, 0)
+        response_holds(s.api.key, n, body)
+    }
+}
+
+test "corpus: every Java vector decodes and round-trips unmutated" {
+    for s in corpus_seeds() {
+        for i in 0..s.vectors.len() {
+            let n = s.first + i.to_i16()
+            let seed = hex(s.vectors[i])
+            let ok = if s.request {
+                let keep = request_body_start(seed)
+                request_holds(s.api.key, n, seed[keep..seed.len()])
+            } else {
+                response_holds(s.api.key, n, seed)
+            }
+            std.test.assert_eq("${s.api.name()} v$n ${if s.request { "request" } else { "response" }} round-trips", ok, true)
+        }
+    }
+}
+
+test "corpus fuzz: mutated Java vectors decode or fail cleanly, and what decodes round-trips" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 9000, trials: 1500 }) { mut t => corpus_trial(mut t) }
+}
+
+/// A fuzz target for `blood test --fuzz`: the search picks the tape's draws, which choose the vector and
+/// the mutations.
+test "corpus fuzz target: one mutated Java vector" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert corpus_trial(mut t)
+}

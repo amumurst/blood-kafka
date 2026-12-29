@@ -1,0 +1,88 @@
+namespace kafka.records
+
+// Round-trip property: a batch of random records (keys, values and header values that may be null, any
+// number of headers, any codec, idempotent or transactional) decodes to what was written.
+
+fn random_record(mut t: std.Tape) -> NewRecord {
+    let headers: Vec<Header> = []
+    for _ in 0..t.uint_span(0, 3) {
+        let value: Option<Vec<u8>> = if t.bool() { .Some(t.bytes(20)) } else { .None }
+        headers.push(Header { key: t.utf8(12), value })
+    }
+    let key: Option<Vec<u8>> = if t.bool() { .Some(t.bytes(30)) } else { .None }
+    let value: Option<Vec<u8>> = if t.bool() { .Some(t.bytes(200)) } else { .None }
+    // Timestamps within a few years of 2023, in any order.
+    NewRecord { timestamp: 1_700_000_000_000 + t.int_span(-100_000_000_000, 100_000_000_000), key, value, headers }
+}
+
+fn same_headers(a: [Header], b: [Header]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes a random batch and reads it back. True if every field survived.
+fn batch_round_trip(mut t: std.Tape) -> bool {
+    let codecs: Vec<Compression> = [.None, .Gzip, .Snappy, .Lz4, .Zstd]
+    let n = t.uint_span(1, 8)
+    let records: Vec<NewRecord> = []
+    for _ in 0..n {
+        records.push(random_record(mut t))
+    }
+    let idempotent = t.bool()
+    let options = BatchOptions {
+        base_offset: t.int_span(0, 1_000_000),
+        compression: codecs[t.pick(codecs.len())],
+        producer_id: if idempotent { t.int_span(0, 1_000_000) } else { -1 },
+        producer_epoch: if idempotent { t.int_span(0, 100).to_i16() } else { -1 },
+        base_sequence: if idempotent { t.int_span(0, 1_000_000).to_i32() } else { -1 },
+        transactional: idempotent && t.bool(),
+    }
+    let encoded = try encode_batch(records, options)
+    let .Ok(bytes) = encoded else { return false }
+    let decoded = try decode_batches(bytes)
+    let .Ok(batches) = decoded else { return false }
+    if batches.len() != 1 {
+        return false
+    }
+    let b = batches[0]
+    let header_ok = b.base_offset == options.base_offset
+        && b.compression == options.compression
+        && b.producer_id == options.producer_id
+        && b.producer_epoch == options.producer_epoch
+        && b.base_sequence == options.base_sequence
+        && b.transactional == options.transactional
+        && !b.control
+        && b.records.len() == n
+        && b.next_offset() == options.base_offset + n.to_i64()
+    if !header_ok {
+        return false
+    }
+    let max_ts = records[0].timestamp
+    for i in 0..n {
+        let got = b.records[i]
+        let want = records[i]
+        if want.timestamp > max_ts {
+            max_ts = want.timestamp
+        }
+        let same = got.offset == options.base_offset + i.to_i64()
+            && got.timestamp == want.timestamp
+            && got.key == want.key
+            && got.value == want.value
+            && same_headers(got.headers, want.headers)
+        if !same {
+            return false
+        }
+    }
+    b.max_timestamp == max_ts
+}
+
+test "records: random batches round-trip through every codec" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: seed + 500, trials: 150 }) { mut t => batch_round_trip(mut t) }
+}
