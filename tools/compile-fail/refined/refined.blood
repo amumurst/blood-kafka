@@ -21,3 +21,23 @@ pub fn zero_poll_records() -> kafka.GroupConfig {
 pub fn zero_fetch_bytes() -> kafka.ConsumerConfig {
     kafka.ConsumerConfig { max_bytes: 0 }
 }
+
+/// Growing a topic to no partitions isn't growing it.
+pub fn zero_new_partitions() -> kafka.NewPartitions {
+    kafka.NewPartitions { topic: "t", total: 0 }
+}
+
+/// A topic whose batches may hold no bytes takes no records.
+pub fn zero_max_message_size() -> kafka.Config {
+    kafka.Config.MaxMessageSize(0)
+}
+
+/// An `acks=all` write that needs no in-sync replica isn't durable.
+pub fn zero_min_insync_replicas() -> kafka.Config {
+    kafka.Config.MinInsyncReplicas(0)
+}
+
+/// A retention of no bytes would delete every segment.
+pub fn zero_retention_bytes() -> kafka.Config {
+    kafka.Config.RetentionSize(.Bytes(0))
+}

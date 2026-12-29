@@ -98,6 +98,14 @@ the newest version worth its cost: the first flexible version, plus anything che
 | EndTxn | 1 to 3 | 3 | |
 | TxnOffsetCommit | 2 to 3 | 3 | v3: generation, member id and group instance id (fencing of zombie group members) |
 | SaslAuthenticate | 0 to 2 | 2 | v1: session lifetime, which re-authentication follows (KIP-368) |
+| DescribeGroups | 2 to 5 | 5 | v3: authorized operations; v4: group instance id |
+| ListGroups | 2 to 4 | 3 | v4: filter by state |
+| DescribeAcls, CreateAcls, DeleteAcls | 1 to 3 | 2 | v3: the `User` resource type |
+| DescribeConfigs | 2 to 4 | 4 | v3: config type and documentation |
+| CreatePartitions | 1 to 3 | 2 | |
+| DeleteGroups | 1 to 2 | 2 | |
+| IncrementalAlterConfigs | 0 to 1 | 1 | Kafka 2.3 or newer |
+| OffsetDelete | 0 | never | Kafka 2.4 or newer |
 
 Left out on purpose:
 - Fetch 13+ and Metadata 10+ identify topics by id. That's a different shape everywhere, for nothing this client uses.
@@ -105,11 +113,15 @@ Left out on purpose:
   only pay off on the newest brokers, and change how a transaction is driven.
 - OffsetFetch 7 (`require_stable`) and 8+ (many groups per request), JoinGroup 7+ and ApiVersions 4 add nothing for
   this client yet.
+- DescribeGroups 6 and ListGroups 5 report KIP-848 group types and errors per group; the consumer protocol groups this
+  client joins don't need them.
 
 On older brokers, some features are missing:
 - Static membership (`GroupConfig.membership: .Static { instance_id }`) needs Kafka 2.3. Older brokers get a clear
   error, not a silent dynamic member.
 - CreateTopics with -1 partitions or replication factor needs Kafka 2.4.
+- IncrementalAlterConfigs (`alter_configs`) needs Kafka 2.3, OffsetDelete (`delete_group_offsets`) Kafka 2.4, and
+  `list_groups` by state Kafka 2.6. Older brokers get `Unsupported`, naming the feature.
 - Before Kafka 2.5, TxnOffsetCommit carries no generation, so a zombie group member's transactional commit is fenced by
   the transaction alone.
 - Before Kafka 2.5, InitProducerId can't bump the epoch of a known producer id. A producer that has to recover starts

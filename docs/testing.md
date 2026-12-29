@@ -188,7 +188,9 @@ groups and transactions (fencing, commit and abort markers, offsets committed wi
 fetches, and a retried EndTxn answered as Kafka's coordinator answers it: success for the result the transaction
 already ended with, `INVALID_TXN_STATE` for the other one or with nothing to end), idempotent sequence
 numbers (a retried batch with the same producer id, epoch and sequence is answered with its first offset and not
-written again; a gap, or a new epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), and CreateTopics and DeleteTopics.
+written again; a gap, or a new epoch not starting at 0, is `OUT_OF_ORDER_SEQUENCE_NUMBER`), CreateTopics and DeleteTopics, and the admin
+APIs: topic and broker configs, CreatePartitions, consumer group administration, and ACLs (an authorizer that stores
+and matches them, enforcing none; `MemoryControl.set_authorizer(false)` makes every ACL call `SECURITY_DISABLED`).
 See `kafka/memory/broker_tests.blood` and `kafka/memory/faults_tests.blood`.
 
 Admin requests get real answers, so `create_topics` (also with `.Validate`) and `delete_topics` work in tests:

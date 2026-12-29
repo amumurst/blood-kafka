@@ -111,14 +111,16 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 - Avro with a schema registry: schemas derived from Blood types, schema evolution on read, register, look-up and
   latest modes, subject naming strategies, references, and the bytes Confluent's serializers write. `.avsc` files
   both ways.
-- Admin: create, validate, list and delete topics; beginning, end and time offsets; group lag.
+- Admin: create, validate, list and delete topics, and add partitions; typed topic and broker configs, described
+  with their sources and changed incrementally; list, describe and delete consumer groups, and reset or delete their
+  offsets; ACLs; beginning, end and time offsets; group lag.
 - TLS 1.3, SASL/PLAIN, SASL/SCRAM-SHA-256 or -512, and SASL/OAUTHBEARER with tokens from a `kafka.TokenSource` layer,
   SASL extensions, and re-authentication before the broker's session ends. Deadlines on every socket wait.
 - Typed client events (`kafka.Events`) for metrics and logs, at no cost when nothing observes them.
 - A memory broker with scripted faults, version profiles of real Kafka releases, and model tests.
 
-Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, assignors other than range, subscribing by pattern, admin beyond topics and offsets
-(configs, ACLs, consumer group management), and `kafka.avro` as a Git dependency (see above).
+Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for OAUTHBEARER, assignors other than
+range, subscribing by pattern, partition reassignment and quotas, and `kafka.avro` as a Git dependency (see above).
 
 ## Documentation
 
@@ -130,7 +132,7 @@ Not yet: TLS 1.2, mutual TLS, SASL/GSSAPI (Kerberos), an OIDC token fetcher for 
 | [Consuming](docs/consuming.md) | `GroupConsumer`, leases, commits, rebalances, `Consumer`, rack-aware fetching |
 | [Typed topics](docs/topics.md) | `Topic<K, V>`, formats, `Undecodable` and dead letters |
 | [Transactions](docs/transactions.md) | `transaction_with`, `TxnOutcome`, the owned API |
-| [Admin](docs/admin.md) | Topics, offsets, times and lag |
+| [Admin](docs/admin.md) | Topics, configs, partitions, consumer groups, ACLs, offsets, times and lag |
 | [Avro](docs/avro.md) | `kafka.avro`: the registry, modes, naming, references, evolution, keys |
 | [`.avsc` files](docs/avsc.md) | `avro.avsc` and the `avsc` command line |
 | [Events](docs/events.md) | `kafka.Events`, `Kafka.Observed`, counting, logging |

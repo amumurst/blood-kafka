@@ -1,0 +1,89 @@
+/// Code `docs/admin.md` quotes: configs, partitions, groups and ACLs.
+namespace examples.docs.admin
+
+// snippet: configs
+/// Reads the retention of `orders`, then makes it compacted with one day of retention, and puts
+/// `retention.ms` back to the brokers' default.
+priv fn tune_orders() -> str needs { kafka.Kafka } fails { kafka.ClientError } {
+    let orders = kafka.ConfigResource.Topic { name: "orders" }
+    let described = kafka.describe_configs([orders.clone()], kafka.DescribeConfigsOptions { synonyms: true })?
+    let before = match described[0].get("retention.ms") {
+        .Some(e) => match e.config() {
+            .Some(kafka.Config.RetentionTime(.For(d))) => "${d.ns / 1_000_000_000} s, from ${e.source}"
+            .Some(_) | .None => "forever"
+        }
+        .None => "unknown"
+    }
+    let changes: Vec<kafka.ConfigChange> = [
+        .Set(kafka.Config.RetentionTime(.For(std.time.seconds(86_400)))),
+        .Append(kafka.Config.CleanupPolicy(.Compact)),                  // delete becomes compact,delete
+        .Set(kafka.Config.Other { name: "min.cleanable.dirty.ratio", value: "0.3" }),   // any config by name
+    ]
+    kafka.alter_configs([kafka.ConfigChanges { resource: orders.clone(), changes: changes.clone() }], .Validate)?    // checks only
+    kafka.alter_configs([kafka.ConfigChanges { resource: orders.clone(), changes }])?
+    let back: Vec<kafka.ConfigChange> = [.Reset { name: "retention.ms" }]
+    kafka.alter_configs([kafka.ConfigChanges { resource: orders, changes: back }])?
+    before
+}
+// end: configs
+
+// snippet: partitions
+priv fn grow_orders() needs { kafka.Kafka } fails { kafka.ClientError } {
+    kafka.create_partitions([kafka.NewPartitions { topic: "orders", total: 12 }], std.time.seconds(30))?
+}
+// end: partitions
+
+// snippet: groups
+/// Rewinds a stopped group to the start of `orders` and lists who else reads it.
+priv fn rewind(group_id: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let parts: Vec<kafka.TopicPartition> = [kafka.TopicPartition { topic: "orders", partition: 0 }]
+    let g = kafka.describe_groups([group_id.clone()])?[0]
+    if g.is_active() {
+        return ["$group_id has ${g.members.len()} members; stop them first"]
+    }
+    let moved = kafka.reset_group_offsets(group_id, parts, .Earliest)?      // or .Latest, .Time(t), .Offset(n)
+    let lines: Vec<str> = ["$group_id rewound to ${moved[0].offset}"]
+    let stable: Vec<kafka.GroupState> = [.Stable]
+    let ids: Vec<str> = [l.group_id.clone() for l in kafka.list_groups(stable)?]
+    for other in kafka.describe_groups(ids)? {
+        for m in other.members {
+            let reads = match m.assignment {
+                .Consumer { partitions, .. } => partitions.any { p => p.topic == "orders" }
+                .Raw { .. } => false                                       // not a consumer group
+            }
+            if reads { lines.push("${other.group_id}: ${m.client_id} on ${m.client_host}") }
+        }
+    }
+    lines
+}
+// end: groups
+
+// snippet: acls
+/// Lets the `billing` service read `orders` and every topic starting with `billing.`, then lists what
+/// applies to `orders`.
+priv fn grant_billing() -> u64 needs { kafka.Kafka } fails { kafka.ClientError } {
+    let billing = kafka.Principal { name: "billing" }                     // User:billing
+    let grants: Vec<kafka.AclBinding> = [
+        kafka.AclBinding { resource: kafka.ResourcePattern { kind: .Topic, name: "orders" }, principal: billing.clone(), operation: .Read },
+        kafka.AclBinding { resource: kafka.ResourcePattern { kind: .Topic, name: "billing.", pattern: .Prefixed }, principal: billing.clone(), operation: .All },
+        kafka.AclBinding { resource: kafka.ResourcePattern { kind: .Group, name: "billing" }, principal: billing.clone(), operation: .Read },
+    ]
+    kafka.create_acls(grants)?
+    // Literal, wildcard and prefixed ACLs that apply to the topic `orders`.
+    let on_orders = kafka.describe_acls(kafka.AclFilter { kind: .Only(.Topic), name: .Some("orders"), pattern: .Match })?
+    let _ = kafka.delete_acls([kafka.AclFilter { principal: .Some(billing), kind: .Only(.Group) }])?
+    on_orders.len()
+}
+// end: acls
+
+test "admin: configs, partitions, groups and ACLs run on the memory broker" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 6)
+        assert tune_orders()? == "604800 s, from ConfigSource.Default"
+        grow_orders()?
+        kafka.alter_group_offsets("audit", [kafka.PartitionOffset { topic: "orders", partition: 0, offset: 0 }])?
+        let lines = rewind("audit")?
+        assert lines[0] == "audit rewound to 0"
+        assert grant_billing()? == 1
+    }
+}

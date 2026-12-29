@@ -79,6 +79,15 @@ and choices are enums.
 | `Admin.listTopics` + `describeTopics` | `kafka.list_topics()` |
 | `Consumer.beginningOffsets`, `endOffsets`, `offsetsForTimes`, `committed` | `kafka.beginning_offsets`, `end_offsets`, `offsets_for_time`, `committed_offset` |
 | `kafka-consumer-groups.sh --describe` | `kafka.group_lag(group_id, topics)` |
+| `Admin.describeConfigs`, `ConfigResource` | `kafka.describe_configs([.Topic { name }, .Broker { id }, .AllBrokers])` |
+| `Admin.incrementalAlterConfigs`, `AlterConfigOp` | `kafka.alter_configs(changes, mode)` with `ConfigChange.Set / Reset / Append / Subtract` and typed `Config` values |
+| `TopicConfig.CLEANUP_POLICY_COMPACT` and other string constants | `Config.CleanupPolicy(.Compact)`, `Config.RetentionTime(.For(duration))`, ... `Config.Other { name, value }` |
+| `Admin.createPartitions`, `NewPartitions.increaseTo` | `kafka.create_partitions([NewPartitions { topic, total }], timeout)` |
+| `Admin.listConsumerGroups`, `inStates` | `kafka.list_groups(states)` |
+| `Admin.describeConsumerGroups` | `kafka.describe_groups(ids)`; assignments decoded in `MemberPartitions.Consumer` |
+| `Admin.deleteConsumerGroups`, `deleteConsumerGroupOffsets` | `kafka.delete_groups(ids)`, `kafka.delete_group_offsets(group_id, partitions)` |
+| `Admin.alterConsumerGroupOffsets`, `kafka-consumer-groups.sh --reset-offsets` | `kafka.alter_group_offsets`, `kafka.reset_group_offsets(group_id, partitions, .Earliest / .Latest / .Time(t) / .Offset(n))`; both refuse an active group |
+| `Admin.describeAcls`, `createAcls`, `deleteAcls`, `AclBindingFilter` | `kafka.describe_acls(filter)`, `create_acls(bindings)`, `delete_acls(filters)` with `AclFilter` (`PatternFilter.Match` is `PatternType.MATCH`) |
 | `StringSerializer`, `IntegerSerializer`, `LongSerializer`, `DoubleSerializer`, `ByteArraySerializer` | `Topic<str, ..>`, `i32`, `i64`, `f64`, `Vec<u8>` |
 | `KafkaAvroSerializer`, `KafkaAvroDeserializer` | `kafka.avro.writer`, `kafka.avro.decode` with `kafka.avro.Avro<T>` |
 | `auto.register.schemas`, `use.latest.version`, `normalize.schemas` | `WriterConfig.mode` (`.Register`, `.LookUp`, `.Latest`), `normalize` |

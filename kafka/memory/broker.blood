@@ -17,7 +17,9 @@
 /// like on a real broker (epochs and fencing, commit and abort markers, offsets that commit with the
 /// transaction, read_committed fetches up to the last stable offset), and so are idempotent
 /// sequence numbers (a retried batch is written once, a gap is `OUT_OF_ORDER_SEQUENCE_NUMBER`).
-/// CreateTopics and DeleteTopics are answered as a cluster of its size would.
+/// CreateTopics and DeleteTopics are answered as a cluster of its size would, and so are the admin
+/// APIs: topic and broker configs, CreatePartitions, group listing, describing and deleting,
+/// OffsetDelete, and ACLs (see `MemoryControl.set_authorizer`).
 ///
 /// It starts with one node, `MEMORY_NODE`. `MemoryControl.add_node` adds more; each node is
 /// `MEMORY_HOST` on its own port, and a request sent to a node that doesn't lead the partition or
@@ -74,7 +76,8 @@ pub service MemoryControl {
     fn drop_reply_next(api_key: i16);
     /// The next request for `api_key` is answered with `error` (for every topic or partition in
     /// it). Supported for Metadata, FindCoordinator, JoinGroup, SyncGroup, Heartbeat, OffsetCommit,
-    /// OffsetFetch, ListOffsets, Fetch, Produce, CreateTopics, DeleteTopics and the transaction APIs.
+    /// OffsetFetch, ListOffsets, Fetch, Produce, CreateTopics, DeleteTopics, the transaction APIs and
+    /// the admin APIs (configs, CreatePartitions, groups, OffsetDelete and ACLs).
     fn error_next(api_key: i16, error: kafka.protocol.ErrorCode);
     /// The next request for `api_key` is applied and answered, but the reply takes `by` (of
     /// `std.sys.Clock` time) to arrive. Longer than the client's request timeout, and the client
