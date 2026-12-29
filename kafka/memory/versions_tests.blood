@@ -287,3 +287,29 @@ test "memory: a Kafka 4.0 broker, with the raised minimums of KIP-896: everyday 
         }
     }
 }
+
+test "memory: a Kafka 4.0 broker speaks the consumer group protocol, each API in the newest version both speak" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        let ranges = kafka_4_0_versions()
+        MemoryControl.offer_versions(ranges)
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(1, "b")])?
+            let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"], protocol: .Consumer(ConsumerProtocol {}) })?
+            defer g.close()
+            let l = g.poll()?
+            let n = l.len()
+            check(g.commit(l.done())? == .Committed, "the member committed what it read")?
+            check(n == 2, "the member read both records")?
+            let _ = describe_consumer_group("g")?
+            let used: Vec<kafka.protocol.Api> = [
+                kafka.protocol.METADATA, kafka.protocol.FIND_COORDINATOR, kafka.protocol.CONSUMER_GROUP_HEARTBEAT,
+                kafka.protocol.CONSUMER_GROUP_DESCRIBE, kafka.protocol.OFFSET_FETCH, kafka.protocol.OFFSET_COMMIT,
+            ]
+            std.test.assert_eq_str("APIs not in the newest version both speak", std.text.join(not_newest(ranges, used), "; "), "")
+            assert MemoryControl.version_used(kafka.protocol.CONSUMER_GROUP_DESCRIBE.key) == 1
+            assert MemoryControl.version_used(kafka.protocol.METADATA.key) == 10
+            assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 0
+        }
+    }
+}
