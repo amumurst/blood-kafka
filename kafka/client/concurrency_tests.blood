@@ -209,8 +209,10 @@ test "broker: an idempotent send of many batches to every partition keeps each p
     provide { std.sys.Host, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
-            it_topics(it_names())?
-            scenario_batches_in_flight_keep_order(it_names())?
+            // Its own topic: other broker tests write to it-produce at the same time, between its batches.
+            let topics = ItTopics { produce: it_topic("it-flight"), offsets: it_topic("it-flight-offsets") }
+            it_topics(topics)?
+            scenario_batches_in_flight_keep_order(topics)?
         }
     }
 }
