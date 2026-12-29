@@ -7,7 +7,8 @@
     "type" : "long"
   }, {
     "name" : "customerId",
-    "type" : "string"
+    "type" : "string",
+    "aliases" : [ "customer", "cust_id" ]
   }, {
     "name" : "type",
     "type" : "string"
@@ -16,7 +17,9 @@
     "type" : {
       "type" : "enum",
       "name" : "Status",
-      "symbols" : [ "PLACED", "IN_TRANSIT", "Delivered" ]
+      "symbols" : [ "PLACED", "IN_TRANSIT", "Delivered" ],
+      "default" : "PLACED",
+      "aliases" : [ "State" ]
     }
   }, {
     "name" : "previous",
@@ -153,5 +156,66 @@
         "items" : "int"
       }
     }
-  } ]
+  }, {
+    "name" : "quantity",
+    "type" : "int",
+    "default" : 1
+  }, {
+    "name" : "unit",
+    "type" : "string",
+    "default" : "pcs"
+  }, {
+    "name" : "price",
+    "type" : "string",
+    "default" : "$5 \"each\" \\ ok"
+  }, {
+    "name" : "pick",
+    "type" : [ "string", "null" ],
+    "default" : "s"
+  }, {
+    "name" : "fallbackStatus",
+    "type" : "Status",
+    "default" : "IN_TRANSIT"
+  }, {
+    "name" : "amount",
+    "type" : {
+      "type" : "bytes",
+      "logicalType" : "decimal",
+      "precision" : 9,
+      "scale" : 2
+    },
+    "default" : "\u0001â"
+  }, {
+    "name" : "seenAt",
+    "type" : {
+      "type" : "long",
+      "logicalType" : "timestamp-millis"
+    },
+    "default" : 1700000000000
+  }, {
+    "name" : "score",
+    "type" : "double",
+    "default" : 1.5
+  }, {
+    "name" : "rush",
+    "type" : "boolean",
+    "default" : true
+  }, {
+    "name" : "labels",
+    "type" : {
+      "type" : "array",
+      "items" : "string"
+    },
+    "default" : [ "a", "b" ]
+  }, {
+    "name" : "firstLine",
+    "type" : "Line",
+    "default" : {
+      "sku" : "x",
+      "quantity" : 1,
+      "price" : "\u0000",
+      "tags" : { }
+    }
+  } ],
+  "aliases" : [ "Purchase", "legacy.Order" ]
 }

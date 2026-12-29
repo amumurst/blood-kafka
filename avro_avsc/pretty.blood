@@ -57,6 +57,14 @@ priv fn push_name(mut o: std.json.ObjectBuilder, full: str, space: str) -> str {
     ns
 }
 
+/// `aliases`, as Java writes them: short names for those in the type's namespace `ns`.
+priv fn push_aliases(mut o: std.json.ObjectBuilder, aliases: Vec<str>, ns: str) {
+    if aliases.len() == 0 { return }
+    let list = std.buf.new<std.json.Value>()
+    for a in aliases { std.buf.push(mut list, reference(a, ns)) }
+    o.push("aliases", .List { items: list })
+}
+
 priv fn seen(mut named: Vec<str>, name: str) -> bool {
     for n in named {
         if n == name { return true }
@@ -89,7 +97,7 @@ priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> st
         .Double => text("double")
         .Bytes => text("bytes")
         .String => text("string")
-        .Record { name, fields } => {
+        .Record { name, fields, aliases } => {
             if seen(mut named, name) { return reference(name, space) }
             let o = std.json.object()
             o.push("type", text("record"))
@@ -102,27 +110,32 @@ priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> st
                 if f.default is .Some { value: d } {
                     fo.push("default", default_value(d, name, f.name)?)
                 }
+                push_aliases(mut fo, f.aliases, "")
                 std.buf.push(mut list, fo.finish())
             }
             o.push("fields", .List { items: list })
+            push_aliases(mut o, aliases, inner)
             o.finish()
         }
-        .Enum { name, symbols } => {
+        .Enum { name, symbols, default, aliases } => {
             if seen(mut named, name) { return reference(name, space) }
             let o = std.json.object()
             o.push("type", text("enum"))
-            let _ = push_name(mut o, name, space)
+            let ns = push_name(mut o, name, space)
             let list = std.buf.new<std.json.Value>()
             for sym in symbols { std.buf.push(mut list, text(sym)) }
             o.push("symbols", .List { items: list })
+            if default is .Some { value: d } { o.push("default", text(d)) }
+            push_aliases(mut o, aliases, ns)
             o.finish()
         }
-        .Fixed { name, size } => {
+        .Fixed { name, size, aliases } => {
             if seen(mut named, name) { return reference(name, space) }
             let o = std.json.object()
             o.push("type", text("fixed"))
-            let _ = push_name(mut o, name, space)
+            let ns = push_name(mut o, name, space)
             o.push("size", std.json.Value.from_u64(size))
+            push_aliases(mut o, aliases, ns)
             o.finish()
         }
         .Array { items } => {
@@ -144,16 +157,20 @@ priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> st
         }
         .Logical { kind, base } => {
             let o = std.json.object()
+            let fixed_aliases: Vec<str> = []
+            let ns = space.clone()
             match s.node(base) {
-                .Fixed { name, size } => {
+                .Fixed { name, size, aliases } => {
                     if seen(mut named, name) { return reference(name, space) }
                     o.push("type", text("fixed"))
-                    let _ = push_name(mut o, name, space)
+                    ns = push_name(mut o, name, space)
                     o.push("size", std.json.Value.from_u64(size))
+                    fixed_aliases = aliases.clone()
                 }
                 _ => o.push("type", to_value(s, base, space, mut named)?)
             }
             push_logical(mut o, kind)
+            push_aliases(mut o, fixed_aliases, ns)
             o.finish()
         }
     }

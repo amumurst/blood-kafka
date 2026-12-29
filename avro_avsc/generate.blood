@@ -4,10 +4,18 @@
 /// and checked for drift.
 namespace avro.avsc
 
-/// An `.avsc` file to generate from: its path, named in the header, and its schema.
+/// An `.avsc` file to generate from: its path, named in the header, and its schema. `json`, the
+/// file's text, is optional: the `doc`s in it become doc comments (a `Schema` doesn't keep them).
 pub struct Source {
     pub path: str
     pub schema: avro.Schema
+    pub json: str = ""
+}
+
+/// A `doc` of the input: `key` is a type's full name, or `<full name>.<field>` for a field.
+priv struct Doc {
+    key: str
+    text: str
 }
 
 /// A named type of the input that becomes a Blood type.
@@ -43,6 +51,13 @@ pub fn generate(ns: str, sources: Vec<Source>) -> str fails { AvscError } {
         }
     }
     check_type_names(defs)?
+    let docs: Vec<Doc> = []
+    for src in sources {
+        if src.json != "" {
+            let v = try { std.json.Value.parse(src.json)? } catch { std.json.Bad { .. } => fail AvscError { reason: "${src.path} isn't JSON" } }
+            collect_docs(v, "", mut docs)
+        }
+    }
     let out = std.text.Builder.new()
     let paths: Vec<str> = []
     for src in sources { paths.push(src.path.clone()) }
@@ -52,8 +67,8 @@ pub fn generate(ns: str, sources: Vec<Source>) -> str fails { AvscError } {
     for d in defs {
         out.push_line("")
         match d.schema.node(d.at) {
-            .Record { name, fields } => write_record(mut out, d, name, fields, defs)?
-            .Enum { name, symbols } => write_enum(mut out, d, name, symbols)?
+            .Record { name, fields, aliases } => write_record(mut out, d, name, fields, aliases, defs, docs)?
+            .Enum { name, symbols, default, aliases } => write_enum(mut out, d, name, symbols, default, aliases, docs)?
             _ => {}
         }
     }
@@ -273,8 +288,9 @@ priv fn unit_attr(u: avro.Unit) -> str {
     }
 }
 
-/// The Blood type for node `at` of a field; `here` names the field in messages.
-priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str) -> FieldTy fails { AvscError } {
+/// The Blood type for node `at` of a field; `here` names the field in messages. `default` is the
+/// field's default when `at` is the field's own type, which decides how a union with null maps.
+priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str, default: Option<str>) -> FieldTy fails { AvscError } {
     match s.node(at) {
         .Null => fail AvscError { reason: "$here: null on its own has no Blood type" }
         .Boolean => FieldTy { text: "bool" }
@@ -287,23 +303,34 @@ priv fn field_ty(s: avro.Schema, at: u64, defs: Vec<TypeDef>, here: str) -> Fiel
         .Record { name, .. } | .Enum { name, .. } => FieldTy { text: blood_name(defs, name) }
         .Fixed { name, .. } => fail AvscError { reason: "$here: the fixed $name has no Blood type yet" }
         .Array { items } => {
-            let inner = field_ty(s, items, defs, here)?
+            let inner = field_ty(s, items, defs, here, .None)?
             FieldTy { text: "Vec<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
         }
         .Map { values } => {
-            let inner = field_ty(s, values, defs, here)?
+            let inner = field_ty(s, values, defs, here, .None)?
             FieldTy { text: "std.Map<str, ${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
         }
         .Union { branches } => {
             let names: Vec<str> = []
             for b in branches { names.push(describe(s, b)) }
             let listed = std.text.join(names, ", ")
+            let non_null = match default {
+                .Some(d) => d != "null"
+                .None => false
+            }
             if branches.len() == 2 && s.node(branches[0]) is .Null && !(s.node(branches[1]) is .Null) {
-                let inner = field_ty(s, branches[1], defs, here)?
+                if non_null {
+                    fail AvscError { reason: "$here: the union [$listed] has a default other than null, but an Option field with one writes [${names[1]}, null], which reads other bytes; put null second" }
+                }
+                let inner = field_ty(s, branches[1], defs, here, .None)?
                 return FieldTy { text: "Option<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
             }
-            if branches.len() == 2 && s.node(branches[1]) is .Null {
-                fail AvscError { reason: "$here: the union [$listed] has null second, but an Option field writes [null, ${names[0]}], which reads other bytes; put null first" }
+            if branches.len() == 2 && s.node(branches[1]) is .Null && !(s.node(branches[0]) is .Null) {
+                if !non_null {
+                    fail AvscError { reason: "$here: the union [$listed] has null second but no default other than null, and an Option field without one writes [null, ${names[0]}], which reads other bytes; put null first" }
+                }
+                let inner = field_ty(s, branches[0], defs, here, .None)?
+                return FieldTy { text: "Option<${inner.text}>", precision: inner.precision, scale: inner.scale, unit: inner.unit }
             }
             fail AvscError { reason: "$here: the union [$listed] has no Blood type yet; only a union of null and one other type has (an Option)" }
         }
@@ -337,44 +364,120 @@ priv fn push_attrs(mut out: std.text.Builder, indent: str, entries: Vec<str>) {
     }
 }
 
-priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: Vec<avro.FieldDef>, defs: Vec<TypeDef>) fails { AvscError } {
-    out.push_line("/// The Avro record `$name`.")
+/// `text` as a Blood string literal.
+priv fn literal(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$")
+    "\"$escaped\""
+}
+
+/// `aliases` as `@avro.Avro(aliases: ..)` says them: short for those in namespace `ns`.
+priv fn aliases_entry(aliases: Vec<str>, ns: str) -> str {
+    let names: Vec<str> = []
+    for a in aliases {
+        names.push(if avro.avsc.namespace_of(a) == ns { avro.avsc.short_name(a) } else { a.clone() })
+    }
+    "aliases: ${literal(std.text.join(names, ","))}"
+}
+
+/// Doc comment lines for `key`'s doc, or `fallback` if it has none.
+priv fn push_doc(mut out: std.text.Builder, indent: str, docs: Vec<Doc>, key: str, fallback: str) {
+    let text: str = for d in docs {
+        if d.key == key { break d.text.clone() }
+    } else { fallback.clone() }
+    if text == "" { return }
+    for line in text.lines() {
+        let l = line.trim()
+        out.push_line(if l == "" { "$indent///" } else { "$indent/// $l" })
+    }
+}
+
+/// The `doc`s of the schema JSON `v`, keyed by full name; `ns` is the enclosing namespace.
+priv fn collect_docs(v: std.json.Value, ns: str, mut out: Vec<Doc>) {
+    match v {
+        .List { items } => {
+            for i in 0u64..std.buf.len(items) { collect_docs(std.buf.get(items, i), ns, mut out) }
+        }
+        .Object { .. } => {
+            let kind = json_str(v, "type")
+            let name = json_str(v, "name")
+            let named = kind == "record" || kind == "error" || kind == "enum" || kind == "fixed"
+            if named && name != "" {
+                let space = json_str(v, "namespace")
+                let full = if name.contains(".") { name.clone() } else {
+                    let n = if v.get_view("namespace") is .Some { space } else { ns.clone() }
+                    if n == "" { name.clone() } else { "$n.$name" }
+                }
+                let doc = json_str(v, "doc")
+                if doc != "" { out.push(Doc { key: full.clone(), text: doc }) }
+                let inner = avro.avsc.namespace_of(full)
+                let fields = try { v.get("fields")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                if fields is .List { items } {
+                    for i in 0u64..std.buf.len(items) {
+                        let f = std.buf.get(items, i)
+                        let fdoc = json_str(f, "doc")
+                        if fdoc != "" { out.push(Doc { key: "$full.${json_str(f, "name")}", text: fdoc }) }
+                        if f.get_view("type") is .Some { value: t } { collect_docs(t, inner, mut out) }
+                    }
+                }
+                return
+            }
+            for key in ["type", "items", "values"] {
+                if v.get_view(key) is .Some { value: t } { collect_docs(t, ns, mut out) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The string at `key` of the JSON object `v`, or `""`.
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn write_record(mut out: std.text.Builder, d: TypeDef, name: str, fields: Vec<avro.FieldDef>, aliases: Vec<str>, defs: Vec<TypeDef>, docs: Vec<Doc>) fails { AvscError } {
+    push_doc(mut out, "", docs, name, "The Avro record `$name`.")
     out.push_line("@derive(avro.Avro)")
-    out.push_line("@avro.Avro(name: \"$name\")")
+    let type_attrs: Vec<str> = ["name: \"$name\""]
+    if aliases.len() > 0 { type_attrs.push(aliases_entry(aliases, avro.avsc.namespace_of(name))) }
+    push_attrs(mut out, "", type_attrs)
     out.push_line("pub struct ${d.blood} {")
     let taken: Vec<str> = []
     for f in fields {
         let here = "$name.${f.name}"
-        let ty = field_ty(d.schema, f.node, defs, here)?
+        let ty = field_ty(d.schema, f.node, defs, here, f.default)?
         let blood = snake_case(f.name)
         if taken.contains(blood) {
             fail AvscError { reason: "$here: two fields of $name would both be the Blood field `$blood`" }
         }
         taken.push(blood.clone())
         let optional = ty.text.starts_with("Option<")
-        if f.default is .Some { value: dv } {
-            if !(optional && dv.trim() == "null") {
-                let compact = try { std.json.Value.parse(dv)?.encode() } catch { std.json.Bad { .. } => dv.trim() }
-                out.push_line("    /// Avro default: `$compact`. The derive doesn't carry defaults other than null yet.")
-            }
-        }
+        push_doc(mut out, "    ", docs, here, "")
         let attrs: Vec<str> = []
         if blood != f.name { attrs.push("name: \"${f.name}\"") }
+        if f.aliases.len() > 0 { attrs.push(aliases_entry(f.aliases, "")) }
         if ty.precision > 0 {
             attrs.push("precision: ${ty.precision}")
             attrs.push("scale: ${ty.scale}")
         }
         if ty.unit != "" { attrs.push("unit: \"${ty.unit}\"") }
+        if f.default is .Some { value: dv } {
+            if !(optional && dv == "null") { attrs.push("default: ${literal(dv)}") }
+        }
         push_attrs(mut out, "    ", attrs)
         out.push_line("    pub ${ident(blood)}: ${ty.text}")
     }
     out.push_line("}")
 }
 
-priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Vec<str>) fails { AvscError } {
-    out.push_line("/// The Avro enum `$name`.")
+priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Vec<str>, default: Option<str>, aliases: Vec<str>, docs: Vec<Doc>) fails { AvscError } {
+    push_doc(mut out, "", docs, name, "The Avro enum `$name`.")
     out.push_line("@derive(avro.Avro, Copy, Eq)")
-    out.push_line("@avro.Avro(name: \"$name\")")
+    let type_attrs: Vec<str> = ["name: \"$name\""]
+    if aliases.len() > 0 { type_attrs.push(aliases_entry(aliases, avro.avsc.namespace_of(name))) }
+    push_attrs(mut out, "", type_attrs)
     out.push_line("pub enum ${d.blood} {")
     let taken: Vec<str> = []
     for sym in symbols {
@@ -383,7 +486,10 @@ priv fn write_enum(mut out: std.text.Builder, d: TypeDef, name: str, symbols: Ve
             fail AvscError { reason: "$name: the symbol $sym would be the variant `$variant`, which another symbol already is or which can't be a name" }
         }
         taken.push(variant.clone())
-        if variant != sym { out.push_line("    @avro.Avro(name: \"$sym\")") }
+        let attrs: Vec<str> = []
+        if variant != sym { attrs.push("name: \"$sym\"") }
+        if default == .Some(sym.clone()) { attrs.push("fallback: true") }
+        push_attrs(mut out, "    ", attrs)
         out.push_line("    ${ident(variant)}")
     }
     out.push_line("}")

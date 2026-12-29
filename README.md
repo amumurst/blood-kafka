@@ -336,13 +336,15 @@ blood run avsc.main -- pretty some.avsc      # print a schema in the layout `wri
 `gen` writes the Blood source (to stdout without `--out`), and `check` exits 1 when the file isn't what `gen` would
 write, for CI. Each record becomes a `@derive(avro.Avro)` struct and each enum a payload-free enum, both with
 `@avro.Avro(name: "<full name>")`. Types come in the order the schemas first define them, and a named type shared
-by several files must be the same in each. The output depends only on the arguments, so it can be checked in.
+by several files must be the same in each. A file may refer by name to a type another of the files defines, in any
+order: each is parsed once the files it refers to are (`avro.Schema.parse_with(json, known)`). The output depends
+only on the arguments, so it can be checked in.
 
 | Avro | Blood |
 |---|---|
 | `boolean`, `int`, `long`, `float`, `double`, `string` | `bool`, `i32`, `i64`, `f32`, `f64`, `str` |
 | `bytes` | `avro.Bytes` |
-| `["null", T]` | `Option<T>` |
+| `["null", T]`, or `[T, "null"]` with a default other than null | `Option<T>` |
 | `array`, `map` | `Vec<T>`, `std.Map<str, T>` |
 | `record`, `enum` | a struct, an enum, named by the Avro name without its namespace |
 | `date`, `uuid` (on a `string`) | `std.time.Date`, `std.Uuid` |
@@ -355,14 +357,21 @@ Names: a type becomes PascalCase (`order_line` gives `OrderLine`), a field snake
 Avro name wherever it differs. A field named like a Blood keyword is written `r#type`. Namespaces are dropped from
 Blood type names, so two types with the same short name (`a.Address`, `b.Address`) fail instead of clashing.
 
-The generated types' schemas have the input's canonical form, and the same JSON when the input is in the form the
-derive writes. `avsc/testdata/shop.Order.avsc` covers every row: it generates `avsc/fixture/shop.blood`, and the
-types there write the file back byte for byte (`avsc/main_tests.blood`). What the derive can't express fails,
-naming the field: unions other than `["null", T]`, including `[T, "null"]` (null second reads other bytes), a
-`fixed` (also as a uuid or a decimal), a decimal above precision 38, and a record that contains itself. An `Option`
-field always has default `null`, so an input `["null", T]` without one gets it; other defaults are dropped, and kept
-in a doc comment, until the derive carries them. Docs and aliases in the input aren't carried over. Each file must be
-whole: a file that only refers to a type defined in another file doesn't parse.
+Field defaults become `@avro.Avro(default: "<json>")`, type and field aliases `@avro.Avro(aliases: "a,b")`, and an
+enum's default `@avro.Avro(fallback: true)` on its variant (see "Evolving a schema" above). A `doc` becomes a doc
+comment; a type without one gets `/// The Avro record ...`. Docs aren't part of a derived schema, so they don't
+come back out.
+
+The generated types' schemas have the input's canonical form, and the same JSON, defaults and aliases included,
+when the input is in the form the derive writes. `Schema.parse` keeps a default without the whitespace between its
+tokens, so the layout of the input doesn't matter. `avsc/testdata/shop.Order.avsc` covers every row, defaults of
+every kind, aliases and an enum default, and `avsc/testdata/refs/billing.Invoice.avsc` refers to its types and
+carries docs. Both generate `avsc/fixture/shop.blood`, and the types there write `shop.Order.avsc` back byte for byte
+(`avsc/main_tests.blood`). What the derive can't express fails, naming the field: other unions, including
+`[T, "null"]` without a default other than null and `["null", T]` with one (the derive writes those the other way
+round, which reads other bytes), a `fixed` (also as a uuid or a decimal), a decimal above precision 38, and a record
+that contains itself. An `Option` field without a default gets `null`, so an input `["null", T]` without one gets it
+too.
 
 ## Transactions
 

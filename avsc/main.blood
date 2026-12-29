@@ -46,22 +46,51 @@ priv fn parse_args(args: Vec<str>) -> Args fails { avro.avsc.AvscError } {
     a
 }
 
-/// The schema in `path`, failing with the path in the message.
-priv fn read_schema(path: str) -> avro.Schema needs { std.sys.Fs } fails { avro.avsc.AvscError } {
-    let text = try { std.sys.Fs.read_text(path)? } catch {
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { avro.avsc.AvscError } {
+    try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail avro.avsc.AvscError { reason: "$path: ${kind.message()}" }
         std.Malformed { .. } => fail avro.avsc.AvscError { reason: "$path isn't UTF-8" }
     }
-    try { avro.Schema.parse(text)? } catch {
-        avro.AvroError { reason } => fail avro.avsc.AvscError { reason: "$path: $reason" }
+}
+
+/// The files in `paths` as sources, in that order. A file may refer by name to a type another of
+/// the files defines: each is parsed once the files it refers to are, whatever their order.
+priv fn read_sources(paths: Vec<str>) -> Vec<avro.avsc.Source> needs { std.sys.Fs } fails { avro.avsc.AvscError } {
+    let texts: Vec<str> = []
+    for p in paths { texts.push(read_text(p)?) }
+    let parsed: Vec<Option<avro.Schema>> = []
+    for _ in paths { parsed.push(.None) }
+    let known: Vec<avro.Schema> = []
+    let left = paths.len()
+    while left > 0 {
+        let progress = false
+        let last_error = ""
+        for i in 0u64..paths.len() {
+            if parsed[i] is .Some { continue }
+            let r: Result<avro.Schema, avro.AvroError> = try avro.Schema.parse_with(texts[i], known)
+            match r {
+                .Ok(s) => {
+                    known.push(s.clone())
+                    parsed[i] = .Some(s)
+                    left -= 1
+                    progress = true
+                }
+                .Err(e) => last_error = "${paths[i]}: ${e.reason}"
+            }
+        }
+        if !progress { fail avro.avsc.AvscError { reason: last_error } }
     }
+    let out: Vec<avro.avsc.Source> = []
+    for i in 0u64..paths.len() {
+        let .Some(schema) = parsed[i] else { continue }
+        out.push(avro.avsc.Source { path: paths[i].clone(), schema: schema.clone(), json: texts[i].clone() })
+    }
+    out
 }
 
 priv fn generated(a: Args) -> str needs { std.sys.Fs } fails { avro.avsc.AvscError } {
     if a.ns == "" { fail avro.avsc.AvscError { reason: "--namespace is required" } }
-    let sources: Vec<avro.avsc.Source> = []
-    for f in a.files { sources.push(avro.avsc.Source { path: f.clone(), schema: read_schema(f)? }) }
-    avro.avsc.generate(a.ns, sources)?
+    avro.avsc.generate(a.ns, read_sources(a.files)?)?
 }
 
 /// Runs one command; `args[0]` is the command.
@@ -92,7 +121,7 @@ pub fn run(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
             }
             "pretty" => {
                 let out = std.text.Builder.new()
-                for f in a.files { out.push_str(avro.avsc.avsc_text(read_schema(f)?)?) }
+                for src in read_sources(a.files)? { out.push_str(avro.avsc.avsc_text(src.schema)?) }
                 Outcome { code: 0, stdout: out.to_str() }
             }
             other => usage("unknown command $other")

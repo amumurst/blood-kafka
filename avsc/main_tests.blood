@@ -1,8 +1,10 @@
-// avsc/testdata/shop.Order.avsc is the input of avsc/fixture/shop.blood (generated, checked in) and
-// also what the generated types must write back, byte for byte.
+// avsc/testdata/shop.Order.avsc and refs/billing.Invoice.avsc (which refers to types of the first) are
+// the input of avsc/fixture/shop.blood (generated, checked in). shop.Order.avsc is also what the
+// generated types must write back, byte for byte: defaults, aliases and the enum default included.
 namespace avsc
 
 priv const ORDER_AVSC: str = "avsc/testdata/shop.Order.avsc"
+priv const INVOICE_AVSC: str = "avsc/testdata/refs/billing.Invoice.avsc"
 priv const FIXTURE: str = "avsc/fixture/shop.blood"
 
 priv fn read(path: str) -> str needs { std.sys.Fs } fails { avro.avsc.AvscError } {
@@ -16,7 +18,7 @@ priv fn parse(json: str) -> avro.Schema fails { avro.avsc.AvscError } {
     try { avro.Schema.parse(json)? } catch { avro.AvroError { reason } => fail avro.avsc.AvscError { reason } }
 }
 
-test "round trip: the types generated from an .avsc file write that file back, byte for byte" {
+test "round trip: the types generated from an .avsc file write that file back, byte for byte, defaults and aliases too" {
     provide { std.sys.SystemFs } {
         let input = parse(read(ORDER_AVSC)?)?
         let derived = avsc.fixture.Order.avro_schema()
@@ -26,9 +28,21 @@ test "round trip: the types generated from an .avsc file write that file back, b
     }
 }
 
+test "round trip: a type from a file that refers to another file's types has that file's schema" {
+    provide { std.sys.SystemFs } {
+        let order = parse(read(ORDER_AVSC)?)?
+        let text = read(INVOICE_AVSC)?
+        let input = try { avro.Schema.parse_with(text, [order])? } catch { avro.AvroError { reason } => fail avro.avsc.AvscError { reason } }
+        let derived = avsc.fixture.Invoice.avro_schema()
+        assert derived.canonical() == input.canonical()
+        assert derived.json() == input.json()
+    }
+}
+
 test "golden: generating from the .avsc file again gives the checked-in Blood source" {
     provide { std.sys.SystemFs } {
-        let out = run(["check", "--namespace", "avsc.fixture", "--out", FIXTURE, ORDER_AVSC])
+        // The file that refers to the other comes first: the inputs parse in dependency order.
+        let out = run(["check", "--namespace", "avsc.fixture", "--out", FIXTURE, INVOICE_AVSC, ORDER_AVSC])
         assert out.stderr == ""
         assert out.code == 0
     }
@@ -46,6 +60,9 @@ test "round trip: data written by a generated type reads with the .avsc schema" 
             ref: try { std.Uuid.parse("0190e9a3-4b4c-7d2e-9f10-123456789abc")? } catch { std.Malformed { .. } => fail avro.avsc.AvscError { reason: "uuid" } }
             payload: avro.Bytes { data: [1u8, 2u8] }, billing: avsc.fixture.Address { street: "Main St 1", zip: .Some("0150") }
             shipping: .None, discounts: [], weights: [0.5], gift: true, ratio: 1.5, counts: std.Map.new<str, i64>(), grid: [[1, 2], []]
+            quantity: 3, unit: "kg", price: "9", pick: .None, fallback_status: .Delivered, amount: avro.Decimal { unscaled: 5, scale: 2 }
+            seen_at: std.time.Timestamp { ns: 0 }, score: 2.5, rush: false, labels: ["x"]
+            first_line: avsc.fixture.Line { sku: "y", quantity: 1, price: avro.Decimal { unscaled: 0, scale: 2 }, tags: std.Map.new<str, str>() }
         }
         let bytes = try { avro.encode(order)? } catch { avro.AvroError { reason } => fail avro.avsc.AvscError { reason } }
         let back = try { avro.decode<avsc.fixture.Order>(input, bytes)? } catch { avro.AvroError { reason } => fail avro.avsc.AvscError { reason } }
@@ -72,5 +89,9 @@ test "cli: gen writes the file check compares, pretty reformats, and mistakes ex
         assert run(["frob", "/a.avsc"]).code == 2
         assert run(["gen", "--namespace", "t", "/missing.avsc"]).code == 1
         assert run(["--help"]).stdout.starts_with("usage: blood run avsc.main")
+        std.sys.write_text("/b.avsc", "{\"type\":\"record\",\"name\":\"x.B\",\"fields\":[{\"name\":\"s\",\"type\":\"S\"}]}")?
+        assert run(["gen", "--namespace", "t", "/b.avsc", "/a.avsc"]).stdout.contains("pub struct B {\n    pub s: S\n}")
+        let unknown = run(["gen", "--namespace", "t", "/b.avsc"])
+        assert unknown.code == 1 && unknown.stderr == "/b.avsc: schema: unknown type x.S"
     }
 }

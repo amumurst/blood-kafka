@@ -1,0 +1,16 @@
+namespace avro
+
+test "parse_with: a schema may refer to the named types of known schemas; its own come first" {
+    let common = Schema.parse("{\"type\":\"record\",\"name\":\"shop.Money\",\"fields\":[{\"name\":\"c\",\"type\":{\"type\":\"enum\",\"name\":\"Cur\",\"symbols\":[\"NOK\"]}}]}")?
+    let order = Schema.parse_with("{\"type\":\"record\",\"name\":\"shop.Order\",\"fields\":[{\"name\":\"m\",\"type\":\"Money\"},{\"name\":\"c\",\"type\":\"shop.Cur\"}]}", [common.clone()])?
+    assert order.canonical() == "{\"name\":\"shop.Order\",\"type\":\"record\",\"fields\":[{\"name\":\"m\",\"type\":{\"name\":\"shop.Money\",\"type\":\"record\",\"fields\":[{\"name\":\"c\",\"type\":{\"name\":\"shop.Cur\",\"type\":\"enum\",\"symbols\":[\"NOK\"]}}]}},{\"name\":\"c\",\"type\":\"shop.Cur\"}]}"
+    let own = Schema.parse_with("{\"type\":\"record\",\"name\":\"shop.A\",\"fields\":[{\"name\":\"c\",\"type\":{\"type\":\"enum\",\"name\":\"Cur\",\"symbols\":[\"SEK\"]}},{\"name\":\"d\",\"type\":\"Cur\"}]}", [common.clone()])?
+    assert own.canonical().contains("SEK") && !own.canonical().contains("NOK")
+    let unknown = try { let _ = Schema.parse_with("{\"type\":\"record\",\"name\":\"B\",\"fields\":[{\"name\":\"x\",\"type\":\"Nope\"}]}", [common.clone()])?; "" } catch { e => e.reason }
+    assert unknown == "schema: unknown type Nope"
+}
+
+test "parse: a default keeps no whitespace between its tokens" {
+    let s = Schema.parse("{\"type\":\"record\",\"name\":\"A\",\"fields\":[{\"name\":\"t\",\"type\":{\"type\":\"array\",\"items\":\"string\"},\"default\":[ \"a b\" ,\n \"c\" ]}]}")?
+    assert s.json() == "{\"name\":\"A\",\"type\":\"record\",\"fields\":[{\"name\":\"t\",\"type\":{\"type\":\"array\",\"items\":\"string\"},\"default\":[\"a b\",\"c\"]}]}"
+}

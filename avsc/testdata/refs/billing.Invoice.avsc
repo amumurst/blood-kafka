@@ -1,0 +1,23 @@
+{
+  "type" : "record",
+  "name" : "Invoice",
+  "namespace" : "billing",
+  "doc" : "An invoice for one order.\nSent once a month.",
+  "fields" : [ {
+    "name" : "order",
+    "type" : "shop.Order",
+    "doc" : "The order it bills."
+  }, {
+    "name" : "address",
+    "type" : "Address"
+  }, {
+    "name" : "total",
+    "type" : {
+      "type" : "bytes",
+      "logicalType" : "decimal",
+      "precision" : 12,
+      "scale" : 2
+    },
+    "default" : "\u0000"
+  } ]
+}

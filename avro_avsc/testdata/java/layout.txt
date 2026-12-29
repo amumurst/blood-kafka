@@ -24,7 +24,8 @@
       "size" : 4,
       "logicalType" : "decimal",
       "precision" : 9,
-      "scale" : 2
+      "scale" : 2,
+      "aliases" : [ "Cash" ]
     }
   }, {
     "name" : "f2",
@@ -40,7 +41,9 @@
         "type" : {
           "type" : "enum",
           "name" : "S",
-          "symbols" : [ "A", "B" ]
+          "symbols" : [ "A", "B" ],
+          "default" : "B",
+          "aliases" : [ "T", "shop.U" ]
         }
       }, {
         "name" : "y",
@@ -54,7 +57,8 @@
           "fields" : [ ]
         }
       } ]
-    }
+    },
+    "aliases" : [ "row", "item" ]
   }, {
     "name" : "s2",
     "type" : "other.S"
@@ -106,5 +110,20 @@
     "name" : "u",
     "type" : "string",
     "default" : "é\u0001"
-  } ]
+  }, {
+    "name" : "deep",
+    "type" : {
+      "type" : "record",
+      "name" : "Deep",
+      "fields" : [ {
+        "name" : "a",
+        "type" : "int",
+        "default" : 1
+      } ]
+    },
+    "default" : {
+      "a" : 2
+    }
+  } ],
+  "aliases" : [ "OldEvent", "legacy.Event" ]
 }
