@@ -478,6 +478,12 @@ priv fn consumer_reconcile(mut g: GroupConsumer, move target: Vec<kafka.protocol
         g.live.consumer.target = .Some(target)
     }
     if gone.is_empty() && added.is_empty() {
+        if !unresolved {
+            // Acknowledge it anyway, as the Java client does: the coordinator may think this member
+            // still holds partitions it sent earlier and that `poll` never took over.
+            g.live.consumer.reported = .None
+            g.live.consumer.urgent = true
+        }
         return (gone, added)
     }
     if !gone.is_empty() {

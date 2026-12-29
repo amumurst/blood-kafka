@@ -1,0 +1,374 @@
+namespace kafka
+
+// Two GroupConsumers on the consumer group protocol (KIP-848) in one group on the memory broker,
+// interleaved by the test. The steps are drawn: polls with every lease ending, commits, ticks,
+// clock moves past the heartbeat interval or the session, a member leaving and a new one joining,
+// more records, and heartbeat faults (a lost reply, FENCED_MEMBER_EPOCH, UNKNOWN_MEMBER_ID). After
+// every step the test checks that:
+// - no partition is owned by both members while the broker counts both at the epoch they think
+//   they are at;
+// - committed offsets never go down and never pass what was processed;
+// - a commit said Committed only if the broker holds it;
+// - the broker never took a commit for a partition the member didn't own (`foreign_commits`).
+// At the end a drain must deliver and commit everything, with the partitions split between the two
+// members at the group's epoch.
+//
+// Each seed runs KIP848_TRIALS trials; `blood test --seeds 0:200 -k "model: consumer protocol"`
+// runs a longer campaign.
+
+const KIP848_TRIALS: u64 = 100
+const KIP848_STEPS: u64 = 24
+const KIP848_GROUP: str = "kip"
+
+fn kip848_model_config() -> GroupConfig {
+    GroupConfig { group_id: KIP848_GROUP, topics: ["t"], consumer: ConsumerConfig { max_wait: std.time.millis(0) }, protocol: .Consumer(ConsumerProtocol {}) }
+}
+
+fn draw_kip848_step(mut t: std.Tape) -> PairStep {
+    PairStep { kind: t.pick(17), who: t.pick(2), x: t.pick(3), y: t.pick(4), w: t.pick(3) }
+}
+
+struct KipModel {
+    produced: Vec<Vec<str>>
+    delivered: Vec<Vec<bool>>
+    /// The offset after the last record either member handed back as processed.
+    marked: Vec<i64>
+    committed: Vec<i64>
+    next_value: u64 = 0
+    log: Vec<str> = []
+    violation: Option<str> = .None
+}
+
+fn KipModel.new() -> KipModel {
+    let produced: Vec<Vec<str>> = []
+    let delivered: Vec<Vec<bool>> = []
+    let marked: Vec<i64> = []
+    let committed: Vec<i64> = []
+    for _ in 0..TWO_MEMBER_PARTITIONS.to_u64() {
+        produced.push([])
+        delivered.push([])
+        marked.push(0)
+        committed.push(-1)
+    }
+    KipModel { produced, delivered, marked, committed }
+}
+
+fn KipModel.note(mut m: KipModel, move line: str) {
+    m.log.push(line)
+}
+
+fn KipModel.violate(mut m: KipModel, move why: str) {
+    if m.violation.is_none() {
+        m.violation = .Some(why)
+    }
+}
+
+fn KipModel.produce(mut m: KipModel, partition: i32, count: u64) needs { Kafka } {
+    for _ in 0..count {
+        let v = "v${m.next_value}"
+        m.next_value += 1
+        let sent = try send_plain([memory_record(partition, v)])
+        match move sent {
+            .Ok(_) => {
+                m.produced[partition.to_u64()].push(v)
+                m.delivered[partition.to_u64()].push(false)
+            }
+            .Err(e) => m.violate("produce failed: ${e.show()}")
+        }
+    }
+    m.note("produce p$partition x$count")
+}
+
+fn KipModel.deliver(mut m: KipModel, r: ConsumerRecord, who: str) {
+    let p = r.partition.to_u64()
+    if p >= m.produced.len() || r.offset < 0 || r.offset.to_u64() >= m.produced[p].len() {
+        m.violate("$who got a record nobody produced: p${r.partition}@${r.offset}")
+        return
+    }
+    if text(r.value) != m.produced[p][r.offset.to_u64()] {
+        m.violate("$who got p${r.partition}@${r.offset} as ${text(r.value)}")
+    }
+    m.delivered[p][r.offset.to_u64()] = true
+}
+
+/// Whether the broker counts `g` as a member at the epoch `g` thinks it is at.
+fn kip848_current(g: GroupConsumer) -> bool needs { MemoryControl } {
+    g.member_id() != "" && MemoryControl.member_epoch(KIP848_GROUP, g.member_id()) == g.generation_id()
+}
+
+fn KipModel.check(mut m: KipModel, a: GroupConsumer, b: GroupConsumer) needs { MemoryControl } {
+    if kip848_current(a) && kip848_current(b) {
+        for p in owned_partitions(a) {
+            if owned_partitions(b).contains(p) {
+                m.violate("p$p is owned by both members (A at ${a.generation_id()}, B at ${b.generation_id()})")
+            }
+        }
+    }
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        let i = p.to_u64()
+        let c = MemoryControl.committed(KIP848_GROUP, "t", p)
+        if c < m.committed[i] {
+            m.violate("p$p: the committed offset went down from ${m.committed[i]} to $c")
+        }
+        if c > m.marked[i] {
+            m.violate("p$p: committed $c, past what was processed (${m.marked[i]})")
+        }
+        m.committed[i] = c
+    }
+    let foreign = MemoryControl.foreign_commits(KIP848_GROUP)
+    if foreign > 0 {
+        m.violate("the broker took $foreign commits for partitions the committing member didn't own")
+    }
+}
+
+/// After a commit said Committed: the broker holds every accepted offset.
+priv fn KipModel.judge_commit(mut m: KipModel, g: GroupConsumer, c: Commit, who: str) needs { MemoryControl } {
+    if c != .Committed {
+        return
+    }
+    for o in g.processed() {
+        let held = MemoryControl.committed(KIP848_GROUP, o.topic, o.partition)
+        if held < o.offset {
+            m.violate("$who: commit said Committed, but p${o.partition} is committed at $held, not ${o.offset}")
+        }
+    }
+}
+
+/// A poll by one member, then the lease ends (`x`: done, a prefix, release) and goes back (`w`:
+/// commit, accept, retry).
+fn KipModel.lease(mut m: KipModel, mut g: GroupConsumer, s: PairStep, who: str) needs { Kafka, MemoryControl } {
+    let accepted = g.processed()
+    let polled = try g.poll()
+    let lease = match move polled {
+        .Ok(l) => l
+        .Err(e) => {
+            m.note("$who poll failed: ${e.show()}")
+            return
+        }
+    }
+    if lease.rebalance is .Some(r) && !r.lost {
+        // Commit before revoke: what the member accepted on a partition it gave back is committed.
+        for o in accepted {
+            let revoked = r.revoked.any { tp => tp.topic == o.topic && tp.partition == o.partition }
+            let held = MemoryControl.committed(KIP848_GROUP, o.topic, o.partition)
+            if revoked && held < o.offset {
+                m.violate("$who gave p${o.partition} back with p${o.partition}@${o.offset} accepted but only $held committed")
+            }
+        }
+    }
+    let moved = match lease.rebalance {
+        .Some(r) => " (+${r.assigned.len()} -${r.revoked.len()}${if r.lost { " lost" } else { "" }})"
+        .None => ""
+    }
+    let n = lease.len()
+    for i in 0..n {
+        m.deliver(lease.records[i], who)
+    }
+    let count = match s.x {
+        0 => n
+        1 => if n == 0 { 0 } else { s.y % n + 1 }
+        _ => 0
+    }
+    if s.w < 2 {
+        for i in 0..count {
+            let r = lease.records[i]
+            if r.offset + 1 > m.marked[r.partition.to_u64()] {
+                m.marked[r.partition.to_u64()] = r.offset + 1
+            }
+        }
+    }
+    let p = if count == n { lease.done() } else if count == 0 { lease.release() } else { lease.done_through(count - 1) }
+    let head = "$who poll $n$moved, process $count"
+    match s.w {
+        0 => {
+            let r = try g.commit(p)
+            match r {
+                .Ok(c) => {
+                    m.note("$head, commit -> $c")
+                    m.judge_commit(g, c, who)
+                }
+                .Err(e) => m.note("$head, commit failed: ${e.show()}")
+            }
+        }
+        1 => m.note("$head, accept -> ${g.accept(p)}")
+        _ => m.note("$head, retry -> ${g.retry(p)}")
+    }
+}
+
+/// One step on member `g` (named `who`). Kinds 0 to 6 are leases; 12 and 13 replace the member and
+/// are handled by the caller.
+fn KipModel.step(mut m: KipModel, mut g: GroupConsumer, s: PairStep, who: str) needs { Kafka, MemoryControl, std.sys.Clock } {
+    let beat = kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key
+    match s.kind {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => m.lease(mut g, s, who)
+        7 => {
+            let r = try g.commit_accepted()
+            match r {
+                .Ok(c) => {
+                    m.note("$who commit_accepted -> $c")
+                    m.judge_commit(g, c, who)
+                }
+                .Err(e) => m.note("$who commit_accepted failed: ${e.show()}")
+            }
+        }
+        8 => {
+            let r = try g.tick()
+            match r {
+                .Ok(b) => m.note("$who tick -> $b")
+                .Err(e) => m.note("$who tick failed: ${e.show()}")
+            }
+        }
+        9 => {
+            std.sys.Clock.sleep(std.time.millis(5_001))
+            m.note("advance 5 s")
+        }
+        10 => {
+            std.sys.Clock.sleep(std.time.seconds(50))
+            m.note("advance 50 s")
+        }
+        11 => m.produce((s.x + s.y).to_i32() % TWO_MEMBER_PARTITIONS, s.y + 1)
+        14 => {
+            MemoryControl.drop_reply_next(beat)
+            m.note("the next heartbeat reply is lost")
+        }
+        15 => {
+            MemoryControl.error_next(beat, .FencedMemberEpoch)
+            m.note("the next heartbeat is fenced")
+        }
+        _ => {
+            MemoryControl.error_next(beat, .UnknownMemberId)
+            m.note("the next heartbeat's member is unknown")
+        }
+    }
+}
+
+/// Polls both members in turn, committing everything, until every record is committed and the two
+/// members split the partitions at the group's epoch.
+fn KipModel.drain(mut m: KipModel, mut a: GroupConsumer, mut b: GroupConsumer) needs { Kafka, MemoryControl, std.sys.Clock } {
+    let all = PairStep { kind: 0, who: 0, x: 0, y: 0, w: 0 }
+    for round in 0..40 {
+        if m.settled(a, b) {
+            m.note("drain: settled after $round rounds")
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5_001))
+        m.lease(mut a, all, "A")
+        m.lease(mut b, all, "B")
+        m.check(a, b)
+        if m.violation.is_some() {
+            return
+        }
+    } else {
+        m.violate("drain: not settled after 40 rounds: A owns ${owned_partitions(a)} at ${a.generation_id()}, B owns ${owned_partitions(b)} at ${b.generation_id()}, group at ${MemoryControl.generation(KIP848_GROUP)}; the broker has A at ${MemoryControl.member_epoch(KIP848_GROUP, a.member_id())} owning ${MemoryControl.assignment_of(KIP848_GROUP, a.member_id()).len()}, B at ${MemoryControl.member_epoch(KIP848_GROUP, b.member_id())} owning ${MemoryControl.assignment_of(KIP848_GROUP, b.member_id()).len()}")
+    }
+    for p in 0..m.produced.len() {
+        for o in 0..m.produced[p].len() {
+            if !m.delivered[p][o] {
+                m.violate("p$p@$o (${m.produced[p][o]}) was never delivered")
+            }
+        }
+    }
+}
+
+fn KipModel.settled(m: KipModel, a: GroupConsumer, b: GroupConsumer) -> bool needs { MemoryControl } {
+    let epoch = MemoryControl.generation(KIP848_GROUP)
+    if a.generation_id() != epoch || b.generation_id() != epoch || !kip848_current(a) || !kip848_current(b) {
+        return false
+    }
+    if owned_partitions(a).len() + owned_partitions(b).len() != TWO_MEMBER_PARTITIONS.to_u64() {
+        return false
+    }
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        if MemoryControl.committed(KIP848_GROUP, "t", p) != m.produced[p.to_u64()].len().to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+fn run_kip848_model(steps: [PairStep]) -> KipModel needs { Kafka, MemoryControl, std.sys.Clock } {
+    let m = KipModel.new()
+    for p in 0..TWO_MEMBER_PARTITIONS {
+        m.produce(p, 2)
+    }
+    let made_a = try GroupConsumer.new(kip848_model_config())
+    let a0 = match move made_a {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            return m
+        }
+    }
+    let made_b = try GroupConsumer.new(kip848_model_config())
+    let b0 = match move made_b {
+        .Ok(g) => g
+        .Err(e) => {
+            m.violate("GroupConsumer.new failed: ${e.show()}")
+            let _ = a0.close()
+            return m
+        }
+    }
+    loop (a: GroupConsumer = a0, b: GroupConsumer = b0, i: u64 = 0) {
+        if i == steps.len() || m.violation.is_some() {
+            if m.violation.is_none() {
+                m.drain(mut a, mut b)
+            }
+            let _ = a.close()
+            let _ = b.close()
+            break
+        }
+        let s = steps[i]
+        if s.kind == 12 || s.kind == 13 {
+            // The member leaves (close, which commits what it accepted) and a new consumer takes its place.
+            let fresh = try GroupConsumer.new(kip848_model_config())
+            match move fresh {
+                .Ok(n) => {
+                    if s.who == 0 {
+                        m.note("A leaves, a new A starts")
+                        let _ = a.close()
+                        m.check(n, b)
+                        continue(n, b, i + 1)
+                    }
+                    m.note("B leaves, a new B starts")
+                    let _ = b.close()
+                    m.check(a, n)
+                    continue(a, n, i + 1)
+                }
+                .Err(e) => {
+                    m.violate("GroupConsumer.new failed: ${e.show()}")
+                    continue(a, b, i + 1)
+                }
+            }
+        }
+        if s.who == 0 {
+            m.step(mut a, s, "A")
+        } else {
+            m.step(mut b, s, "B")
+        }
+        m.check(a, b)
+        continue(a, b, i + 1)
+    }
+    m
+}
+
+fn kip848_model_on_memory(steps: [PairStep]) -> KipModel needs { Network, MemoryControl, std.sys.Clock } {
+    MemoryControl.create_topic("t", TWO_MEMBER_PARTITIONS)
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_kip848_model(steps) } }
+    match move ran {
+        .Ok(m) => m
+        .Err(e) => {
+            let m = KipModel.new()
+            m.violate("connecting failed: ${e.show()}")
+            m
+        }
+    }
+}
+
+test "model: consumer protocol members hand partitions over incrementally, committing before they let go" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 49_979_687 + 11, trials: KIP848_TRIALS, name: "consumer protocol model" }) { mut t =>
+        let steps = t.vec<PairStep>(KIP848_STEPS) { mut t => draw_kip848_step(mut t) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { kip848_model_on_memory(steps) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}

@@ -326,3 +326,81 @@ test "consumer protocol: settings that contradict each other fail in GroupConsum
     let empty = try TopicRegex.new("")
     assert empty is .Err(ClientError.Config { .. })
 }
+
+test "consumer protocol: a commit with an epoch that moved on refreshes the epoch and lands" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        MemoryControl.add_consumer_ghost("g", "ghost", ["t"])
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(kip848_config("g"))?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let _ = kip848_take(mut a)?
+            let mine = kip848_owned(a)
+            assert mine.len() == 2
+            for p in mine {
+                let _ = send_plain([memory_record(p, "s$p")])?
+            }
+            let lease = a.poll()?
+            // The ghost leaves; a's next heartbeat moves it to a new epoch, but that reply is lost.
+            MemoryControl.remove_member("g", "ghost")
+            MemoryControl.drop_reply_next(kafka.protocol.CONSUMER_GROUP_HEARTBEAT.key)
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let _ = try lease.keep_alive()
+            let n = lease.len()
+            let committed = a.commit(lease.done())?
+            assert n == 2
+            assert committed == .Committed
+            for p in mine {
+                assert MemoryControl.committed("g", "t", p) == 1
+            }
+            assert a.generation_id() == MemoryControl.member_epoch("g", a.member_id())
+            assert MemoryControl.foreign_commits("g") == 0
+            let _ = kip848_take(mut a)?
+            assert kip848_owned(a) == [0, 1, 2, 3]
+        }
+    }
+}
+
+test "consumer protocol: describe_consumer_group shows the members, their epochs and what they own" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let config = GroupConfig { membership: .Static { instance_id: "i-1" }, ..kip848_config("g") }
+            let a = GroupConsumer.new(config)?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            let d = describe_consumer_group("g")?
+            assert d.group_id == "g"
+            assert d.state is .Stable
+            assert d.assignor == "uniform"
+            assert d.members.len() == 1
+            let m = d.members[0]
+            assert m.member_id == a.member_id()
+            assert m.instance_id == .Some("i-1")
+            assert m.epoch == d.epoch
+            assert m.topics == ["t"]
+            assert m.assignment.len() == 2
+            let none = try describe_consumer_group("nobody")
+            assert none is .Err(ClientError.Broker { error: kafka.protocol.ErrorCode.GroupIdNotFound, .. })
+        }
+    }
+}
+
+test "consumer protocol: the range server assignor gives contiguous ranges" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 4)
+        MemoryControl.add_consumer_ghost("g", "zz-ghost", ["t"])
+        provide { Kafka.Live(memory_config()) } {
+            let a = GroupConsumer.new(GroupConfig { protocol: .Consumer(ConsumerProtocol { assignor: .Range }), ..kip848_config("g") })?
+            defer a.close()
+            let _ = kip848_take(mut a)?
+            std.sys.Clock.Test.advance(std.time.millis(5_001))
+            let _ = kip848_take(mut a)?
+            assert kip848_owned(a) == [0, 1]
+            let d = describe_consumer_group("g")?
+            assert d.assignor == "range"
+        }
+    }
+}
