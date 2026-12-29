@@ -27,9 +27,6 @@ pub struct GroupConfig {
     pub max_poll_records: u64 = 500
 }
 
-/// The feature named when a broker is too old for a static member.
-const STATIC_MEMBERSHIP: str = "static membership (a group instance id)"
-
 /// What a heartbeat tells the caller about group membership.
 @derive(Copy, Eq, Show)
 pub enum Membership {
@@ -450,12 +447,12 @@ fn Liveness.beat(mut lv: Liveness, mut c: Client) -> Membership needs { Network,
     if lv.coordinator < 0 {
         lv.coordinator = c.find_coordinator(lv.group_id)?
     }
-    let from = if lv.group_instance_id.is_some() { kafka.protocol.static_membership_from(kafka.protocol.HEARTBEAT) } else { -1 }
+    let feature: Option<kafka.protocol.Feature<kafka.protocol.HeartbeatApi>> = if lv.group_instance_id.is_some() { .Some(kafka.protocol.STATIC_HEARTBEAT) } else { .None }
     let group_id = lv.group_id.clone()
     let generation_id = lv.generation_id
     let member_id = lv.member_id.clone()
     let instance = lv.group_instance_id.clone()
-    let r = try c.call_from(lv.coordinator, from, STATIC_MEMBERSHIP, c.config.request_timeout_ms) { h => kafka.protocol.encode_heartbeat_request(h, group_id, generation_id, member_id, instance) }
+    let r = try c.call_from(lv.coordinator, kafka.protocol.CallOptions { feature }) { h => kafka.protocol.encode_heartbeat_request(h, group_id, generation_id, member_id, instance) }
     let reply = match move r {
         .Ok(b) => b
         .Err(e) => {
@@ -676,10 +673,10 @@ fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupConsume
         g.live.coordinator = c.find_coordinator(g.group.group_id)?
     }
     let api = A.api()
-    let from = if g.group.group_instance_id.is_some() { kafka.protocol.static_membership_from(api) } else { -1 }
+    let feature: Option<kafka.protocol.Feature<A>> = if g.group.group_instance_id.is_some() { kafka.protocol.static_membership<A>() } else { .None }
     // The coordinator holds JoinGroup until every member has joined, up to the rebalance timeout.
     let timeout_ms = if api.key == kafka.protocol.JOIN_GROUP.key { g.group.rebalance_timeout_ms.to_u64() + 5000 } else { c.config.request_timeout_ms }
-    let r = try c.call_from(g.live.coordinator, from, STATIC_MEMBERSHIP, timeout_ms, encode)
+    let r = try c.call_from(g.live.coordinator, kafka.protocol.CallOptions { feature, timeout: .Some(std.time.millis(timeout_ms.to_i64())) }, encode)
     match move r {
         .Ok(reply) => reply
         .Err(e) => {

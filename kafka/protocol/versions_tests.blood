@@ -76,7 +76,7 @@ test "negotiation picks the highest common version, or names the API and both ra
         .Err(e) => assert e.show() == "no common version of JoinGroup: this client speaks JoinGroup versions 3 to 6, the broker doesn't offer JoinGroup at all (Kafka 2.1 or newer is required)"
         .Ok(_) => assert false
     }
-    let too_old = try t.get_from<ProduceApi>(9, "a feature")
+    let too_old = try t.get_from(Feature<ProduceApi> { from: 9, name: "a feature" })
     match too_old {
         .Err(e) => assert e.show() == "a feature needs Produce versions 9 to 9, but the broker offers 3 to 8"
         .Ok(_) => assert false

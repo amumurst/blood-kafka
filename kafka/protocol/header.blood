@@ -261,12 +261,47 @@ pub fn Versions.get<A: ApiKind>(t: Versions) -> Version<A> fails { Unsupported }
     t.pick(api, .None)?
 }
 
-/// The highest version of `A` both sides speak, if it is `from` or newer: for a feature the older
-/// versions can't express. `feature` names it in the error.
-pub fn Versions.get_from<A: ApiKind>(t: Versions, from: i16, feature: str) -> Version<A> fails { Unsupported } {
+/// The highest version of `A` both sides speak, if it is new enough for `feature`, which the older
+/// versions can't express. The error names the feature.
+pub fn Versions.get_from<A: ApiKind>(t: Versions, feature: Feature<A>) -> Version<A> fails { Unsupported } {
     let api = A.api()
-    let raised = Api { min: std.num.max(api.min, from), ..api }
-    t.pick(raised, .Some(feature.clone()))?
+    let raised = Api { min: std.num.max(api.min, feature.from), ..api }
+    t.pick(raised, .Some(feature.name.clone()))?
+}
+
+/// The highest version of `A` both sides speak, new enough for `feature` if there is one.
+pub fn Versions.get_for<A: ApiKind>(t: Versions, feature: Option<Feature<A>>) -> Version<A> fails { Unsupported } {
+    match feature {
+        .Some(f) => t.get_from(f)?
+        .None => t.get<A>()?
+    }
+}
+
+// ---------------------------------------------------------------- features and call options
+
+/// Something only versions `from` and newer of API `A` can express, such as static membership on
+/// JoinGroup. Only this package defines them, one constant per API and feature, so a floor for one
+/// API can't be handed to a call of another.
+pub struct Feature<A: ApiKind> {
+    priv from: i16
+    priv name: str
+}
+
+/// The first version of `A` that has the feature.
+pub fn Feature.from<A: ApiKind>(f: Feature<A>) -> i16 {
+    f.from
+}
+
+/// What the feature is, as errors name it.
+pub fn Feature.name<A: ApiKind>(f: Feature<A>) -> str {
+    f.name.clone()
+}
+
+/// How to send one request of API `A`: a feature its version must have, and how long to wait for
+/// the response. `.None` means no floor beyond the client's own, and the client's request timeout.
+pub struct CallOptions<A: ApiKind> {
+    pub feature: Option<Feature<A>> = .None
+    pub timeout: Option<std.time.Duration> = .None
 }
 
 fn Versions.pick<A: ApiKind>(t: Versions, api: Api, move feature: Option<str>) -> Version<A> fails { Unsupported } {

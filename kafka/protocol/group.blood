@@ -5,16 +5,45 @@ namespace kafka.protocol
 pub const COORDINATOR_GROUP: i8 = 0
 pub const COORDINATOR_TRANSACTION: i8 = 1
 
-/// The first version of `api` that carries a group instance id, which a static member must send
-/// (Kafka 2.3 and newer); -1 for an API that doesn't carry one. Older versions would silently make the
-/// member dynamic.
-pub fn static_membership_from(api: Api) -> i16 {
-    match api.key {
-        8 => 7
-        11 => 5
-        12 | 13 | 14 | 28 => 3
-        _ => -1
+/// How errors name static membership.
+pub const STATIC_MEMBERSHIP: str = "static membership (a group instance id)"
+
+// The first versions that carry a group instance id, which a static member must send (Kafka 2.3 and
+// newer). Older versions would silently make the member dynamic.
+
+/// OffsetCommit with a group instance id.
+pub const STATIC_OFFSET_COMMIT: Feature<OffsetCommitApi> = Feature { from: 7, name: STATIC_MEMBERSHIP }
+/// JoinGroup with a group instance id.
+pub const STATIC_JOIN: Feature<JoinGroupApi> = Feature { from: 5, name: STATIC_MEMBERSHIP }
+/// Heartbeat with a group instance id.
+pub const STATIC_HEARTBEAT: Feature<HeartbeatApi> = Feature { from: 3, name: STATIC_MEMBERSHIP }
+/// LeaveGroup with a group instance id.
+pub const STATIC_LEAVE: Feature<LeaveGroupApi> = Feature { from: 3, name: STATIC_MEMBERSHIP }
+/// SyncGroup with a group instance id.
+pub const STATIC_SYNC: Feature<SyncGroupApi> = Feature { from: 3, name: STATIC_MEMBERSHIP }
+/// TxnOffsetCommit with a group instance id.
+pub const STATIC_TXN_OFFSET_COMMIT: Feature<TxnOffsetCommitApi> = Feature { from: 3, name: STATIC_MEMBERSHIP }
+
+/// Static membership on `A`, for code generic over the group APIs; `.None` for an API that carries no
+/// group instance id.
+pub fn static_membership<A: ApiKind>() -> Option<Feature<A>> {
+    let key = A.api().key
+    let from = if key == OFFSET_COMMIT.key {
+        STATIC_OFFSET_COMMIT.from
+    } else if key == JOIN_GROUP.key {
+        STATIC_JOIN.from
+    } else if key == HEARTBEAT.key {
+        STATIC_HEARTBEAT.from
+    } else if key == LEAVE_GROUP.key {
+        STATIC_LEAVE.from
+    } else if key == SYNC_GROUP.key {
+        STATIC_SYNC.from
+    } else if key == TXN_OFFSET_COMMIT.key {
+        STATIC_TXN_OFFSET_COMMIT.from
+    } else {
+        return .None
     }
+    .Some(Feature { from, name: STATIC_MEMBERSHIP })
 }
 
 pub struct FindCoordinatorResponse {

@@ -32,9 +32,8 @@ pub struct CreatedTopic {
     pub replication_factor: i16
 }
 
-/// The first CreateTopics version that takes -1 for the broker's default partitions or replication
-/// factor (Kafka 2.4).
-pub const CREATE_TOPICS_DEFAULTS_FROM: i16 = 4
+/// CreateTopics taking -1 for the broker's default partitions or replication factor (Kafka 2.4).
+pub const CREATE_TOPICS_DEFAULTS: Feature<CreateTopicsApi> = Feature { from: 4, name: "creating a topic with the broker's default partitions or replication factor" }
 
 /// Whether any topic leaves its partitions or replication factor to the broker.
 pub fn CreateTopicsRequest.uses_broker_defaults(r: CreateTopicsRequest) -> bool {

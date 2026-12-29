@@ -18,7 +18,7 @@ pub struct OffsetCommitRequest {
     /// -1 with an empty member id commits outside any group generation (manual assignment).
     pub generation_id: i32 = -1
     pub member_id: str = ""
-    /// Sent from v7 on; a static member needs it (`static_membership_from`).
+    /// Sent from v7 on; a static member needs it (`STATIC_OFFSET_COMMIT`).
     pub group_instance_id: Option<str> = .None
     pub topics: Vec<OffsetCommitTopic>
 }

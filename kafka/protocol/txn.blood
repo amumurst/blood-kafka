@@ -72,7 +72,7 @@ pub struct TxnOffsetCommitRequest {
     /// -1 and "" skip the check. Sent from v3 on; v2 has no such check (Kafka before 2.5).
     pub generation_id: i32 = -1
     pub member_id: str = ""
-    /// Sent from v3 on; a static member needs it (`static_membership_from`).
+    /// Sent from v3 on; a static member needs it (`STATIC_TXN_OFFSET_COMMIT`).
     pub group_instance_id: Option<str> = .None
     pub topics: Vec<OffsetCommitTopic>
 }

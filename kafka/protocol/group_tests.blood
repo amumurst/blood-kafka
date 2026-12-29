@@ -95,3 +95,12 @@ test "reads subscriptions and assignments the Java client writes, v0 and v3" {
     assert ours == hex("00000000000100066f7264657273000000020000000000000002ffffffff")
     assert decode_assignment([])?.partitions.is_empty()
 }
+
+test "static membership floors follow the API" {
+    let join = static_membership<JoinGroupApi>()
+    assert join.map { move f => f.from() } == .Some(STATIC_JOIN.from())
+    assert STATIC_JOIN.from() == 5
+    assert static_membership<OffsetCommitApi>().map { move f => f.from() } == .Some(7)
+    assert static_membership<HeartbeatApi>().map { move f => f.name() } == .Some(STATIC_MEMBERSHIP)
+    assert static_membership<FetchApi>().is_none()
+}
