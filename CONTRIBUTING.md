@@ -87,7 +87,7 @@ broker clients, records, `check`, `it_env`, deadlines), `kafka/protocol/` (`hex`
 
 ## Integration tests
 
-Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
+Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `acl`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
 Without one they fail (naming the missing variable) instead of passing without checking anything.
 
 `tools/it.sh` does it all with podman: it starts one throwaway container (or pod) per target, waits until it
@@ -95,7 +95,7 @@ answers, writes what the Java side has to write first, runs `blood test --tag <t
 and removes the containers when the target ends or the script is interrupted:
 
 ```sh
-tools/it.sh                       # broker, java, sasl, tls and registry in turn
+tools/it.sh                       # broker, java, sasl, tls, registry and acl in turn
 tools/it.sh broker                # one target
 tools/it.sh broker --kafka 2.8    # another broker version
 ```
@@ -120,12 +120,13 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_TXN_TOPIC=it-txn-1 blo
 | Variable | Used by | Meaning |
 |---|---|---|
 | `KAFKA_IT_BOOTSTRAP` | broker, java, registry, java-avro | the plain broker, `host:port` |
-| `KAFKA_IT_RUN` | broker, java | suffix for `it-produce` and `it-offsets` (unset: the plain names) |
+| `KAFKA_IT_RUN` | broker, java, acl | suffix for `it-produce` and `it-offsets` and the admin tests' topics, groups and ACLs (unset: the plain names) |
 | `KAFKA_IT_TXN_TOPIC` | broker | the topic txn-producer.scala wrote (default `it-txn`) |
 | `KAFKA_IT_MIXED_GROUP`, `KAFKA_IT_MIXED_SECONDS` | java | the group the Java member is in; how long to poll (default 20) |
 | `KAFKA_IT_SASL_BOOTSTRAP` | sasl | `localhost:9093` from `tools/sasl-broker.sh` |
 | `KAFKA_IT_TLS_BOOTSTRAP`, `KAFKA_IT_TLS_CA` | tls | `localhost:9094` and `DIR/ca.pem` from `tools/tls-broker.sh DIR` |
 | `KAFKA_IT_REGISTRY` | registry, java-avro | `http://localhost:8081` from `tools/registry-broker.sh` |
+| `KAFKA_IT_ACL_BOOTSTRAP` | acl | a broker with an authorizer on which the client may do anything |
 | `KAFKA_IT_JAVA_AVRO` | java-avro | the prefix avro-write-java.scala wrote under |
 | `KAFKA_IT_JAVA_AVRO_REFS` | java-avro-refs | the prefix avro-write-java-refs.scala wrote under (new each run) |
 
@@ -158,6 +159,12 @@ KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 blood 
 # java-avro: topics written by Confluent's serializers, read by Blood. The same prefix in both commands.
 scala tools/java-reference/avro-write-java.scala -- java-1 localhost:9092 http://localhost:8081
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO=java-1 blood test --tag java-avro
+
+# acl: a KRaft broker with Kafka's StandardAuthorizer; PLAINTEXT clients are User:ANONYMOUS, made a super
+# user. tools/it.sh acl shows the full podman command; the settings that matter:
+#   KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+#   KAFKA_SUPER_USERS=User:ANONYMOUS
+KAFKA_IT_ACL_BOOTSTRAP=localhost:9092 blood test --tag acl
 ```
 
 A schema with a reference, registered and produced by Confluent's Java client and serializer, read by Blood (use a

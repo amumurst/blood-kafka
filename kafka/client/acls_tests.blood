@@ -2,7 +2,7 @@ namespace kafka
 
 // ACLs against the memory broker, whose authorizer stores ACLs and matches filters as Kafka's does
 // (it enforces none). The scenario also runs against a real broker with an authorizer
-// (acls_it_tests.blood, target `acl`).
+// (admin_it_tests.blood, target `acl`).
 
 /// A topic ACL for alice to read.
 fn alice_reads(topic: str) -> AclBinding {
@@ -10,7 +10,7 @@ fn alice_reads(topic: str) -> AclBinding {
 }
 
 /// Creates, describes by several filters and deletes ACLs on resources named after `prefix`.
-fn scenario_acls(prefix: str) needs { Kafka } fails { ClientError } {
+fn scenario_acls(prefix: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
     let topic = "$prefix-orders"
     let acls: Vec<AclBinding> = [
         alice_reads(topic),
@@ -20,23 +20,23 @@ fn scenario_acls(prefix: str) needs { Kafka } fails { ClientError } {
     ]
     create_acls(acls)?
     create_acls([alice_reads(topic)])?                                    // already there: no second copy
-    let mine = describe_acls(AclFilter { name: .Some(topic.clone()) })?
+    let mine = acls_settled(AclFilter { name: .Some(topic.clone()) }, 2)?
     check(mine.len() == 2, "two ACLs name the topic literally")?
     check(mine.contains(alice_reads(topic)), "alice may read the topic")?
     check(mine.any { a => a.principal.name == "bob" && a.permission == .Deny && a.host == "10.0.0.1" && a.operation == .Write }, "bob may not write from 10.0.0.1")?
-    let matching = describe_acls(AclFilter { kind: .Only(.Topic), name: .Some(topic.clone()), pattern: .Match })?
+    let matching = acls_settled(AclFilter { kind: .Only(.Topic), name: .Some(topic.clone()), pattern: .Match }, 3)?
     check(matching.len() == 3, "MATCH adds the prefixed ACL the topic's name starts with")?
-    let groups = describe_acls(AclFilter { kind: .Only(.Group), name: .Some("$prefix-app-"), pattern: .Only(.Prefixed) })?
+    let groups = acls_settled(AclFilter { kind: .Only(.Group), name: .Some("$prefix-app-"), pattern: .Only(.Prefixed) }, 1)?
     check(groups.len() == 1 && groups[0].resource.pattern == .Prefixed, "one prefixed group ACL")?
-    let alice = describe_acls(AclFilter { principal: .Some(Principal { name: "alice" }), operation: .Some(.Read), permission: .Some(.Allow) })?
+    let alice = acls_settled(AclFilter { principal: .Some(Principal { name: "alice" }), operation: .Some(.Read), permission: .Some(.Allow) }, 2)?
     check(alice.len() >= 2, "alice reads a topic and groups")?
 
     let deleted = delete_acls([alice_reads(topic).filter(), AclFilter { name: .Some("$prefix-app-"), pattern: .Only(.Prefixed) }])?
     check(deleted.len() == 2, "two ACLs deleted")?
-    check(describe_acls(AclFilter { name: .Some(topic.clone()) })?.len() == 1, "bob's deny is left")?
+    check(acls_settled(AclFilter { name: .Some(topic.clone()) }, 1)?.len() == 1, "bob's deny is left")?
     let rest = delete_acls([AclFilter { name: .Some(topic.clone()) }, AclFilter { name: .Some("$prefix-") }])?
     check(rest.len() == 2, "the rest deleted")?
-    check(describe_acls(AclFilter { name: .Some(topic.clone()), pattern: .Match })?.is_empty(), "nothing left on the topic")?
+    check(acls_settled(AclFilter { name: .Some(topic.clone()), pattern: .Match }, 0)?.is_empty(), "nothing left on the topic")?
 }
 
 test "memory acls: created, described by resource, pattern, principal and operation, and deleted" {
@@ -69,4 +69,17 @@ test "acls: a binding's own filter matches exactly it" {
     assert f.name == .Some("t") && f.kind == .Only(.Topic) && f.pattern == .Only(.Literal)
     assert f.principal == .Some(Principal { name: "alice" }) && f.operation == .Some(.Read) && f.permission == .Some(.Allow)
     assert a.principal.show() == "User:alice"
+}
+
+/// The ACLs matching `filter` once there are `n` of them, or whatever there is after 30 s: a broker's
+/// authorizer learns of ACLs from the controller shortly after they are created or deleted.
+fn acls_settled(filter: AclFilter, n: u64) -> Vec<AclBinding> needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(30)
+    loop {
+        let found = describe_acls(filter)?
+        if found.len() == n || std.sys.Clock.now() > deadline {
+            return found
+        }
+        pause_if_idle(true)
+    }
 }

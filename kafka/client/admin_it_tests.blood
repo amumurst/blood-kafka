@@ -1,0 +1,139 @@
+namespace kafka
+
+// The admin scenarios (configs, partitions, groups, ACLs) against a real broker. `broker` runs on the
+// plain broker (tools/it.sh broker), which has no authorizer, so its ACL calls are SECURITY_DISABLED;
+// `acl` runs on a broker with Kafka's StandardAuthorizer and the client as a super user (tools/it.sh
+// acl). Names carry KAFKA_IT_RUN, so reruns against the same broker start fresh.
+
+/// `name` suffixed with the run.
+fn it_named(name: str) -> str needs { std.sys.Env } {
+    "$name-${std.sys.Env.var("KAFKA_IT_RUN") ?? "0"}"
+}
+
+/// A broker's own config and the brokers' cluster-wide default: set, seen with their sources (the
+/// default also as a topic's synonym), and reset. `topic` must not exist yet.
+fn scenario_broker_configs(topic: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), replication: .Factor(1) }], std.time.seconds(10))?
+    let none: Vec<str> = []
+    Kafka.refresh_metadata(none)?
+    let broker = Kafka.broker_ids()[0]
+    let own: Vec<ConfigChange> = [.Set(Config.Other { name: "log.cleaner.threads", value: "2" })]
+    alter_configs([ConfigChanges { resource: .Broker { id: broker }, changes: own }])?
+    let threads = broker_config_settled(broker, "log.cleaner.threads", .DynamicBroker)?
+    check(threads.value == .Some("2"), "the broker's own log.cleaner.threads is 2")?
+
+    let defaults: Vec<ConfigChange> = [.Set(Config.Other { name: "log.retention.ms", value: "86400000" })]
+    alter_configs([ConfigChanges { resource: .AllBrokers, changes: defaults }])?
+    let deadline = deadline_in(30)
+    let retention = loop {
+        let e = topic_config_entry(topic, "retention.ms")?
+        if e.source == .DynamicDefaultBroker || std.sys.Clock.now() > deadline {
+            break e
+        }
+        pause_if_idle(true)
+    }
+    check(retention.source == .DynamicDefaultBroker, "the topic takes the brokers' dynamic default")?
+    check(retention.config() == .Some(Config.RetentionTime(.For(std.time.seconds(86_400)))), "one day")?
+    check(retention.synonyms[0].name == "log.retention.ms", "the brokers' default is the first synonym")?
+
+    let reset_default: Vec<ConfigChange> = [.Reset { name: "log.retention.ms" }]
+    alter_configs([ConfigChanges { resource: .AllBrokers, changes: reset_default }])?
+    let reset_own: Vec<ConfigChange> = [.Reset { name: "log.cleaner.threads" }]
+    alter_configs([ConfigChanges { resource: .Broker { id: broker }, changes: reset_own }])?
+    let back = describe_configs([ConfigResource.Broker { id: broker }])?
+    let still_own = back[0].get("log.cleaner.threads") is .Some(e) && e.source == .DynamicBroker
+    check(!still_own, "the broker's own value is gone")?
+    let names: Vec<str> = [topic.clone()]
+    delete_topics(names, std.time.seconds(10))?
+}
+
+/// The broker's config `name` once its source is `source`, or as it is after 30 s.
+fn broker_config_settled(broker: kafka.protocol.NodeId, name: str, source: ConfigSource) -> ConfigEntry needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let deadline = deadline_in(30)
+    loop {
+        let all = describe_configs([ConfigResource.Broker { id: broker }])?
+        if all[0].get(name) is .Some(e) {
+            if e.source == source || std.sys.Clock.now() > deadline {
+                return e
+            }
+        } else if std.sys.Clock.now() > deadline {
+            fail ClientError.Config { error: ConfigError { reason: "broker ${broker.to_i32()} has no $name" } }
+        }
+        pause_if_idle(true)
+    }
+}
+
+test "memory configs: a broker's own config and the cluster-wide default, set and reset" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            scenario_broker_configs("brokers")?
+        }
+    }
+}
+
+@tag("it", "broker")
+test "broker: a topic's configs set at creation, changed, reset, appended to and subtracted from" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            scenario_topic_configs(it_named("it-configs"))?
+        }
+    }
+}
+
+@tag("it", "broker")
+test "broker: a broker's own config and the cluster-wide default, set and reset" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            scenario_broker_configs(it_named("it-broker-configs"))?
+        }
+    }
+}
+
+@tag("it", "broker")
+test "broker: partitions added to a topic, validated, refused when the count doesn't grow" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            scenario_create_partitions(it_named("it-grow"))?
+        }
+    }
+}
+
+@tag("it", "broker")
+test "broker: a group listed, described, its offsets reset and deleted, and the group deleted once its member left" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let topic = it_named("it-group-admin")
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
+            three_each(topic)?
+            scenario_group_admin(topic, it_named("it-admin-group"))?
+        }
+    }
+}
+
+@tag("it", "broker")
+test "broker: without an authorizer, ACL calls are SECURITY_DISABLED" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let described = try describe_acls(AclFilter {})
+            check(described is .Err(ClientError.Broker { error: .SecurityDisabled, .. }), "describing ACLs is SECURITY_DISABLED")?
+            check(admin_code(try create_acls([alice_reads("t")])) == .Some(kafka.protocol.ErrorCode.SecurityDisabled), "creating one is too")?
+        }
+    }
+}
+
+@tag("it", "acl")
+test "acl: ACLs created, described by resource, pattern, principal and operation, and deleted" {
+    provide { std.sys.Host, Network.Live } {
+        let servers = it_env("KAFKA_IT_ACL_BOOTSTRAP")?
+        provide { Kafka.Live(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" }) } {
+            scenario_acls(it_named("acl"))?
+            let bad = AclBinding { resource: ResourcePattern { kind: .Topic, name: "t" }, principal: Principal { kind: "", name: "alice" }, operation: .Read }
+            check(admin_code(try create_acls([bad])) == .Some(kafka.protocol.ErrorCode.InvalidRequest), "a principal without a type is INVALID_REQUEST")?
+        }
+    }
+}

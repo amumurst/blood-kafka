@@ -1,7 +1,7 @@
 namespace kafka
 
 // `describe_configs`, `alter_configs` and `create_partitions` against the memory broker, and the typed
-// config values. The scenarios also run against a real broker (configs_it_tests.blood).
+// config values. The scenarios also run against a real broker (admin_it_tests.blood).
 
 /// The value of one config of a topic, as `describe_configs` reports it.
 fn topic_config_entry(topic: str, name: str) -> ConfigEntry needs { Kafka } fails { ClientError } {
@@ -22,7 +22,8 @@ fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
     check(policy.source == .DynamicTopic && !policy.is_default(), "the policy is the topic's own")?
     check(policy.synonyms.len() >= 2 && policy.synonyms[0].source == .DynamicTopic, "the topic's own value is the first synonym")?
     let retention = topic_config_entry(topic, "retention.ms")?
-    check(retention.is_default() && retention.config() == .Some(Config.RetentionTime(.For(std.time.seconds(604_800)))), "retention.ms is the default 7 days")?
+    // Kafka's default, or the image's log.retention.hours: not the topic's own.
+    check(retention.source != .DynamicTopic && retention.config() == .Some(Config.RetentionTime(.For(std.time.seconds(604_800)))), "retention.ms is the default 7 days")?
 
     let resource = ConfigResource.Topic { name: topic.clone() }
     let changes: Vec<ConfigChange> = [.Set(Config.RetentionTime(.For(std.time.seconds(3600)))), .Set(Config.MaxMessageSize(2_000_000)), .Append(Config.CleanupPolicy(.Delete))]
@@ -33,13 +34,13 @@ fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
 
     let back: Vec<ConfigChange> = [.Reset { name: "retention.ms" }, .Subtract(Config.CleanupPolicy(.Compact))]
     alter_configs([ConfigChanges { resource: resource.clone(), changes: back }])?
-    check(topic_config_entry(topic, "retention.ms")?.is_default(), "a reset retention.ms is the default again")?
+    check(topic_config_entry(topic, "retention.ms")?.source != .DynamicTopic, "a reset retention.ms is the default again")?
     check(topic_config_entry(topic, "cleanup.policy")?.config() == .Some(Config.CleanupPolicy(.Delete)), "subtracting compact leaves delete")?
 
     // Validate checks without changing; a value that doesn't fit is INVALID_CONFIG.
     let forever: Vec<ConfigChange> = [.Set(Config.RetentionTime(.Forever))]
     alter_configs([ConfigChanges { resource: resource.clone(), changes: forever }], .Validate)?
-    check(topic_config_entry(topic, "retention.ms")?.is_default(), "a validated change changes nothing")?
+    check(topic_config_entry(topic, "retention.ms")?.source != .DynamicTopic, "a validated change changes nothing")?
     let bad: Vec<ConfigChange> = [.Set(Config.Other { name: "cleanup.policy", value: "shred" })]
     let refused = try alter_configs([ConfigChanges { resource: resource.clone(), changes: bad }])
     check(admin_code(refused) == .Some(kafka.protocol.ErrorCode.InvalidConfig), "an unknown cleanup policy is INVALID_CONFIG")?
@@ -48,15 +49,24 @@ fn scenario_topic_configs(topic: str) needs { Kafka } fails { ClientError } {
 }
 
 /// CreatePartitions: a topic grows, metadata shows it, and a count that doesn't grow is refused.
-fn scenario_create_partitions(topic: str) needs { Kafka } fails { ClientError } {
+fn scenario_create_partitions(topic: str) needs { Kafka, std.sys.Clock } fails { ClientError } {
     create_topics([NewTopic { name: topic.clone(), partitions: .Count(2), replication: .Factor(1) }], std.time.seconds(10))?
     create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10), .Validate)?
     let names: Vec<str> = [topic.clone()]
     Kafka.refresh_metadata(names)?
     check(Kafka.topic(topic) is .Some(t) && t.partitions.len() == 2, "a validated change adds nothing")?
     create_partitions([NewPartitions { topic: topic.clone(), total: 5 }], std.time.seconds(10))?
-    Kafka.ensure_topics(names)?
-    check(Kafka.topic(topic) is .Some(t) && t.partitions.len() == 5, "the topic has five partitions")?
+    // A broker learns of the new partitions from the controller shortly after.
+    let deadline = deadline_in(30)
+    loop {
+        Kafka.refresh_metadata(names)?
+        let grown = Kafka.topic(topic) is .Some(t) && t.partitions.len() == 5
+        if grown || std.sys.Clock.now() > deadline {
+            check(grown, "the topic has five partitions")?
+            break
+        }
+        pause_if_idle(true)
+    }
     let shrink = try create_partitions([NewPartitions { topic: topic.clone(), total: 3 }], std.time.seconds(10))
     check(admin_code(shrink) == .Some(kafka.protocol.ErrorCode.InvalidPartitions), "fewer partitions are INVALID_PARTITIONS")?
     let missing = try create_partitions([NewPartitions { topic: "${topic}-missing", total: 3 }], std.time.seconds(10))

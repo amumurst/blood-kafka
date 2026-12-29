@@ -2,7 +2,7 @@ namespace kafka
 
 // Group administration against the memory broker: listing, describing, deleting groups and their
 // offsets, and moving a group's offsets while it has no members. The scenarios also run against a real
-// broker (groups_admin_it_tests.blood).
+// broker (admin_it_tests.blood).
 
 /// The partitions of `topic`, numbered 0 to `n - 1`.
 fn partitions_of(topic: str, n: i32) -> Vec<TopicPartition> {

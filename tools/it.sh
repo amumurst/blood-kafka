@@ -2,7 +2,7 @@
 # Runs the integration tests against throwaway podman containers, one target at a time, and removes
 # the containers when it finishes or is interrupted.
 #
-#   tools/it.sh [broker|java|sasl|tls|registry|all] [--kafka VERSION]
+#   tools/it.sh [broker|java|sasl|tls|registry|acl|all] [--kafka VERSION]
 #
 # broker    a plain broker on localhost:9092: `blood test --tag broker`, after the Java transactional
 #           producer (tools/java-reference/txn-producer.scala) wrote the read_committed topic.
@@ -11,6 +11,8 @@
 # tls       tools/tls-broker.sh (SSL on 9094, SASL_SSL on 9095): `blood test --tag tls`.
 # registry  tools/registry-broker.sh (broker 9092, Schema Registry 8081): `blood test --tag registry`,
 #           then Confluent's Java serializers (avro-write-java.scala) and `blood test --tag java-avro`.
+# acl       a plain broker on localhost:9092 with Kafka's StandardAuthorizer, where the client (User:ANONYMOUS
+#           on PLAINTEXT) is a super user: `blood test --tag acl`.
 # all       every target above, in turn (the default). Exits non-zero if any failed.
 #
 # --kafka VERSION picks the broker (default 3.9.0). 3.7 and later use the apache/kafka image in KRaft
@@ -30,7 +32,7 @@ cd "$root" || exit 2
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 
 usage() {
-    echo "usage: tools/it.sh [broker|java|sasl|tls|registry|all] [--kafka VERSION]" >&2
+    echo "usage: tools/it.sh [broker|java|sasl|tls|registry|acl|all] [--kafka VERSION]" >&2
     exit 2
 }
 
@@ -38,7 +40,7 @@ target=all
 version=3.9.0
 while [ $# -gt 0 ]; do
     case $1 in
-        broker | java | sasl | tls | registry | all) target=$1 ;;
+        broker | java | sasl | tls | registry | acl | all) target=$1 ;;
         --kafka)
             [ $# -ge 2 ] || usage
             version=$2
@@ -185,7 +187,7 @@ start_broker() {
     fi
 }
 
-# Kafka 3.7+ only: sasl, tls and registry start apache/kafka with KRaft settings.
+# Kafka 3.7+ only: sasl, tls, registry and acl start apache/kafka with KRaft settings.
 kraft_only() {
     if [ "$flavour" != kraft ]; then
         echo "$1 needs Kafka 3.7 or later (apache/kafka image), not $version" >&2
@@ -275,12 +277,41 @@ target_registry() {
     return $status
 }
 
+acl_answers() {
+    podman exec kafka-acl /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092
+}
+
+# A KRaft broker with the StandardAuthorizer. PLAINTEXT clients (the tests, and the controller listener)
+# are User:ANONYMOUS, made a super user so that the tests may do anything.
+target_acl() {
+    kraft_only acl || return 1
+    free_name kafka-acl || return 1
+    containers+=(kafka-acl)
+    echo "starting the broker with an authorizer"
+    podman run -d --name kafka-acl -p 9092:9092 -e KAFKA_HEAP_OPTS="$heap" \
+        -e CLUSTER_ID=4L6g3nShT-eMCtK--X86sw -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+        -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
+        -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+        -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+        -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+        -e KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
+        -e KAFKA_SUPER_USERS=User:ANONYMOUS \
+        -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+        -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+        "$image" >/dev/null || return 1
+    if ! wait_for "the broker on localhost:9092" $(( ${KAFKA_IT_WAIT:-180} / 2 )) acl_answers; then
+        podman logs --tail 40 kafka-acl >&2
+        return 1
+    fi
+    env KAFKA_IT_ACL_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" blood test --tag acl
+}
+
 case $target in
     all)
         if [ "$flavour" = kraft ]; then
-            targets=(broker java sasl tls registry)
+            targets=(broker java sasl tls registry acl)
         else
-            echo "Kafka $version: sasl, tls and registry need 3.7 or later; running broker and java"
+            echo "Kafka $version: sasl, tls, registry and acl need 3.7 or later; running broker and java"
             targets=(broker java)
         fi
         ;;
