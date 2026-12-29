@@ -32,16 +32,26 @@ pub struct OrderV3 {
     pub warehouse: str
 }
 
+/// The registry id of the writer's values, or -1 if they aren't framed.
+priv fn vid<K, V>(w: kafka.Writer<K, V>) -> i32 {
+    w.value_schema_id() ?? -1
+}
+
+/// The registry id of the writer's keys, or -1 if they aren't framed.
+priv fn kid<K, V>(w: kafka.Writer<K, V>) -> i32 {
+    w.key_schema_id() ?? -1
+}
+
 priv fn consumed(topic: str, key: Option<Vec<u8>>, value: Option<Vec<u8>>) -> kafka.ConsumerRecord {
     kafka.ConsumerRecord { topic: topic.clone(), partition: 0, offset: 4, timestamp: 0, key: key.clone(), value: value.clone(), headers: [] }
 }
 
 test "framing: a zero byte, the schema id big-endian, then the Avro binary" {
     provide { Registry.Memory } {
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
-        let w = orders.writer()?
-        assert w.schema_id() == 1
-        let r = w.record("o-1", Order { id: 7, item: "lamp", status: .Some(.Shipped) })?
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+        let w = writer(orders)?
+        assert vid(w) == 1
+        let r = w.record("o-1", Avro { value: Order { id: 7, item: "lamp", status: .Some(.Shipped) } })?
         let want: Vec<u8> = [0, 0, 0, 0, 1]
         for b in avro.encode(Order { id: 7, item: "lamp", status: .Some(.Shipped) })? { want.push(b) }
         assert r.value == .Some(want.clone())
@@ -52,50 +62,50 @@ test "framing: a zero byte, the schema id big-endian, then the Avro binary" {
 
 test "decode: records written with the old schema read as the new type" {
     provide { Registry.Memory } {
-        let old: AvroTopic<str, OrderV1> = AvroTopic { name: "orders" }
-        let produced = old.writer()?.record("o-1", OrderV1 { id: 3, item: "desk" })?
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
+        let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: "orders" }
+        let produced = writer(old)?.record("o-1", Avro { value: OrderV1 { id: 3, item: "desk" } })?
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
         // The new version is compatible, so it registers as version 2 with its own id.
-        assert orders.writer()?.schema_id() == 2
-        let got = orders.decode(consumed("orders", produced.key, produced.value))?
+        assert vid(writer(orders)?) == 2
+        let got = decode(orders, consumed("orders", produced.key, produced.value))?
         let .Ok(r) = got else { assert false; return }
         assert r.key == .Some("o-1") && r.offset == 4
-        let .Some(o) = r.value else { assert false; return }
+        let .Some(Avro { value: o }) = r.value else { assert false; return }
         assert o.id == 3 && o.item == "desk" && o.status == .None
     }
 }
 
 test "register: an incompatible version is rejected, and an identical one gets its old id" {
     provide { Registry.Memory } {
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
-        let first = orders.writer()?.schema_id()
-        assert orders.writer()?.schema_id() == first
-        let v3: AvroTopic<str, OrderV3> = AvroTopic { name: "orders" }
-        let rejected = try { let _ = v3.writer()?; "" } catch {
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+        let first = vid(writer(orders)?)
+        assert vid(writer(orders)?) == first
+        let v3: kafka.Topic<str, Avro<OrderV3>> = kafka.Topic { name: "orders" }
+        let rejected = try { let _ = writer(v3)?; "" } catch {
             RegistryError.Rejected { status, message, .. } => "$status $message"
             other => other.show()
         }
         assert rejected == "409 not backward compatible with the latest version of orders-value: warehouse: the writer doesn't have it and it has no default"
         // The same schema under another subject shares the id.
-        let other: AvroTopic<str, Order> = AvroTopic { name: "orders-copy" }
-        assert other.writer()?.schema_id() == first
+        let other: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders-copy" }
+        assert vid(writer(other)?) == first
     }
 }
 
 test "decode: unframed bytes, an unknown schema id and a wrong type are undecodable; a tombstone isn't" {
     provide { Registry.Memory } {
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
-        let w = orders.writer()?
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+        let w = writer(orders)?
         let reasons: Vec<str> = []
         let plain = consumed("orders", .None, .Some(std.bytes.of_str("{\"id\":1}")))
         let unknown = consumed("orders", .None, .Some(frame(99, [])))
-        let strings: AvroTopic<str, str> = AvroTopic { name: "names" }
-        let named = strings.writer()?.unkeyed("x")?
+        let strings: kafka.Topic<str, Avro<str>> = kafka.Topic { name: "names" }
+        let named = writer(strings)?.unkeyed(Avro { value: "x" })?
         let wrong = consumed("orders", .None, named.value)
         for r in [plain, unknown, wrong] {
-            match orders.decode(r)? {
+            match decode(orders, r)? {
                 .Ok(_) => reasons.push("decoded")
-                .Err(bad) => reasons.push("${bad.part.name()}: ${bad.error.reason}")
+                .Err(bad) => reasons.push("${bad.part.name()}: ${bad.error.show()}")
             }
         }
         let want: Vec<str> = [
@@ -104,10 +114,10 @@ test "decode: unframed bytes, an unknown schema id and a wrong type are undecoda
             "value: the writer's string doesn't read as the reader's record shop.Order",
         ]
         assert reasons == want
-        let gone = orders.decode(consumed("orders", .Some(std.bytes.of_str("o-1")), .None))?
+        let gone = decode(orders, consumed("orders", .Some(std.bytes.of_str("o-1")), .None))?
         let .Ok(t) = gone else { assert false; return }
         assert t.value is .None && t.key == .Some("o-1")
-        assert w.tombstone("o-1").value == .None
+        assert w.tombstone("o-1")?.value == .None
     }
 }
 
@@ -118,15 +128,15 @@ test "end to end: a producer on the old schema, a group consumer on the new one,
         let bootstrap: Vec<kafka.BrokerAddress> = [kafka.BrokerAddress { host: kafka.MEMORY_HOST, port: kafka.MEMORY_PORT }]
         let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "avro-test" })?
         defer c.close()
-        let old: AvroTopic<str, OrderV1> = AvroTopic { name: "orders" }
-        let w1 = old.writer()?
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
-        let w2 = orders.writer()?
+        let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: "orders" }
+        let w1 = writer(old)?
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+        let w2 = writer(orders)?
         let p = kafka.Producer.new(kafka.ProducerConfig {})
         let _ = p.send(mut c, [
-            w1.record("o-1", OrderV1 { id: 1, item: "lamp" })?,
-            w2.record("o-2", Order { id: 2, item: "desk", status: .Some(.Placed) })?,
-            w2.tombstone("o-1"),
+            w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
+            w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Placed) } })?,
+            w2.tombstone("o-1")?,
         ])?
         let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "shop" }, kafka.ConsumerConfig {}, [orders.name.clone()])
         defer g.close(mut c)
@@ -134,11 +144,11 @@ test "end to end: a producer on the old schema, a group consumer on the new one,
         let seen: Vec<str> = []
         let decoded = try {
             for i in 0..l.len() {
-                match orders.decode(l.records[i])? {
+                match decode(orders, l.records[i])? {
                     .Ok(r) => {
                         let key = r.key ?? "-"
                         match r.value {
-                            .Some(o) => seen.push("$key=${o.item}/${o.status != .None}")
+                            .Some(o) => seen.push("$key=${o.value.item}/${o.value.status != .None}")
                             .None => seen.push("$key=<tombstone>")
                         }
                     }
@@ -175,27 +185,27 @@ priv fn invoice_key() -> InvoiceKey {
 
 test "avro keys: both parts register and are framed; keys decode back, tombstones too" {
     provide { Registry.Memory } {
-        let invoices: AvroKeyTopic<InvoiceKey, Invoice> = AvroKeyTopic { name: "invoices" }
-        let w = invoices.writer()?
-        assert w.key_schema_id() != w.value_schema_id()
-        let r = w.record(invoice_key(), Invoice { issued: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, total: avro.Decimal { unscaled: 129900, scale: 2 } })?
+        let invoices: kafka.Topic<Avro<InvoiceKey>, Avro<Invoice>> = kafka.Topic { name: "invoices" }
+        let w = writer(invoices)?
+        assert kid(w) != vid(w)
+        let r = w.record(Avro { value: invoice_key() }, Avro { value: Invoice { issued: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, total: avro.Decimal { unscaled: 129900, scale: 2 } } })?
         let key_bytes = r.key ?? []
-        assert frame_id(key_bytes)? == w.key_schema_id()
-        let got = invoices.decode(consumed("invoices", r.key, r.value))?
+        assert frame_id(key_bytes)? == kid(w)
+        let got = decode(invoices, consumed("invoices", r.key, r.value))?
         let .Ok(t) = got else { assert false; return }
-        let .Some(k) = t.key else { assert false; return }
+        let .Some(Avro { value: k }) = t.key else { assert false; return }
         assert k.country == "no" && k.number == 42
-        let .Some(v) = t.value else { assert false; return }
+        let .Some(Avro { value: v }) = t.value else { assert false; return }
         assert v.issued.ns == 1_700_000_000_000_000_000 && v.total == avro.Decimal { unscaled: 129900, scale: 2 }
 
-        let gone = w.tombstone(invoice_key())?
+        let gone = w.tombstone(Avro { value: invoice_key() })?
         assert gone.key == r.key && gone.value == .None
-        let dead = invoices.decode(consumed("invoices", gone.key, gone.value))?
+        let dead = decode(invoices, consumed("invoices", gone.key, gone.value))?
         assert dead is .Ok
 
         // A plain string key, as a StringSerializer would write it, isn't a registry frame.
-        let raw = invoices.decode(consumed("invoices", .Some(std.bytes.of_str("no-42")), r.value))?
+        let raw = decode(invoices, consumed("invoices", .Some(std.bytes.of_str("no-42")), r.value))?
         let .Err(bad) = raw else { assert false; return }
-        assert bad.part == .Key && bad.error.reason == "not schema registry framed: the first byte is 110, not 0"
+        assert bad.part == .Key && bad.error.show() == "not schema registry framed: the first byte is 110, not 0"
     }
 }

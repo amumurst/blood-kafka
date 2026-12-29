@@ -25,6 +25,10 @@ pub struct WriterConfig {
     /// Ask the registry to normalize the schema when registering or looking it up
     /// (`normalize.schemas`). The latest version is used as the registry has it.
     pub normalize: bool = false
+    /// The subjects key and value schemas go under, as Java's `key.subject.name.strategy` and
+    /// `value.subject.name.strategy`.
+    pub key_naming: SubjectNaming = .TopicName
+    pub value_naming: SubjectNaming = .TopicName
 }
 
 /// The schema a writer writes with: the registry id its records carry and, when the subject's
@@ -64,13 +68,12 @@ priv fn latest_writer(subject: str, schema: avro.Schema) -> WriterSchema needs {
     WriterSchema { id: latest.id, target: .Some(latest.schema.clone()) }
 }
 
-/// `x` framed with schema `id`, in the shape of `target` if there is one.
-priv fn write_framed<T: avro.Avro>(id: i32, target: Option<avro.Schema>, x: T) -> Vec<u8> fails { avro.AvroError } {
-    match target {
-        .None => framed(id, x)?
-        .Some(s) => {
-            let resolved = avro.read_as(s, T.avro_schema(), avro.encode(x)?)?
-            frame(id, avro.write(s, resolved)?)
-        }
+/// How a writer frames its records with this schema: its id, and the latest version's JSON when
+/// values are written in that shape.
+pub fn WriterSchema.framing(ws: WriterSchema) -> kafka.format.Framing {
+    let shape = match ws.target {
+        .Some(s) => s.json()
+        .None => ""
     }
+    kafka.format.Framing { schema_id: .Some(ws.id), shape }
 }

@@ -21,27 +21,32 @@ test "naming: after the record, a schema that isn't one is refused, as Java's st
 
 test "naming: writers register under the topic's naming, and several record types share a topic" {
     provide { Registry.Memory } {
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "events", value_naming: .TopicRecordName }
-        let invoices: AvroTopic<str, Invoice> = AvroTopic { name: "events", value_naming: .TopicRecordName }
-        let o = orders.writer()?.schema_id()
-        let i = invoices.writer()?.schema_id()
+        let by_record = WriterConfig { value_naming: .TopicRecordName }
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "events" }
+        let invoices: kafka.Topic<str, Avro<Invoice>> = kafka.Topic { name: "events" }
+        let o = vid(writer_with(orders, by_record)?)
+        let i = vid(writer_with(invoices, by_record)?)
         assert Registry.latest("events-shop.Order")?.id == o
         assert Registry.latest("events-shop.Invoice")?.id == i
-        assert orders.value_subject()? == "events-shop.Order"
+        assert value_subject(orders, by_record)? == "events-shop.Order"
+        assert value_subject(orders, WriterConfig {})? == "events-value"
 
         // Named after the record alone, another topic finds the same subject.
-        let shared: AvroTopic<str, Order> = AvroTopic { name: "audit", value_naming: .RecordName }
-        assert shared.writer()?.schema_id() == o
-        assert shared.writer_with(WriterConfig { mode: .LookUp })?.schema_id() == o
+        let shared: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "audit" }
+        assert vid(writer_with(shared, WriterConfig { value_naming: .RecordName })?) == o
+        assert vid(writer_with(shared, WriterConfig { mode: .LookUp, value_naming: .RecordName })?) == o
         assert Registry.latest("shop.Order")?.id == o
 
-        let keyed: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "keyed", key_naming: .RecordName }
-        let w = keyed.writer()?
-        assert Registry.latest("shop.InvoiceKey")?.id == w.key_schema_id()
-        assert Registry.latest("keyed-value")?.id == w.value_schema_id()
+        let keyed: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "keyed" }
+        let w = writer_with(keyed, WriterConfig { key_naming: .RecordName })?
+        assert key_subject(keyed, WriterConfig { key_naming: .RecordName })? == "shop.InvoiceKey"
+        assert Registry.latest("shop.InvoiceKey")?.id == kid(w)
+        assert Registry.latest("keyed-value")?.id == vid(w)
 
-        let strings: AvroTopic<str, str> = AvroTopic { name: "names", value_naming: .RecordName }
-        let refused = try { let _ = strings.writer()?; "" } catch { e => registry_failure(e) }
+        let strings: kafka.Topic<str, Avro<str>> = kafka.Topic { name: "names" }
+        let refused = try { let _ = writer_with(strings, WriterConfig { value_naming: .RecordName })?; "" } catch { e => registry_failure(e) }
+        let plain = try { let _ = key_subject(strings, WriterConfig {})?; "" } catch { e => registry_failure(e) }
+        assert plain == "unusable: the keys of names are a plain format, with no schema"
         assert refused == "unusable: a subject named after the record needs a record schema, and the value's is \"string\""
     }
 }

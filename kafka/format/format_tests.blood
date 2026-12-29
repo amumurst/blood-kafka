@@ -25,9 +25,9 @@ test "numbers are laid out like the Java serializers" {
 
 test "a number of the wrong width is refused" {
     let r = try decode<i32>(encode<i64>(1))
-    assert r is .Err(FormatError { .. })
+    assert r is .Err(Error.Width { what, want: 4, got: 8 }) && what == "i32"
     let s = try decode<i64>([1, 2, 3])
-    assert s is .Err(FormatError { .. })
+    assert s is .Err(e) && e.show() == "an i64 is 8 bytes, not 3"
 }
 
 test "strings are UTF-8, and other bytes are refused" {
@@ -35,7 +35,7 @@ test "strings are UTF-8, and other bytes are refused" {
     assert decode<str>(encode<str>("blå"))? == "blå"
     let bad: Vec<u8> = [0xff, 0xfe]
     let r = try decode<str>(bad)
-    assert r is .Err(FormatError { .. })
+    assert r is .Err(Error.NotUtf8)
 }
 
 test "bytes pass through" {
@@ -52,7 +52,19 @@ test "JSON round-trips a derived type and says where bad input breaks" {
     let e = try decode<Json<Reading>>(bad)
     let reason = match e {
         .Ok(_) => ""
-        .Err(f) => f.reason.clone()
+        .Err(f) => f.show()
     }
     assert reason.starts_with("JSON: expected")
+    assert e is .Err(Error.Json { .. })
+}
+
+test "a plain format writes through a writer as it encodes, whatever the framing" {
+    assert wrote("a", Framing {})? == encode<str>("a")
+    assert wrote<i32>(7, Framing { schema_id: .Some(3) })? == encode<i32>(7)
+}
+
+fn wrote<T: Wire>(x: T, framing: Framing) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    T.write(x, framing, mut out)?
+    out.into_vec()
 }

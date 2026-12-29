@@ -14,21 +14,76 @@
 /// | `Json<T>` | UTF-8 JSON of a `@derive(std.Json)` type | e.g. Jackson |
 ///
 /// To read or write the same Blood type in another way, wrap it (as `Json<T>` does) and implement
-/// `Format` for the wrapper.
+/// `Format` and `Wire` for the wrapper. Schema registry formats (`kafka.avro.Avro<T>`) implement only
+/// `Wire`: their writers are set up with the registry first, and they decode through it.
 namespace kafka.format
 
-/// Bytes that aren't a valid encoding of the expected type.
-pub struct FormatError {
-    pub reason: str
+/// Bytes that aren't a valid encoding of the expected type, or a value a schema format can't write.
+/// `show()` says it in a sentence, which `kafka.Undecodable.dead_letter` puts in `error.reason`.
+pub enum Error {
+    /// A fixed-width number of the wrong length: `what` is `i32`, `i64` or `f64`.
+    Width { what: str, want: u64, got: u64 }
+    /// Text that isn't UTF-8.
+    NotUtf8
+    /// JSON that doesn't read as the type: what was `expected`, and `at` which path or byte.
+    Json { expected: str, at: str }
+    /// Fewer bytes than a schema registry frame's five (a zero byte and a 4-byte schema id).
+    ShortFrame { len: u64 }
+    /// Bytes that don't start with a schema registry frame's zero byte.
+    NotFramed { first: u8 }
+    /// A schema the registry doesn't have, such as the id in a frame.
+    Unregistered { what: str }
+    /// A schema the registry has but won't give out as asked.
+    Refused { reason: str }
+    /// Bytes that don't read as the type with the schema they were written with, or a value that
+    /// doesn't fit the schema it is written with. `reason` is the schema format's own.
+    Schema { reason: str }
 }
 
-pub fn FormatError.show(e: FormatError) -> str {
-    e.reason.clone()
+/// The error in a sentence: `an i32 is 4 bytes, not 6`.
+pub fn Error.show(e: Error) -> str {
+    match e {
+        .Width { what, want, got } => "an $what is $want bytes, not $got"
+        .NotUtf8 => "not UTF-8"
+        .Json { expected, at } => "JSON: expected $expected at $at"
+        .ShortFrame { len } => "$len bytes are too short for a schema registry frame"
+        .NotFramed { first } => "not schema registry framed: the first byte is $first, not 0"
+        .Unregistered { what } => "the schema registry has no $what"
+        .Refused { reason } => reason.clone()
+        .Schema { reason } => reason.clone()
+    }
 }
 
+/// A format whose bytes stand alone: a value is written and read without anything set up first.
+/// Implement it, and `Wire` with `write_plain`, to give a type its own layout on a topic.
 pub trait Format {
     fn encode(x: Self) -> Vec<u8>;
-    fn decode(bytes: [u8]) -> Self from {} fails { FormatError };
+    fn decode(bytes: [u8]) -> Self from {} fails { Error };
+}
+
+/// How a `kafka.Writer` frames one part of its records. Plain formats are written as they are;
+/// schema formats (`kafka.avro.Avro`) after a schema registry header, a zero byte and `schema_id`,
+/// as Confluent's serializers write them. A format package that settles a schema with a registry
+/// makes one; nothing else needs to.
+pub struct Framing {
+    /// The registry id records carry, or `.None` for bytes that stand alone.
+    pub schema_id: Option<i32> = .None
+    /// The schema to write values in when it isn't their type's own, as the format's text (for
+    /// Avro, the schema's JSON). Empty otherwise.
+    pub shape: str = ""
+}
+
+/// How a key or value goes on the wire through a `kafka.Writer`: every `Format`, and schema formats
+/// such as `kafka.avro.Avro` whose writers are set up with a registry first.
+pub trait Wire {
+    /// Appends `x` to `out`, framed as `framing` says. Fails only for a value a schema format
+    /// can't write in its schema.
+    fn write(x: Self, framing: Framing, mut out: std.bytes.Bytes) fails { Error };
+}
+
+/// `Wire.write` for a `Format`, whose bytes stand alone: `impl Wire for Mine { fn write(..) { kafka.format.write_plain(x, mut out) } }`.
+pub fn write_plain<T: Format>(x: T, mut out: std.bytes.Bytes) {
+    out.push_bytes(T.encode(x))
 }
 
 /// `x` in its format: `kafka.format.encode(Json { value: order })`.
@@ -37,8 +92,14 @@ pub fn encode<T: Format>(x: T) -> Vec<u8> {
 }
 
 /// `bytes` read as a `T`: `kafka.format.decode<i64>(bytes)?`.
-pub fn decode<T: Format>(bytes: [u8]) -> T fails { FormatError } {
+pub fn decode<T: Format>(bytes: [u8]) -> T fails { Error } {
     T.decode(bytes)?
+}
+
+impl Wire for str {
+    fn write(x: str, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
+    }
 }
 
 impl Format for str {
@@ -46,10 +107,16 @@ impl Format for str {
         std.bytes.of_str(x)
     }
 
-    fn decode(bytes: [u8]) -> str fails { FormatError } {
+    fn decode(bytes: [u8]) -> str fails { Error } {
         try { std.bytes.to_str(bytes)? } catch {
-            std.Malformed { .. } => fail FormatError { reason: "not UTF-8" }
+            std.Malformed { .. } => fail .NotUtf8
         }
+    }
+}
+
+impl Wire for i32 {
+    fn write(x: i32, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
     }
 }
 
@@ -60,11 +127,17 @@ impl Format for i32 {
         b.into_vec()
     }
 
-    fn decode(bytes: [u8]) -> i32 fails { FormatError } {
+    fn decode(bytes: [u8]) -> i32 fails { Error } {
         if bytes.len() != 4 {
-            fail FormatError { reason: "an i32 is 4 bytes, not ${bytes.len()}" }
+            fail .Width { what: "i32", want: 4, got: bytes.len() }
         }
         std.bytes.load_i32_be(bytes, 0)
+    }
+}
+
+impl Wire for i64 {
+    fn write(x: i64, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
     }
 }
 
@@ -75,11 +148,17 @@ impl Format for i64 {
         b.into_vec()
     }
 
-    fn decode(bytes: [u8]) -> i64 fails { FormatError } {
+    fn decode(bytes: [u8]) -> i64 fails { Error } {
         if bytes.len() != 8 {
-            fail FormatError { reason: "an i64 is 8 bytes, not ${bytes.len()}" }
+            fail .Width { what: "i64", want: 8, got: bytes.len() }
         }
         std.bytes.load_u64_be(bytes, 0).to_i64()
+    }
+}
+
+impl Wire for f64 {
+    fn write(x: f64, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
     }
 }
 
@@ -90,11 +169,17 @@ impl Format for f64 {
         b.into_vec()
     }
 
-    fn decode(bytes: [u8]) -> f64 fails { FormatError } {
+    fn decode(bytes: [u8]) -> f64 fails { Error } {
         if bytes.len() != 8 {
-            fail FormatError { reason: "an f64 is 8 bytes, not ${bytes.len()}" }
+            fail .Width { what: "f64", want: 8, got: bytes.len() }
         }
         std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+    }
+}
+
+impl Wire for Vec<u8> {
+    fn write(x: Vec<u8>, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
     }
 }
 
@@ -103,7 +188,7 @@ impl Format for Vec<u8> {
         x.clone()
     }
 
-    fn decode(bytes: [u8]) -> Vec<u8> fails { FormatError } {
+    fn decode(bytes: [u8]) -> Vec<u8> fails { Error } {
         bytes.to_vec()
     }
 }
@@ -114,23 +199,28 @@ pub struct Json<T> {
     pub value: T
 }
 
+impl<T: std.Json> Wire for Json<T> {
+    fn write(x: Json<T>, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
+        write_plain(x, mut out)
+    }
+}
+
 impl<T: std.Json> Format for Json<T> {
     fn encode(x: Json<T>) -> Vec<u8> {
         std.bytes.of_str(std.json.encode(x.value))
     }
 
-    fn decode(bytes: [u8]) -> Json<T> fails { FormatError } {
+    fn decode(bytes: [u8]) -> Json<T> fails { Error } {
         let value = try { std.json.decode_bytes<T>(bytes)? } catch {
-            e => fail FormatError { reason: "JSON: ${json_problem(e)}" }
+            e => fail .Json { expected: e.expected.clone(), at: json_at(e) }
         }
         Json { value }
     }
 }
 
-fn json_problem(e: std.json.Bad) -> str {
-    let at = match e.path() {
+fn json_at(e: std.json.Bad) -> str {
+    match e.path() {
         .Some(p) => "$p (byte ${e.offset()})"
         .None => "byte ${e.offset()}"
     }
-    "expected ${e.expected} at $at"
 }

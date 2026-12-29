@@ -40,32 +40,32 @@ priv fn body(bytes: Option<Vec<u8>>) -> Vec<u8> {
     b[5..b.len()].to_vec()
 }
 
-priv fn plain_back<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>, r: kafka.ConsumerRecord) -> kafka.TypedRecord<K, V> needs { Registry } fails { RegistryError, avro.AvroError } {
-    match t.decode(r)? {
-        .Ok(x) => x
-        .Err(bad) => fail avro.AvroError { reason: bad.show() }
+priv fn plain_back<K: Part, V: avro.Avro>(t: kafka.Topic<K, Avro<V>>, r: kafka.ConsumerRecord) -> kafka.TypedRecord<K, V> needs { Registry } fails { RegistryError, kafka.format.Error } {
+    match decode(t, r)? {
+        .Ok(x) => kafka.TypedRecord { topic: x.topic.clone(), partition: x.partition, offset: x.offset, timestamp: x.timestamp, key: x.key, value: unwrapped(x.value), headers: x.headers.clone() }
+        .Err(bad) => fail .Schema { reason: bad.show() }
     }
 }
 
-priv fn keyed_back<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>, r: kafka.ConsumerRecord) -> kafka.TypedRecord<K, V> needs { Registry } fails { RegistryError, avro.AvroError } {
-    match t.decode(r)? {
-        .Ok(x) => x
-        .Err(bad) => fail avro.AvroError { reason: bad.show() }
+priv fn keyed_back<K: avro.Avro, V: avro.Avro>(t: kafka.Topic<Avro<K>, Avro<V>>, r: kafka.ConsumerRecord) -> kafka.TypedRecord<K, V> needs { Registry } fails { RegistryError, kafka.format.Error } {
+    match decode(t, r)? {
+        .Ok(x) => kafka.TypedRecord { topic: x.topic.clone(), partition: x.partition, offset: x.offset, timestamp: x.timestamp, key: unwrapped(x.key), value: unwrapped(x.value), headers: x.headers.clone() }
+        .Err(bad) => fail .Schema { reason: bad.show() }
+    }
+}
+
+priv fn unwrapped<T>(move x: Option<Avro<T>>) -> Option<T> {
+    match move x {
+        .Some(a) => .Some(a.value)
+        .None => .None
     }
 }
 
 /// `part: reason` of an undecodable record, or `decoded`.
-priv fn plain_problem<K: kafka.format.Format, V: avro.Avro>(t: AvroTopic<K, V>, r: kafka.ConsumerRecord) -> str needs { Registry } fails { RegistryError } {
-    match t.decode(r)? {
+priv fn problem<K: Part, V: Part>(t: kafka.Topic<K, V>, r: kafka.ConsumerRecord) -> str needs { Registry } fails { RegistryError } {
+    match decode(t, r)? {
         .Ok(_) => "decoded"
-        .Err(bad) => "${bad.part.name()}: ${bad.error.reason}"
-    }
-}
-
-priv fn keyed_problem<K: avro.Avro, V: avro.Avro>(t: AvroKeyTopic<K, V>, r: kafka.ConsumerRecord) -> str needs { Registry } fails { RegistryError } {
-    match t.decode(r)? {
-        .Ok(_) => "decoded"
-        .Err(bad) => "${bad.part.name()}: ${bad.error.reason}"
+        .Err(bad) => "${bad.part.name()}: ${bad.error.show()}"
     }
 }
 
@@ -80,42 +80,42 @@ priv fn order_ok(v: Option<Order>) -> bool {
 
 test "plain keys: str, i32, i64, f64, bytes and JSON keys with an Avro value, laid out as the Java serializers do" {
     provide { Registry.Memory } {
-        let s: AvroTopic<str, Order> = AvroTopic { name: "t-str" }
-        let r = s.writer()?.record("k-1", order())?
+        let s: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "t-str" }
+        let r = writer(s)?.record("k-1", Avro { value: order() })?
         assert r.key == .Some(std.bytes.of_str("k-1"))
         let back = plain_back(s, as_consumed(r))?
         assert back.key == .Some("k-1") && order_ok(back.value)
 
-        let i: AvroTopic<i32, Order> = AvroTopic { name: "t-i32" }
-        let r = i.writer()?.record(-2, order())?
+        let i: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "t-i32" }
+        let r = writer(i)?.record(-2, Avro { value: order() })?
         let want: Vec<u8> = [0xff, 0xff, 0xff, 0xfe]
         assert r.key == .Some(want)
         let back = plain_back(i, as_consumed(r))?
         assert back.key == .Some(-2) && order_ok(back.value)
 
-        let l: AvroTopic<i64, Order> = AvroTopic { name: "t-i64" }
-        let r = l.writer()?.record(4_294_967_296, order())?
+        let l: kafka.Topic<i64, Avro<Order>> = kafka.Topic { name: "t-i64" }
+        let r = writer(l)?.record(4_294_967_296, Avro { value: order() })?
         let want: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 0]
         assert r.key == .Some(want)
         let back = plain_back(l, as_consumed(r))?
         assert back.key == .Some(4_294_967_296) && order_ok(back.value)
 
-        let d: AvroTopic<f64, Order> = AvroTopic { name: "t-f64" }
-        let r = d.writer()?.record(1.5, order())?
+        let d: kafka.Topic<f64, Avro<Order>> = kafka.Topic { name: "t-f64" }
+        let r = writer(d)?.record(1.5, Avro { value: order() })?
         let want: Vec<u8> = [0x3f, 0xf8, 0, 0, 0, 0, 0, 0]
         assert r.key == .Some(want)
         let back = plain_back(d, as_consumed(r))?
         assert back.key == .Some(1.5) && order_ok(back.value)
 
-        let b: AvroTopic<Vec<u8>, Order> = AvroTopic { name: "t-bytes" }
+        let b: kafka.Topic<Vec<u8>, Avro<Order>> = kafka.Topic { name: "t-bytes" }
         let raw: Vec<u8> = [0, 1, 2]
-        let r = b.writer()?.record(raw.clone(), order())?
+        let r = writer(b)?.record(raw.clone(), Avro { value: order() })?
         assert r.key == .Some(raw.clone())
         let back = plain_back(b, as_consumed(r))?
         assert back.key == .Some(raw) && order_ok(back.value)
 
-        let j: AvroTopic<kafka.format.Json<Tag>, Order> = AvroTopic { name: "t-json" }
-        let r = j.writer()?.record(kafka.format.Json { value: Tag { name: "a" } }, order())?
+        let j: kafka.Topic<kafka.format.Json<Tag>, Avro<Order>> = kafka.Topic { name: "t-json" }
+        let r = writer(j)?.record(kafka.format.Json { value: Tag { name: "a" } }, Avro { value: order() })?
         assert r.key == .Some(std.bytes.of_str("{\"name\":\"a\"}"))
         let back = plain_back(j, as_consumed(r))?
         let .Some(k) = back.key else { assert false; return }
@@ -125,11 +125,11 @@ test "plain keys: str, i32, i64, f64, bytes and JSON keys with an Avro value, la
 
 test "plain keys: no key, no value, or neither" {
     provide { Registry.Memory } {
-        let t: AvroTopic<i32, Order> = AvroTopic { name: "orders" }
-        let w = t.writer()?
-        let unkeyed = plain_back(t, as_consumed(w.unkeyed(order())?))?
+        let t: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "orders" }
+        let w = writer(t)?
+        let unkeyed = plain_back(t, as_consumed(w.unkeyed(Avro { value: order() })?))?
         assert unkeyed.key == .None && order_ok(unkeyed.value)
-        let gone = plain_back(t, as_consumed(w.tombstone(42)))?
+        let gone = plain_back(t, as_consumed(w.tombstone(42)?))?
         assert gone.key == .Some(42) && gone.value is .None
         let empty = plain_back(t, consumed("orders", .None, .None))?
         assert empty.key == .None && empty.value is .None
@@ -140,64 +140,64 @@ test "plain keys: no key, no value, or neither" {
 
 test "registry keys: primitive key schemas (int, long, string, double, boolean, uuid) are framed Avro" {
     provide { Registry.Memory } {
-        let i: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "k-int" }
-        let wi = i.writer()?
-        assert Registry.schema(wi.key_schema_id())?.json() == "\"int\""
-        let r = wi.record(42, order())?
+        let i: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "k-int" }
+        let wi = writer(i)?
+        assert Registry.schema(kid(wi))?.json() == "\"int\""
+        let r = wi.record(Avro { value: 42 }, Avro { value: order() })?
         let want: Vec<u8> = [0x54]
-        assert body(r.key) == want && frame_id(r.key ?? [])? == wi.key_schema_id()
+        assert body(r.key) == want && frame_id(r.key ?? [])? == kid(wi)
         let back = keyed_back(i, as_consumed(r))?
         assert back.key == .Some(42) && order_ok(back.value)
 
-        let l: AvroKeyTopic<i64, Order> = AvroKeyTopic { name: "k-long" }
-        let wl = l.writer()?
-        assert Registry.schema(wl.key_schema_id())?.json() == "\"long\""
-        let r = wl.record(-3, order())?
+        let l: kafka.Topic<Avro<i64>, Avro<Order>> = kafka.Topic { name: "k-long" }
+        let wl = writer(l)?
+        assert Registry.schema(kid(wl))?.json() == "\"long\""
+        let r = wl.record(Avro { value: -3 }, Avro { value: order() })?
         let want: Vec<u8> = [0x05]
         assert body(r.key) == want
         assert keyed_back(l, as_consumed(r))?.key == .Some(-3)
 
-        let s: AvroKeyTopic<str, Order> = AvroKeyTopic { name: "k-string" }
-        let ws = s.writer()?
-        assert Registry.schema(ws.key_schema_id())?.json() == "\"string\""
-        let r = ws.record("k", order())?
+        let s: kafka.Topic<Avro<str>, Avro<Order>> = kafka.Topic { name: "k-string" }
+        let ws = writer(s)?
+        assert Registry.schema(kid(ws))?.json() == "\"string\""
+        let r = ws.record(Avro { value: "k" }, Avro { value: order() })?
         let want: Vec<u8> = [0x02, 0x6b]
         assert body(r.key) == want
         assert keyed_back(s, as_consumed(r))?.key == .Some("k")
 
-        let d: AvroKeyTopic<f64, Order> = AvroKeyTopic { name: "k-double" }
-        let r = d.writer()?.record(1.5, order())?
+        let d: kafka.Topic<Avro<f64>, Avro<Order>> = kafka.Topic { name: "k-double" }
+        let r = writer(d)?.record(Avro { value: 1.5 }, Avro { value: order() })?
         let want: Vec<u8> = [0, 0, 0, 0, 0, 0, 0xf8, 0x3f]
         assert body(r.key) == want
         assert keyed_back(d, as_consumed(r))?.key == .Some(1.5)
 
-        let b: AvroKeyTopic<bool, Order> = AvroKeyTopic { name: "k-boolean" }
-        let r = b.writer()?.record(true, order())?
+        let b: kafka.Topic<Avro<bool>, Avro<Order>> = kafka.Topic { name: "k-boolean" }
+        let r = writer(b)?.record(Avro { value: true }, Avro { value: order() })?
         let want: Vec<u8> = [0x01]
         assert body(r.key) == want
         assert keyed_back(b, as_consumed(r))?.key == .Some(true)
 
-        let u: AvroKeyTopic<std.Uuid, Order> = AvroKeyTopic { name: "k-uuid" }
-        let wu = u.writer()?
-        assert Registry.schema(wu.key_schema_id())?.json() == "{\"type\":\"string\",\"logicalType\":\"uuid\"}"
+        let u: kafka.Topic<Avro<std.Uuid>, Avro<Order>> = kafka.Topic { name: "k-uuid" }
+        let wu = writer(u)?
+        assert Registry.schema(kid(wu))?.json() == "{\"type\":\"string\",\"logicalType\":\"uuid\"}"
         let id = std.Uuid { hi: 0x0190e9a34b4c7d2e, lo: 0x9f10123456789abc }
-        let back = keyed_back(u, as_consumed(wu.record(id, order())?))?
+        let back = keyed_back(u, as_consumed(wu.record(Avro { value: id }, Avro { value: order() })?))?
         assert back.key == .Some(id)
     }
 }
 
 test "registry keys: record and enum keys" {
     provide { Registry.Memory } {
-        let r: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "k-record" }
-        let rec = r.writer()?.record(invoice_key(), order())?
+        let r: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "k-record" }
+        let rec = writer(r)?.record(Avro { value: invoice_key() }, Avro { value: order() })?
         let want: Vec<u8> = [0x04, 0x6e, 0x6f, 0x54]
         assert body(rec.key) == want
         let back = keyed_back(r, as_consumed(rec))?
         let .Some(k) = back.key else { assert false; return }
         assert k.country == "no" && k.number == 42 && order_ok(back.value)
 
-        let e: AvroKeyTopic<Status, Order> = AvroKeyTopic { name: "k-enum" }
-        let en = e.writer()?.record(.Shipped, order())?
+        let e: kafka.Topic<Avro<Status>, Avro<Order>> = kafka.Topic { name: "k-enum" }
+        let en = writer(e)?.record(Avro { value: .Shipped }, Avro { value: order() })?
         let want: Vec<u8> = [0x02]
         assert body(en.key) == want
         assert keyed_back(e, as_consumed(en))?.key == .Some(.Shipped)
@@ -206,11 +206,11 @@ test "registry keys: record and enum keys" {
 
 test "registry keys: no key, no value, or neither" {
     provide { Registry.Memory } {
-        let t: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "orders" }
-        let w = t.writer()?
-        let unkeyed = keyed_back(t, as_consumed(w.unkeyed(order())?))?
+        let t: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "orders" }
+        let w = writer(t)?
+        let unkeyed = keyed_back(t, as_consumed(w.unkeyed(Avro { value: order() })?))?
         assert unkeyed.key == .None && order_ok(unkeyed.value)
-        let gone = keyed_back(t, as_consumed(w.tombstone(42)?))?
+        let gone = keyed_back(t, as_consumed(w.tombstone(Avro { value: 42 })?))?
         assert gone.key == .Some(42) && gone.value is .None
         let empty = keyed_back(t, consumed("orders", .None, .None))?
         assert empty.key == .None && empty.value is .None
@@ -219,28 +219,28 @@ test "registry keys: no key, no value, or neither" {
 
 test "registry keys: a reader may widen the key, and a compatible key version still reads" {
     provide { Registry.Memory } {
-        let narrow: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "orders" }
-        let r = narrow.writer()?.record(42, order())?
-        let wide: AvroKeyTopic<i64, Order> = AvroKeyTopic { name: "orders" }
+        let narrow: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "orders" }
+        let r = writer(narrow)?.record(Avro { value: 42 }, Avro { value: order() })?
+        let wide: kafka.Topic<Avro<i64>, Avro<Order>> = kafka.Topic { name: "orders" }
         assert keyed_back(wide, as_consumed(r))?.key == .Some(42)
 
-        let v1: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "invoices" }
-        let old = v1.writer()?.record(invoice_key(), order())?
-        let v2: AvroKeyTopic<KeyV2, Order> = AvroKeyTopic { name: "invoices" }
-        let w2 = v2.writer()?
+        let v1: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "invoices" }
+        let old = writer(v1)?.record(Avro { value: invoice_key() }, Avro { value: order() })?
+        let v2: kafka.Topic<Avro<KeyV2>, Avro<Order>> = kafka.Topic { name: "invoices" }
+        let w2 = writer(v2)?
         let back = keyed_back(v2, as_consumed(old))?
         let .Some(k) = back.key else { assert false; return }
         assert k.country == "no" && k.number == 42 && k.branch == .None
-        assert w2.key_schema_id() != w2.value_schema_id()
+        assert kid(w2) != vid(w2)
     }
 }
 
 test "registry keys: an incompatible key version is refused when the writer is made" {
     provide { Registry.Memory } {
-        let v1: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "invoices" }
-        let _ = v1.writer()?
-        let narrowed: AvroKeyTopic<KeyNarrowed, Order> = AvroKeyTopic { name: "invoices" }
-        let refused = try { let _ = narrowed.writer()?; "" } catch {
+        let v1: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "invoices" }
+        let _ = writer(v1)?
+        let narrowed: kafka.Topic<Avro<KeyNarrowed>, Avro<Order>> = kafka.Topic { name: "invoices" }
+        let refused = try { let _ = writer(narrowed)?; "" } catch {
             RegistryError.Rejected { message, .. } => message
             other => other.show()
         }
@@ -252,32 +252,32 @@ test "registry keys: an incompatible key version is refused when the writer is m
 
 test "values: primitive, enum, array and optional values; a null value inside a union isn't a tombstone" {
     provide { Registry.Memory } {
-        let n: AvroTopic<str, i64> = AvroTopic { name: "v-long" }
-        let back = plain_back(n, as_consumed(n.writer()?.record("k", 300)?))?
+        let n: kafka.Topic<str, Avro<i64>> = kafka.Topic { name: "v-long" }
+        let back = plain_back(n, as_consumed(writer(n)?.record("k", Avro { value: 300 })?))?
         assert back.value == .Some(300)
 
-        let s: AvroTopic<str, str> = AvroTopic { name: "v-string" }
-        assert plain_back(s, as_consumed(s.writer()?.record("k", "hi")?))?.value == .Some("hi")
+        let s: kafka.Topic<str, Avro<str>> = kafka.Topic { name: "v-string" }
+        assert plain_back(s, as_consumed(writer(s)?.record("k", Avro { value: "hi" })?))?.value == .Some("hi")
 
-        let e: AvroTopic<str, Status> = AvroTopic { name: "v-enum" }
-        assert plain_back(e, as_consumed(e.writer()?.record("k", .Placed)?))?.value == .Some(.Placed)
+        let e: kafka.Topic<str, Avro<Status>> = kafka.Topic { name: "v-enum" }
+        assert plain_back(e, as_consumed(writer(e)?.record("k", Avro { value: .Placed })?))?.value == .Some(.Placed)
 
-        let a: AvroTopic<str, Vec<i32>> = AvroTopic { name: "v-array" }
+        let a: kafka.Topic<str, Avro<Vec<i32>>> = kafka.Topic { name: "v-array" }
         let xs: Vec<i32> = [1, 2, 3]
-        assert plain_back(a, as_consumed(a.writer()?.record("k", xs.clone())?))?.value == .Some(xs)
+        assert plain_back(a, as_consumed(writer(a)?.record("k", Avro { value: xs.clone() })?))?.value == .Some(xs)
 
-        let o: AvroTopic<str, Option<Order>> = AvroTopic { name: "v-optional" }
-        let w = o.writer()?
-        let framed_null = w.record("k", .None)?
+        let o: kafka.Topic<str, Avro<Option<Order>>> = kafka.Topic { name: "v-optional" }
+        let w = writer(o)?
+        let framed_null = w.record("k", Avro { value: .None })?
         // A framed null: bytes on the wire (zero byte, id, union branch 0), so not a tombstone.
         let want: Vec<u8> = [0x00]
         assert body(framed_null.value) == want
         let back = plain_back(o, as_consumed(framed_null))?
         let .Some(inner_null) = back.value else { assert false; return }
     assert inner_null is .None
-        let tomb = plain_back(o, as_consumed(w.tombstone("k")))?
+        let tomb = plain_back(o, as_consumed(w.tombstone("k")?))?
         assert tomb.value is .None
-        let some = plain_back(o, as_consumed(w.record("k", .Some(order()))?))?
+        let some = plain_back(o, as_consumed(w.record("k", Avro { value: .Some(order()) })?))?
         let .Some(inner) = some.value else { assert false; return }
         assert order_ok(inner)
     }
@@ -287,38 +287,34 @@ test "values: primitive, enum, array and optional values; a null value inside a 
 
 test "wrong layout: plain keys read as registry keys, and registry keys read as plain ones" {
     provide { Registry.Memory } {
-        let plain_int: AvroTopic<i32, Order> = AvroTopic { name: "orders" }
-        let pw = plain_int.writer()?
-        let plain_long: AvroTopic<i64, Order> = AvroTopic { name: "orders" }
-        let registry_int: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "orders" }
-        let rw = registry_int.writer()?
-        let registry_long: AvroKeyTopic<i64, Order> = AvroKeyTopic { name: "orders" }
-        let registry_string: AvroKeyTopic<str, Order> = AvroKeyTopic { name: "orders" }
+        let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "orders" }
+        let pw = writer(plain_int)?
+        let plain_long: kafka.Topic<i64, Avro<Order>> = kafka.Topic { name: "orders" }
+        let registry_int: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "orders" }
+        let rw = writer(registry_int)?
+        let registry_long: kafka.Topic<Avro<i64>, Avro<Order>> = kafka.Topic { name: "orders" }
+        let registry_string: kafka.Topic<Avro<str>, Avro<Order>> = kafka.Topic { name: "orders" }
 
-        let int_key = as_consumed(pw.record(42, order())?)
-        assert keyed_problem(registry_int, int_key)? == "key: 4 bytes are too short for a schema registry frame"
+        let int_key = as_consumed(pw.record(42, Avro { value: order() })?)
+        assert problem(registry_int, int_key)? == "key: 4 bytes are too short for a schema registry frame"
         // 8 bytes of a small long start with a zero byte, so they pass for a frame of schema id 0.
         let long_key = consumed("orders", .Some([0, 0, 0, 0, 0, 0, 0, 42]), int_key.value)
-        assert keyed_problem(registry_long, long_key)? == "key: the schema registry has no schema with id 0"
+        assert problem(registry_long, long_key)? == "key: the schema registry has no schema with id 0"
 
-        let framed_key = as_consumed(rw.record(42, order())?)
-        assert plain_problem(plain_int, framed_key)? == "key: an i32 is 4 bytes, not 6"
-        assert plain_problem(plain_long, framed_key)? == "key: an i64 is 8 bytes, not 6"
-        assert keyed_problem(registry_string, framed_key)? == "key: the writer's int doesn't read as the reader's string"
+        let framed_key = as_consumed(rw.record(Avro { value: 42 }, Avro { value: order() })?)
+        assert problem(plain_int, framed_key)? == "key: an i32 is 4 bytes, not 6"
+        assert problem(plain_long, framed_key)? == "key: an i64 is 8 bytes, not 6"
+        assert problem(registry_string, framed_key)? == "key: the writer's int doesn't read as the reader's string"
     }
 }
 
-test "wrong layout: a value read with the wrong type, a value that isn't framed, and another topic's record" {
+test "wrong layout: a value read with the wrong type, and a value that isn't framed" {
     provide { Registry.Memory } {
-        let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
-        let longs: AvroTopic<str, i64> = AvroTopic { name: "orders" }
-        let r = as_consumed(longs.writer()?.record("k", 5)?)
-        assert plain_problem(orders, r)? == "value: the writer's long doesn't read as the reader's record shop.Order"
+        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+        let longs: kafka.Topic<str, Avro<i64>> = kafka.Topic { name: "orders" }
+        let r = as_consumed(writer(longs)?.record("k", Avro { value: 5 })?)
+        assert problem(orders, r)? == "value: the writer's long doesn't read as the reader's record shop.Order"
         let raw = consumed("orders", .None, .Some([0x2a]))
-        assert plain_problem(orders, raw)? == "value: 1 bytes are too short for a schema registry frame"
-        let other = consumed("payments", .None, .None)
-        assert plain_problem(orders, other)? == "topic: decoding it as orders"
-        let keyed: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "orders" }
-        assert keyed_problem(keyed, other)? == "topic: decoding it as orders"
+        assert problem(orders, raw)? == "value: 1 bytes are too short for a schema registry frame"
     }
 }

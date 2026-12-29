@@ -268,10 +268,11 @@ test "memory: typed records round-trip, and one that isn't JSON goes to a dead-l
         let c = memory_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
+        let w = orders.writer()
         let _ = p.send(mut c, [
-            orders.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } }),
+            w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
             ProducerRecord { topic: "orders", key: bytes("o-2"), value: bytes("not json") },
-            orders.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } }),
+            w.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } })?,
         ])?
 
         let g = GroupConsumer.new(GroupConfig { group_id: "shop" }, ConsumerConfig {}, [orders.name.clone()])

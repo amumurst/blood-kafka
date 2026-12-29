@@ -25,7 +25,7 @@ fn header_text(headers: [kafka.records.Header], key: str) -> str {
 
 test "a typed topic writes K and V and reads them back" {
     let orders: Topic<i64, kafka.format.Json<Order>> = Topic { name: "orders" }
-    let r = orders.record(7, kafka.format.Json { value: Order { id: 7, item: "lamp" } })
+    let r = orders.writer().record(7, kafka.format.Json { value: Order { id: 7, item: "lamp" } })?
     assert r.topic == "orders"
     let back = orders.decode(received(r, 3))
     let ok = back is .Ok(t) && t.offset == 3 && t.key == .Some(7) && t.value is .Some(v) && v.value.item == "lamp"
@@ -34,9 +34,11 @@ test "a typed topic writes K and V and reads them back" {
 
 test "a tombstone has a key and no value, an unkeyed record the reverse" {
     let names: Topic<str, str> = Topic { name: "names" }
-    let gone = names.decode(received(names.tombstone("k"), 0))
+    let w = names.writer()
+    assert w.key_schema_id() == .None && w.value_schema_id() == .None
+    let gone = names.decode(received(w.tombstone("k")?, 0))
     assert gone is .Ok(t) && t.key == .Some("k") && t.value.is_none()
-    let loose = names.decode(received(names.unkeyed("v"), 1))
+    let loose = names.decode(received(w.unkeyed("v")?, 1))
     assert loose is .Ok(t) && t.key.is_none() && t.value == .Some("v")
 }
 
@@ -45,10 +47,11 @@ test "bytes that aren't a K or a V come back undecodable, with the part that fai
     let short = ProducerRecord { topic: "counts", key: bytes("a"), value: bytes("12") }
     let r = counts.decode(received(short, 5))
     assert r is .Err(u) && u.part == .Value && u.record.offset == 5
+    assert r is .Err(u) && u.error is kafka.format.Error.Width { want: 8, got: 2, .. }
     let bad_key = ProducerRecord { topic: "counts", key: .Some([0xff]), value: .Some(kafka.format.encode<i64>(1)) }
-    assert counts.decode(received(bad_key, 6)) is .Err(u) && u.part == .Key
-    let elsewhere = counts.decode(received(ProducerRecord { topic: "other" }, 0))
-    assert elsewhere is .Err(u) && u.part == .Topic
+    let k = counts.decode(received(bad_key, 6))
+    assert k is .Err(u) && u.part == .Key && u.error is kafka.format.Error.NotUtf8
+    assert k is .Err(u) && u.show() == "counts-0@6: key: not UTF-8"
 }
 
 test "a dead letter keeps the record and says where it came from" {

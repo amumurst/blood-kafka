@@ -484,15 +484,16 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
         ]
         c.create_topics([NewTopic { name: topic.clone(), partitions: 1, configs }], 10_000, true)?
         let names: Topic<str, str> = Topic { name: topic.clone() }
+        let w = names.writer()
         // Separate batches, so compaction empties some of them and thins out another. The first is an
         // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
         let idempotent = Producer.new(ProducerConfig {})
-        let _ = idempotent.send(mut c, [names.record("k1", "a")])?
-        let _ = c.produce(ProduceConfig {}, [names.record("k2", "b")])?
-        let _ = c.produce(ProduceConfig {}, [names.record("k1", "c"), names.record("k2", "x"), names.tombstone("k2"), names.record("k3", "d")])?
+        let _ = idempotent.send(mut c, [w.record("k1", "a")?])?
+        let _ = c.produce(ProduceConfig {}, [w.record("k2", "b")?])?
+        let _ = c.produce(ProduceConfig {}, [w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
         // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
         std.sys.Clock.sleep(std.time.millis(300))
-        let _ = c.produce(ProduceConfig {}, [names.record("roll", "r")])?
+        let _ = c.produce(ProduceConfig {}, [w.record("roll", "r")?])?
 
         // The cleaner runs every 15 s by default.
         let deadline = deadline_in(90)

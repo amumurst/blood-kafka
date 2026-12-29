@@ -1,11 +1,18 @@
 /// Topics with typed keys and values. A `Topic<K, V>` is only a name, but the types travel with it:
-/// `record` only takes a `K` and a `V`, and `decode` only gives them back, so writing an `Order` to
-/// the payments topic doesn't compile. The records it builds are ordinary `ProducerRecord`s, so they
-/// go through any producer: `Client.produce`, `Producer`, or a transaction.
+/// a `Writer<K, V>` only takes a `K` and a `V`, and `decode` only gives them back, so writing an
+/// `Order` to the payments topic doesn't compile. Each part picks its format by its type:
+/// `Topic<str, kafka.format.Json<Order>>`, or with Avro and a schema registry,
+/// `Topic<str, kafka.avro.Avro<Order>>` or `Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>>`.
+///
+/// Records are written through a writer, which is set up once: `topic.writer()` for plain formats,
+/// `kafka.avro.writer(topic)?` when a part is Avro, which settles its schemas with the registry, so an
+/// incompatible schema fails at startup. The records it builds are ordinary `ProducerRecord`s, so
+/// they go through any producer or a transaction.
 ///
 /// Decoding is per record and never fails the poll: a record whose bytes aren't a `K` or a `V` comes
 /// back as `Undecodable`, with the raw record, so it can go to a dead-letter topic and be marked
-/// processed like any other. One bad record can't hold a partition up.
+/// processed like any other. One bad record can't hold a partition up. Decoding another topic's
+/// record is a bug in the caller, not in the record, so it traps (`requires`).
 namespace kafka
 
 pub struct Topic<K, V> {
@@ -29,16 +36,13 @@ pub struct TypedRecord<K, V> {
 pub enum RecordPart {
     Key
     Value
-    /// The record is from another topic than the one decoding it.
-    Topic
 }
 
-/// `key`, `value` or `topic`, as written in the `error.part` header.
+/// `key` or `value`, as written in the `error.part` header.
 pub fn RecordPart.name(p: RecordPart) -> str {
     match p {
         .Key => "key"
         .Value => "value"
-        .Topic => "topic"
     }
 }
 
@@ -46,33 +50,70 @@ pub fn RecordPart.name(p: RecordPart) -> str {
 pub struct Undecodable {
     pub record: ConsumerRecord
     pub part: RecordPart
-    pub error: kafka.format.FormatError
+    pub error: kafka.format.Error
 }
 
 pub fn Undecodable.show(u: Undecodable) -> str {
-    "${u.record.topic}-${u.record.partition}@${u.record.offset}: ${u.part.name()}: ${u.error.reason}"
+    "${u.record.topic}-${u.record.partition}@${u.record.offset}: ${u.part.name()}: ${u.error.show()}"
 }
 
-/// A record with `key` and `value`, partitioned by the key.
-pub fn Topic.record<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>, key: K, value: V) -> ProducerRecord {
-    ProducerRecord { topic: t.name.clone(), key: .Some(K.encode(key)), value: .Some(V.encode(value)) }
+/// Writes the records of a `Topic<K, V>`, each part in its format. Plain formats need nothing set
+/// up, so `Topic.writer` makes one; a schema format's part is set up with its registry, and its
+/// package makes the writer (`kafka.avro.writer`).
+pub struct Writer<K, V> {
+    pub topic: str
+    priv key: kafka.format.Framing = kafka.format.Framing {}
+    priv value: kafka.format.Framing = kafka.format.Framing {}
+}
+
+/// A writer for a topic whose keys and values stand alone (`str`, numbers, bytes, `Json<T>`).
+pub fn Topic.writer<K: kafka.format.Format + kafka.format.Wire, V: kafka.format.Format + kafka.format.Wire>(t: Topic<K, V>) -> Writer<K, V> {
+    Writer { topic: t.name.clone() }
+}
+
+/// A writer that frames keys and values as `key` and `value` say. For a format package that has
+/// settled the schemas with its registry (see `kafka.avro.writer`), not for applications.
+pub fn Writer.framed<K: kafka.format.Wire, V: kafka.format.Wire>(topic: str, move key: kafka.format.Framing, move value: kafka.format.Framing) -> Writer<K, V> {
+    Writer { topic: topic.clone(), key, value }
+}
+
+/// The registry id the writer's keys carry, if they are framed with one.
+pub fn Writer.key_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
+    w.key.schema_id
+}
+
+/// The registry id the writer's values carry, if they are framed with one.
+pub fn Writer.value_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
+    w.value.schema_id
+}
+
+priv fn written<T: kafka.format.Wire>(x: T, framing: kafka.format.Framing) -> Vec<u8> fails { kafka.format.Error } {
+    let out = std.bytes.Bytes.new()
+    T.write(x, framing, mut out)?
+    out.into_vec()
+}
+
+/// A record with `key` and `value`, partitioned by the key. Fails only for a value a schema format
+/// can't write in its schema (a hand-written `avro.Avro` that doesn't fit its own); plain formats
+/// and derived types can't.
+pub fn Writer.record<K: kafka.format.Wire, V: kafka.format.Wire>(w: Writer<K, V>, key: K, value: V) -> ProducerRecord fails { kafka.format.Error } {
+    let k = written(key, w.key)?
+    ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(written(value, w.value)?) }
 }
 
 /// A record without a key, spread round-robin over the partitions.
-pub fn Topic.unkeyed<K, V: kafka.format.Format>(t: Topic<K, V>, value: V) -> ProducerRecord {
-    ProducerRecord { topic: t.name.clone(), value: .Some(V.encode(value)) }
+pub fn Writer.unkeyed<K, V: kafka.format.Wire>(w: Writer<K, V>, value: V) -> ProducerRecord fails { kafka.format.Error } {
+    ProducerRecord { topic: w.topic.clone(), value: .Some(written(value, w.value)?) }
 }
 
 /// A record with `key` and no value: on a compacted topic, it deletes the key.
-pub fn Topic.tombstone<K: kafka.format.Format, V>(t: Topic<K, V>, key: K) -> ProducerRecord {
-    ProducerRecord { topic: t.name.clone(), key: .Some(K.encode(key)) }
+pub fn Writer.tombstone<K: kafka.format.Wire, V>(w: Writer<K, V>, key: K) -> ProducerRecord fails { kafka.format.Error } {
+    ProducerRecord { topic: w.topic.clone(), key: .Some(written(key, w.key)?) }
 }
 
-/// `r` with its key and value decoded, or why they couldn't be.
-pub fn Topic.decode<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>, r: ConsumerRecord) -> Result<TypedRecord<K, V>, Undecodable> {
-    if r.topic != t.name {
-        return .Err(Undecodable { record: r.clone(), part: .Topic, error: kafka.format.FormatError { reason: "decoding it as ${t.name}" } })
-    }
+/// `r` with its key and value decoded, or why they couldn't be. `r` must be a record of this topic;
+/// for topics with an Avro part, see `kafka.avro.decode`.
+pub fn Topic.decode<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>, r: ConsumerRecord) -> Result<TypedRecord<K, V>, Undecodable> requires r.topic == t.name {
     let key: Option<K> = match r.key {
         .Some(bytes) => {
             let decoded = try K.decode(bytes)
@@ -93,7 +134,12 @@ pub fn Topic.decode<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, 
         }
         .None => .None
     }
-    .Ok(TypedRecord { topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, key, value, headers: r.headers.clone() })
+    .Ok(TypedRecord.of(r, key, value))
+}
+
+/// `r`'s place and headers with a decoded `key` and `value`, for format packages that decode.
+pub fn TypedRecord.of<K, V>(r: ConsumerRecord, move key: Option<K>, move value: Option<V>) -> TypedRecord<K, V> {
+    TypedRecord { topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, key, value, headers: r.headers.clone() }
 }
 
 /// The record as it arrived, addressed to `topic`: same key, value and headers, plus headers that say
@@ -105,7 +151,7 @@ pub fn Undecodable.dead_letter(u: Undecodable, topic: str) -> ProducerRecord {
     headers.push(text_header("error.partition", "${u.record.partition}"))
     headers.push(text_header("error.offset", "${u.record.offset}"))
     headers.push(text_header("error.part", u.part.name()))
-    headers.push(text_header("error.reason", u.error.reason))
+    headers.push(text_header("error.reason", u.error.show()))
     ProducerRecord { topic: topic.clone(), key: u.record.key.clone(), value: u.record.value.clone(), headers }
 }
 

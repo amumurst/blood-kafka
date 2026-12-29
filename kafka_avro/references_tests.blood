@@ -42,11 +42,11 @@ test "references: a schema registered with one comes back whole by id, and recor
         let inline = try { let _ = Registry.lookup("purchases-value", Purchase.avro_schema(), SchemaOptions {})?; "" } catch { e => registry_failure(e) }
         assert inline == "not found: such schema under subject purchases-value"
 
-        let purchases: AvroTopic<str, Purchase> = AvroTopic { name: "purchases" }
+        let purchases: kafka.Topic<str, Avro<Purchase>> = kafka.Topic { name: "purchases" }
         let p = Purchase { id: 1, price: Money { amount: 990, currency: .Nok }, refund: .None }
         let r = consumed("purchases", .None, .Some(frame(id, avro.encode(p)?)))
-        let .Ok(t) = purchases.decode(r)? else { assert false; return }
-        let .Some(back) = t.value else { assert false; return }
+        let .Ok(t) = decode(purchases, r)? else { assert false; return }
+        let .Some(Avro { value: back }) = t.value else { assert false; return }
         assert back.id == 1 && back.price.amount == 990 && back.price.currency == .Nok && back.refund is .None
     }
 }

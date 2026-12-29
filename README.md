@@ -120,38 +120,57 @@ Other things to know:
 
 ## Typed keys and values
 
-A `Topic<K, V>` is a topic name with types. `record` only takes a `K` and a `V`, so writing an order to the payments
-topic is a compile error, and the result is an ordinary `ProducerRecord` for any producer or transaction:
+A `Topic<K, V>` is a topic name with types. Each part picks its format by its type, and the same flow works for every
+format: set up a `Writer<K, V>` once, build records with it, and decode what a consumer gets with the topic.
 
 ```blood
 @derive(std.Json)
 struct Order { id: i64, item: str }
 
-let orders: Topic<str, kafka.format.Json<Order>> = Topic { name: "orders" }
-p.send(mut c, [orders.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })])?
+let orders: kafka.Topic<str, kafka.format.Json<Order>> = kafka.Topic { name: "orders" }
+let w = orders.writer()                                   // plain formats: nothing to set up
+let p = kafka.Producer.new(kafka.ProducerConfig {})
+let _ = p.send(mut c, [
+    w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
+    w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
+    w.tombstone("o-3")?,                                  // a key and no value: deletes o-3 on a compacted topic
+])?
 ```
 
-A type gets a format by implementing `kafka.format.Format` (`encode` and `decode`). Built in, byte-compatible with
+A writer only takes a `K` and a `V`, so writing an order to the payments topic is a compile error, and what it builds
+is an ordinary `ProducerRecord` for any producer or transaction. `record`, `unkeyed` and `tombstone` fail only for a
+value a schema format can't write in its schema (a hand-written `avro.Avro` that doesn't fit its own); with plain
+formats they can't.
+
+A type gets a format by implementing `kafka.format.Format` (`encode` and `decode`), and `kafka.format.Wire` (`write`,
+which `kafka.format.write_plain` implements for any `Format`) so writers can write it. Built in, byte-compatible with
 the Java serializers: `str` (UTF-8), `i32`, `i64`, `f64` (big-endian), `Vec<u8>` (as is), and `Json<T>` for any
-`@derive(std.Json)` type. For another encoding of the same type, wrap it the way `Json<T>` does.
+`@derive(std.Json)` type. For another encoding of the same type, wrap it the way `Json<T>` does. Avro with a schema
+registry is `kafka.avro.Avro<T>`, below.
 
 Decoding is per record and never fails the poll. A record that isn't a `K` and a `V` comes back as `Undecodable`,
-with the raw record and the part that failed. `dead_letter` addresses it to another topic with headers saying where
-it came from, so it can be parked and the lease marked done:
+with the raw record, the part that failed and a `kafka.format.Error` saying why (`Width`, `NotUtf8`, `Json`, and for
+schema formats `ShortFrame`, `NotFramed`, `Unregistered`, `Refused`, `Schema`; `show()` says it in a sentence).
+`dead_letter` addresses it to another topic with headers saying where it came from, so it can be parked and the lease
+marked done:
 
 ```blood
+let dead: Vec<kafka.ProducerRecord> = []
 for i in 0..lease.len() {
     match orders.decode(lease.records[i]) {
-        .Ok(r) => handle(r.key, r.value)
+        .Ok(r) => handle(r.key, r.value)                        // Option<str>, Option<kafka.format.Json<Order>>
         .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // error.topic/partition/offset/part/reason
     }
 }
 ```
 
+Decoding another topic's record with `orders` is a bug in the caller, not in the record, so it traps
+(`requires r.topic == t.name`) instead of coming back as `Undecodable`.
+
 ## Avro and a schema registry
 
 Two packages: `avro` is Avro itself and knows nothing about Kafka; `kafka.avro` adds the schema registry and
-Avro topics. `@derive(avro.Avro)` makes a struct a record and a payload-free enum an Avro enum. The schema is built
+`kafka.avro.Avro<T>`, the format of a topic part written as registry-framed Avro. `@derive(avro.Avro)` makes a struct a record and a payload-free enum an Avro enum. The schema is built
 from the type at compile time, so the schema you register can't drift from the code that writes it:
 
 ```blood
@@ -164,20 +183,29 @@ struct Order {
     status: Option<Status>            // ["null", ...] with default null
 }
 
-let orders: kafka.avro.AvroTopic<str, Order> = kafka.avro.AvroTopic { name: "orders" }
-let w = orders.writer()?                          // needs { Registry }: registers "orders-value"
-p.send(mut c, [w.record("o-1", Order { id: 1, item: "lamp", status: .None })?])?
+let orders: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "orders" }
+let w = kafka.avro.writer(orders)?                // needs { Registry }: registers "orders-value"
+let p = kafka.Producer.new(kafka.ProducerConfig {})
+let _ = p.send(mut c, [w.record("o-1", kafka.avro.Avro { value: Order { id: 1, item: "lamp", status: .None } })?])?
 
-match orders.decode(lease.records[i])? {          // needs { Registry }
-    .Ok(r) => handle(r.value)
-    .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+let dead: Vec<kafka.ProducerRecord> = []
+for i in 0..lease.len() {
+    match kafka.avro.decode(orders, lease.records[i])? {   // needs { Registry }
+        .Ok(r) => if r.value is .Some(o) { handle(o.value) }  // o: kafka.avro.Avro<Order>
+        .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+    }
 }
 ```
 
+It's the same `kafka.Topic`, `kafka.Writer`, `TypedRecord` and `Undecodable` as with plain formats. Only setting up
+the writer and decoding are spelled `kafka.avro.writer(topic)` and `kafka.avro.decode(topic, record)`, because they
+need the `Registry` service and a plain topic's `writer()` and `decode` don't (see "Why two spellings" below).
+
 What the types and services enforce:
-- **Producing:** a record needs an `AvroWriter`, and the only way to get one is to settle its schema with the registry:
-  register it, look it up, or take the subject's latest version (see below). So no record can carry a schema id the
-  registry doesn't know. A schema the registry rejects as incompatible fails at `writer()`, at startup, not in the
+- **Producing:** an Avro part needs a writer from `kafka.avro.writer`, which settles each Avro part's schema with the
+  registry: register it, look it up, or take the subject's latest version (see below). `Topic.writer()` doesn't take a
+  topic with an Avro part (`Avro<T>` isn't a `kafka.format.Format`), so no record can carry a schema id the registry
+  doesn't know. A schema the registry rejects as incompatible fails at `kafka.avro.writer`, at startup, not in the
   middle of producing.
 - **Consuming:** decoding looks up the writer's schema by the id in the record (cached) and resolves it against your
   type. Data written with an older or newer compatible version still reads: fields are matched by name or alias,
@@ -193,19 +221,19 @@ What the types and services enforce:
 
 ### Registering, looking up, or the latest version
 
-`writer()` registers the type's schema, which needs write access to the registry. Producers that may only read it
+`kafka.avro.writer` registers the type's schema, which needs write access to the registry. Producers that may only read it
 pick another `RegisterMode`, as Confluent's serializer settings do:
 
 ```blood
-let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp })?                   // or .Latest, .Register
-let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp, normalize: true })?
+let w = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp })?      // or .Latest, .Register
+let w = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp, normalize: true })?
 ```
 
 | `RegisterMode` | Confluent | What happens at `writer_with` |
 |---|---|---|
 | `Register` (the default) | `auto.register.schemas=true` | `POST /subjects/{s}/versions`: the type's schema becomes the subject's next version if it isn't one yet |
 | `LookUp` | `auto.register.schemas=false` | `POST /subjects/{s}`: the id of the type's schema under the subject. Nothing is registered: a subject without versions (40401) or without this schema (40403) fails with `NotFound`, naming which |
-| `Latest` | `use.latest.version=true` | `GET /subjects/{s}/versions/latest`, then `avro.check_reads(latest, type's schema)`, as `latest.compatibility.strict` does. Records carry the latest version's id and are written in its shape (a field the type lacks gets its default). If the latest can't read what the type writes, it fails with `Unusable` |
+| `Latest` | `use.latest.version=true` | `GET /subjects/{s}/versions/latest`, then `avro.check_reads(latest, type's schema)`, as `latest.compatibility.strict` does. Records carry the latest version's id and are written in its shape (a field the type lacks gets its default). If the latest can't read what the type writes, it fails with `Unusable`. Writing in the latest's shape goes through `avro.Value` and parses that version's JSON per record, so it is the slow path |
 
 `normalize: true` adds `?normalize=true` to registering and looking up (`normalize.schemas`), so the registry treats
 schemas that differ only in layout, key order or how names are spelled as one. Confluent refuses `use.latest.version`
@@ -231,7 +259,7 @@ provide { std.sys.Host } {
         http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),
         kafka.avro.Registry.Live("https://registry.example.com"),
     } {
-        let w = orders.writer_with(kafka.avro.WriterConfig { mode: .LookUp })?
+        let w = kafka.avro.writer_with(orders, kafka.avro.WriterConfig { mode: .LookUp })?
         // ...
     }
 }
@@ -249,11 +277,14 @@ the URL, so `Registry.Live` refuses such a URL itself, without repeating it.
 ### Subject names
 
 A topic's schemas go under `<topic>-value` and `<topic>-key` by default (Confluent's `TopicNameStrategy`). A
-`SubjectNaming` on the topic picks one of the others:
+`SubjectNaming` in the `WriterConfig` picks one of the others, as Java's `key.subject.name.strategy` and
+`value.subject.name.strategy` do on the serializer:
 
 ```blood
-let orders: kafka.avro.AvroTopic<str, Order> = kafka.avro.AvroTopic { name: "events", value_naming: .TopicRecordName }
-let invoices: kafka.avro.AvroKeyTopic<InvoiceKey, Invoice> = kafka.avro.AvroKeyTopic { name: "invoices", key_naming: .RecordName }
+let events: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "events" }
+let w = kafka.avro.writer_with(events, kafka.avro.WriterConfig { value_naming: .TopicRecordName })?   // events-shop.Order
+let invoices: kafka.Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>> = kafka.Topic { name: "invoices" }
+let iw = kafka.avro.writer_with(invoices, kafka.avro.WriterConfig { key_naming: .RecordName })?      // shop.InvoiceKey
 ```
 
 | `SubjectNaming` | Confluent | Subject |
@@ -263,8 +294,9 @@ let invoices: kafka.avro.AvroKeyTopic<InvoiceKey, Invoice> = kafka.avro.AvroKeyT
 | `TopicRecordName` | `TopicRecordNameStrategy` | `<topic>-<full name>`, `events-shop.Order` |
 
 The last two let one topic carry several record types, each with its own versions. As in Java, they need a record: a
-schema of another kind fails with `Unusable`. `kafka.avro.subject_name(naming, topic, .Value, schema)` gives the
-subject for any schema, for calling `Registry` directly. Decoding doesn't care how a schema was named: the record
+schema of another kind fails with `Unusable`. `kafka.avro.value_subject(topic, config)` and `key_subject` give a
+topic's subjects, and `kafka.avro.subject_name(naming, topic, .Value, schema)` the subject for any schema, for calling
+`Registry` directly. Decoding doesn't care how a schema was named: the record
 carries its id.
 
 ### Schema references
@@ -379,35 +411,55 @@ Resolution follows the spec, checked against Apache Avro 1.12 (`avro/resolve_tes
 
 ### Avro keys
 
-`AvroKeyTopic<K, V>` makes keys Avro too, registered under `<topic>-key`:
+A key is Avro when its type is `kafka.avro.Avro<K>`, registered under `<topic>-key`:
 
 ```blood
-let invoices: kafka.avro.AvroKeyTopic<InvoiceKey, Invoice> = kafka.avro.AvroKeyTopic { name: "invoices" }
-let w = invoices.writer()?                        // registers invoices-key and invoices-value
+let invoices: kafka.Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>> = kafka.Topic { name: "invoices" }
+let w = kafka.avro.writer(invoices)?              // registers invoices-key and invoices-value
+let r = w.record(kafka.avro.Avro { value: InvoiceKey { country: "no", number: 42 } }, kafka.avro.Avro { value: invoice })?
+let gone = w.tombstone(kafka.avro.Avro { value: InvoiceKey { country: "no", number: 42 } })?
+// w.key_schema_id() and w.value_schema_id() are the ids the records carry
 ```
 
 A framed key holds its schema id, and Kafka partitions and compacts by the key's bytes. So a new version of the key
 schema sends the same key to another partition, and compaction no longer sees old and new records as the same key.
-Change a key schema only together with a new topic. Plain keys (`str` and the other `kafka.format` types) stay
-with `AvroTopic<K, V>`.
+Change a key schema only together with a new topic. Plain keys (`str` and the other `kafka.format` types) beside an
+Avro value are just `kafka.Topic<str, kafka.avro.Avro<V>>`.
 
-### Which topic type
+### Which key type
 
-The key's bytes decide it. A registry-framed key starts with a zero byte and a 4-byte schema id.
+The key's bytes decide it. A registry-framed key starts with a zero byte and a 4-byte schema id. `V` below is
+`kafka.avro.Avro<T>` for any Avro `T`.
 
 | Producer (Java terms) | Blood |
 |---|---|
-| `StringSerializer` key, Avro value | `AvroTopic<str, V>` |
-| `IntegerSerializer` / `LongSerializer` / `DoubleSerializer` key (no key schema) | `AvroTopic<i32, V>` / `<i64, V>` / `<f64, V>` |
-| `ByteArraySerializer` or JSON key | `AvroTopic<Vec<u8>, V>`, `AvroTopic<kafka.format.Json<T>, V>` |
-| `KafkaAvroSerializer` key of schema `"int"`, `"long"`, `"string"` | `AvroKeyTopic<i32, V>`, `<i64, V>`, `<str, V>` |
-| `KafkaAvroSerializer` record key | `AvroKeyTopic<K, V>` with `K` deriving `avro.Avro` |
+| `StringSerializer` key, Avro value | `kafka.Topic<str, V>` |
+| `IntegerSerializer` / `LongSerializer` / `DoubleSerializer` key (no key schema) | `kafka.Topic<i32, V>` / `<i64, V>` / `<f64, V>` |
+| `ByteArraySerializer` or JSON key | `kafka.Topic<Vec<u8>, V>`, `kafka.Topic<kafka.format.Json<T>, V>` |
+| `KafkaAvroSerializer` key of schema `"int"`, `"long"`, `"string"` | `kafka.Topic<kafka.avro.Avro<i32>, V>`, `Avro<i64>`, `Avro<str>` |
+| `KafkaAvroSerializer` record key | `kafka.Topic<kafka.avro.Avro<K>, V>` with `K` deriving `avro.Avro` |
 
-The value can be any Avro type: a record, an enum, a primitive (`AvroTopic<str, i64>`) or an array. With an
-`Option<V>` value, a framed null and a tombstone are different things: the first decodes as `.Some(.None)`, the
-second as `.None`. Picking the wrong layout doesn't misread keys: the record comes back `Undecodable` with part
-`key` (`an i32 is 4 bytes, not 6`, `4 bytes are too short for a schema registry frame`). Avro keys widen like
-values, so `AvroKeyTopic<i64, V>` reads `"int"` keys too. `kafka_avro/permutations_tests.blood` covers each row.
+The value can be any Avro type: a record, an enum, a primitive (`kafka.avro.Avro<i64>`) or an array. With an
+`Avro<Option<T>>` value, a framed null and a tombstone are different things: the first decodes as
+`.Some(Avro { value: .None })`, the second as `.None`. Picking the wrong layout doesn't misread keys: the record comes
+back `Undecodable` with part `key` (`an i32 is 4 bytes, not 6`, `4 bytes are too short for a schema registry frame`).
+The heuristic has one limit: 8 bytes of a small `long` (`LongSerializer`) start with a zero byte, so read as Avro keys
+they pass for a frame of schema id 0 and fail as `the schema registry has no schema with id 0` (or misread, if the
+registry has a schema with id 0). Avro keys widen like values, so
+`kafka.Topic<kafka.avro.Avro<i64>, V>` reads `"int"` keys too. `kafka_avro/permutations_tests.blood` covers each row.
+
+A plain format of your own beside an Avro part implements `kafka.avro.Part` too (`framed` false, `part_schema`
+`.None`, and its `decode` in `read_part`); the built-in plain formats already do.
+
+### Why two spellings
+
+Blood traits are strictly pure: a trait method can't declare `needs { .. }` (the compiler refuses it), and there is
+no effect polymorphism or associated types. So a format can't carry the registry into `Topic.writer()` or
+`Topic.decode`, as zio-kafka's `Serde[R, A]` or fs2-kafka's effectful `Serializer[F, A]` do. What needs the registry
+is a function that says so: `kafka.avro.writer` and `kafka.avro.decode` take any `kafka.Topic` whose parts are
+`kafka.avro.Part`s and declare `needs { Registry }`; `Topic.writer()` and `Topic.decode` take plain formats and need nothing.
+Everything after setting up the writer is shared: the `Writer` frames each part as its registry settled it
+(`kafka.format.Framing`), and the pure `kafka.format.Wire` trait writes it.
 
 ### On its own
 
@@ -421,8 +473,9 @@ for data without a Blood type, and `avro.read_as(reader, writer, bytes)` to reso
 straight into the type (`Avro.read_avro`) when the writer's schema is the type's own: the same types, names, fields
 and symbols in the same order (`avro.same_shape`; defaults and aliases don't count). Only data written with another
 schema goes through `avro.Value` and resolution. A derived type's schema is built once, while compiling, into a
-constant `<T>_AVRO_SCHEMA`, so `T.avro_schema()` costs nothing. `kafka.avro` writes records straight into the
-registry frame, and reads them directly whenever the schema behind the record's id is the reader's own.
+constant `<T>_AVRO_SCHEMA`, so `T.avro_schema()` costs nothing. A `kafka.Writer` writes an `Avro<T>` part straight
+into the record's buffer after the registry frame, and `kafka.avro.decode` reads it directly whenever the schema behind
+the record's id is the reader's own.
 
 `blood bench -k avro` (`avro/bench_tests.blood`), on an `Order` with three lines, median per call (two runs on
 one laptop, so roughly):
@@ -775,7 +828,7 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 | `avro/` | Package `avro`: schemas (parse, canonical form, compatibility), binary encoding, `@derive(avro.Avro)` |
 | `avro_avsc/` | Package `avro.avsc`: `.avsc` files both ways: the Java pretty layout, writing and drift checks, Blood source from schemas |
 | `avsc/` | Package `avsc`: the command line for `avro.avsc` (`blood run avsc.main -- gen`), and its generated fixture |
-| `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), register/look-up/latest modes, Confluent framing, `AvroTopic` |
+| `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), register/look-up/latest modes, Confluent framing, the `Avro<T>` part format, `writer`/`decode` for topics with Avro parts |
 
 ## Tests
 
