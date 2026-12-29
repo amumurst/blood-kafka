@@ -426,10 +426,9 @@ fn GroupModel.superseded(mut m: GroupModel, mut g: GroupConsumer, move p: Proces
     }
 }
 
-/// Removes the ghost and polls until every record is committed. If the consumer is stuck behind
-/// members the broker still counts (sessions it left behind), their sessions are expired halfway, as
-/// the coordinator would once they time out. A dropped SyncGroup leaves such a member behind (the
-/// known bug in model_regressions_tests.blood); the memory broker has no session timer of its own.
+/// Removes the ghost and polls until every record is committed. Nothing expires sessions here: a
+/// consumer that left a forgotten member behind (as a dropped SyncGroup once made it do) would stall,
+/// since the memory broker has no session timer of its own.
 fn GroupModel.drain(mut m: GroupModel, mut g: GroupConsumer) needs { Kafka, MemoryControl, std.sys.Clock } {
     if m.ghost {
         MemoryControl.remove_member("g", GHOST)
@@ -445,11 +444,6 @@ fn GroupModel.drain(mut m: GroupModel, mut g: GroupConsumer) needs { Kafka, Memo
         if rounds == 30 {
             m.violate("drain: not everything was committed after $rounds rounds: ${m.show_committed()}")
             break
-        }
-        if rounds == 15 {
-            MemoryControl.expire_members("g")
-            m.expired = true
-            m.note("drain: sessions expired after 15 rounds")
         }
         rounds += 1
         std.sys.Clock.sleep(std.time.millis(3_001))

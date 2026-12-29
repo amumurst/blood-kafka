@@ -146,6 +146,12 @@ priv enum Member {
     /// Still a member of `generation`, but the coordinator started a rebalance: commits still go
     /// through, and the next `poll` rejoins with the same id.
     Rebalancing { id: str, generation: i32 }
+    /// Mid-join: the coordinator handed out `id` (with MEMBER_ID_REQUIRED, or a JoinGroup that
+    /// succeeded), but no SyncGroup has given it an assignment yet. No generation its commits count
+    /// in; if the join stops here, the next one rejoins with `id`, as the Java client does, so the
+    /// coordinator doesn't hold a forgotten member until its session times out. `lost` says whether
+    /// the membership before this join was lost, for the `Rebalance` the join reports.
+    Pending { id: str, lost: bool }
     /// Removed from the group: its partitions belong to someone else now, and it rejoins as a new
     /// member.
     Lost
@@ -154,7 +160,7 @@ priv enum Member {
 /// The member id requests carry: "" without one.
 priv fn Member.id(m: Member) -> str {
     match m {
-        .Joined { id, .. } | .Rebalancing { id, .. } => id.clone()
+        .Joined { id, .. } | .Rebalancing { id, .. } | .Pending { id, .. } => id.clone()
         .Unjoined | .Lost => ""
     }
 }
@@ -163,7 +169,16 @@ priv fn Member.id(m: Member) -> str {
 priv fn Member.generation(m: Member) -> i32 {
     match m {
         .Joined { generation, .. } | .Rebalancing { generation, .. } => generation
-        .Unjoined | .Lost => -1
+        .Unjoined | .Lost | .Pending { .. } => -1
+    }
+}
+
+/// Whether the membership before the current join was lost: its partitions may be someone else's.
+priv fn Member.was_lost(m: Member) -> bool {
+    match m {
+        .Lost => true
+        .Pending { lost, .. } => lost
+        .Unjoined | .Joined { .. } | .Rebalancing { .. } => false
     }
 }
 
@@ -177,7 +192,7 @@ priv fn Member.has_generation(m: Member) -> bool {
 priv fn Member.rank(m: Member) -> u8 {
     match m {
         .Joined { .. } => 0
-        .Unjoined => 1
+        .Unjoined | .Pending { .. } => 1
         .Rebalancing { .. } => 2
         .Lost => 3
     }
@@ -577,7 +592,7 @@ priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> n
         return .None
     }
     let revoked = g.owned()
-    let lost = g.live.member is .Lost
+    let lost = g.live.member.was_lost()
     if !revoked.is_empty() {
         Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: revoked.clone(), lost })
     }
@@ -683,9 +698,10 @@ priv fn has_partition(offsets: [PartitionOffset], topic: str, partition: i32) ->
     false
 }
 
-/// LeaveGroup, unless this is a static member: those keep their partitions through restarts.
+/// LeaveGroup if the coordinator knows this member (also mid-join), unless this is a static member:
+/// those keep their partitions through restarts.
 priv fn GroupConsumer.leave(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
-    if !g.live.member.has_generation() || g.group.membership is .Static { .. } {
+    if g.live.member.id() == "" || g.group.membership is .Static { .. } {
         return
     }
     let group_id = g.group.group_id.clone()
@@ -712,13 +728,10 @@ priv fn GroupConsumer.lost_membership(mut g: GroupConsumer, code: kafka.protocol
 }
 
 /// Reacts to a coordinator's error code during a join. Returns whether to send the request again:
-/// after a rejoin code (one that ends the membership also drops `member_id`), a coordinator lookup,
+/// after a rejoin code (one that ends the membership also drops the member id), a coordinator lookup,
 /// or a backoff.
-priv fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode, mut member_id: str) -> bool {
+priv fn GroupConsumer.retry_join(mut g: GroupConsumer, code: kafka.protocol.ErrorCode) -> bool {
     if g.lost_membership(code) {
-        if g.live.member is .Lost {
-            member_id = ""
-        }
         return true
     }
     if code.needs_coordinator_refresh() {
@@ -760,24 +773,25 @@ priv fn GroupConsumer.call_coordinator<A: kafka.protocol.ApiKind>(mut g: GroupCo
 }
 
 /// Runs JoinGroup and SyncGroup until this member has a generation and an assignment, then positions
-/// each assigned partition at the group's committed offset (or per the reset policy).
+/// each assigned partition at the group's committed offset (or per the reset policy). A member id the
+/// coordinator hands out is kept from then on (`Member.Pending`), so a join that fails later (a dropped
+/// SyncGroup, say) is retried with it rather than as yet another member.
 priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientError } {
     Kafka.ensure_topics(g.group.topics)?
-    let member_id = g.live.member.id()
     let attempts: u32 = 0
     loop {
         attempts += 1
         if attempts > 50 {
             fail ClientError.Broker { context: "joining group ${g.group.group_id}", error: kafka.protocol.ErrorCode.RebalanceInProgress, message: .Some("gave up after 50 attempts") }
         }
-        let join = g.send_join(member_id)?
+        let join = g.send_join(g.live.member.id())?
         if join.error == .Some(kafka.protocol.ErrorCode.MemberIdRequired) {
             // Brokers from 2.2 hand out the member id first and expect us to rejoin with it.
-            member_id = join.member_id.clone()
+            g.live.member = .Pending { id: join.member_id.clone(), lost: g.live.member.was_lost() }
             continue
         }
         if join.error is .Some(error) {
-            if g.retry_join(error, mut member_id) {
+            if g.retry_join(error) {
                 retry_wait(attempts)
                 continue
             }
@@ -786,12 +800,13 @@ priv fn GroupConsumer.join(mut g: GroupConsumer) needs { Kafka } fails { ClientE
         if join.protocol_name != RANGE {
             fail ClientError.Broker { context: "join group ${g.group.group_id}", error: kafka.protocol.ErrorCode.InconsistentGroupProtocol, message: .Some("group chose ${join.protocol_name}") }
         }
-        member_id = join.member_id.clone()
+        let member_id = join.member_id.clone()
         let generation = join.generation_id
+        g.live.member = .Pending { id: member_id.clone(), lost: g.live.member.was_lost() }
         let assignments: Vec<kafka.protocol.SyncGroupAssignment> = if join.is_leader() { g.assign(join)? } else { [] }
         let sync = g.send_sync(member_id, generation, assignments)?
         if sync.error is .Some(error) {
-            if g.retry_join(error, mut member_id) {
+            if g.retry_join(error) {
                 continue
             }
             fail ClientError.Broker { context: "sync group ${g.group.group_id}", error, message: .None }

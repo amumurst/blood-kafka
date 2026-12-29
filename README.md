@@ -1341,10 +1341,7 @@ blood test --seeds 1000:2000 -k "model: exactly"     # one model, other seeds
 
 Bugs a model finds are pinned in `kafka/client/model_regressions_tests.blood` as the smallest sequence that
 shows them, tagged `known-bug`: the default run and CI skip them, `blood test --tag known-bug` runs them, and
-each fails until its bug is fixed (then drop the tag). Two are open:
-- A dropped SyncGroup after a successful JoinGroup makes the consumer forget the member id it was just
-  given, so it joins again as another member; the forgotten one stays in the group until its session
-  times out, and leads it meanwhile, so the consumer gets no partitions.
+each fails until its bug is fixed (then drop the tag). One is open:
 - An EndTxn commit whose reply is lost, and whose retries don't get through, is aborted and reported
   `Aborted` although the coordinator committed it. `transaction_with` then retries the progress, and the
   input is written to the output twice. The exactly-once model keeps to one EndTxn fault at a time until
