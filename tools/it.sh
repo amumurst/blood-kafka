@@ -6,7 +6,7 @@
 #
 # broker    a plain broker on localhost:9092: `blood test --tag broker`, after the Java transactional
 #           producer (tools/java-reference/txn-producer.scala) wrote the read_committed topic.
-# java      a plain broker and a Java consumer-group member: `blood test --tag java`.
+# java      a plain broker and two Java consumer-group members (range, cooperative-sticky): `blood test --tag java`.
 # sasl      tools/sasl-broker.sh (SASL_PLAINTEXT on 9093): `blood test --tag sasl`.
 # tls       tools/tls-broker.sh (SSL on 9094, SASL_SSL on 9095): `blood test --tag tls`.
 # registry  tools/registry-broker.sh (broker 9092, Schema Registry 8081): `blood test --tag registry`,
@@ -207,24 +207,34 @@ target_broker() {
 
 target_java() {
     start_broker || return 1
-    local topic="it-produce-$run" group="mixed-$run" seconds=20
-    local log
+    local topic="it-produce-$run" group="mixed-$run" coop_group="mixed-coop-$run" seconds=20
+    local log coop_log
     log=$(mktemp)
-    dirs+=("$log")
+    coop_log=$(mktemp)
+    dirs+=("$log" "$coop_log")
     create_topic "$topic" 3 >/dev/null || return 1
-    # The Java member outlives the Blood one; teardown stops it.
-    echo "starting the Java group member in $group"
-    scala tools/java-reference/group-member.scala -- localhost:9092 "$group" "$topic" $((seconds + 120)) >"$log" 2>&1 &
+    # The Java members outlive the Blood ones (the tests run one after the other); teardown stops them.
+    echo "starting the Java group members in $group (range) and $coop_group (cooperative-sticky)"
+    scala tools/java-reference/group-member.scala -- localhost:9092 "$group" "$topic" $((seconds * 2 + 120)) range >"$log" 2>&1 &
     pids+=($!)
-    if ! wait_for "the Java member" 150 grep -q "java assigned" "$log"; then
-        tail -20 "$log" >&2
+    scala tools/java-reference/group-member.scala -- localhost:9092 "$coop_group" "$topic" $((seconds * 2 + 120)) cooperative-sticky >"$coop_log" 2>&1 &
+    pids+=($!)
+    if ! wait_for "the Java members" 150 sh -c 'grep -q "java assigned" "$1" && grep -q "java assigned" "$2"' sh "$log" "$coop_log"; then
+        tail -20 "$log" "$coop_log" >&2
         return 1
     fi
-    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_MIXED_GROUP="$group" KAFKA_IT_MIXED_SECONDS="$seconds" \
-        blood test --tag java
+    env KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN="$run" KAFKA_IT_MIXED_GROUP="$group" KAFKA_IT_MIXED_COOP_GROUP="$coop_group" \
+        KAFKA_IT_MIXED_SECONDS="$seconds" blood test --tag java
     local status=$?
-    echo "  Java member's view:"
+    echo "  The range Java member's view:"
     sed 's/^/    /' "$log"
+    echo "  The cooperative-sticky Java member's view:"
+    sed 's/^/    /' "$coop_log"
+    # Cooperative: until it closes, the Java member gives up only what moves, never all three partitions to rejoin.
+    if sed '/^java closing/q' "$coop_log" | grep -q -e "java revoked 0,1,2" -e "java lost"; then
+        echo "  the cooperative-sticky Java member gave up all its partitions" >&2
+        status=1
+    fi
     return $status
 }
 

@@ -385,6 +385,56 @@ test "broker: shares a group with a Java consumer" {
     }
 }
 
+// The same with cooperative rebalancing, against a Java member with the cooperative-sticky assignor in the
+// group named by KAFKA_IT_MIXED_COOP_GROUP (tools/it.sh java starts it). The Java member owns all three
+// partitions first; joining moves some to Blood in two rounds without either member giving up the rest.
+@tag("it", "java")
+test "broker: shares a cooperative group with a Java consumer" {
+    provide { std.sys.Host, Network.Live } {
+        let group = it_env("KAFKA_IT_MIXED_COOP_GROUP")?
+        let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let t = it_names()
+            let topics: Vec<str> = [t.produce.clone()]
+            let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, rebalancing: .Cooperative, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
+            defer g.close()
+            let start = std.sys.Clock.now()
+            let shared = false
+            let gave_up: u64 = 0
+            while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+                let l = g.poll()?
+                let change: Option<str> = .None
+                if l.rebalance is .Some(r) {
+                    change = .Some("revoked ${partition_list(r.revoked)} assigned ${partition_list(r.assigned)} lost ${r.lost}")
+                    gave_up += r.revoked.len()
+                }
+                let _ = g.commit(l.done())?
+                if change is .Some(c) { test_log("blood generation ${g.generation_id()} $c") }
+                let owned = g.assignment().len()
+                if owned > 0 && owned < 3 {
+                    shared = true
+                }
+            }
+            assert g.assignor() == Option<Assignor>.Some(.CooperativeSticky)
+            assert shared
+            // Nothing was taken from Blood while it shared the group with a member that stayed.
+            assert gave_up == 0
+        }
+    }
+}
+
+/// The partition numbers of `tps`, sorted and comma separated.
+fn partition_list(tps: [TopicPartition]) -> str {
+    let ps: Vec<str> = []
+    for tp in tps {
+        ps.push("${tp.partition}")
+    }
+    ps.sort()
+    std.text.join(ps, ",")
+}
+
 /// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
 fn raw_batches(topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Kafka } fails { ClientError } {
     let node = partition_leader(topic, partition)?

@@ -123,7 +123,7 @@ KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_TXN_TOPIC=it-txn-1 blo
 | `KAFKA_IT_BOOTSTRAP` | broker, java, registry, java-avro | the plain broker, `host:port` |
 | `KAFKA_IT_RUN` | broker, java, acl | suffix for `it-produce` and `it-offsets` and the admin tests' topics, groups and ACLs (unset: the plain names) |
 | `KAFKA_IT_TXN_TOPIC` | broker | the topic txn-producer.scala wrote (default `it-txn`) |
-| `KAFKA_IT_MIXED_GROUP`, `KAFKA_IT_MIXED_SECONDS` | java | the group the Java member is in; how long to poll (default 20) |
+| `KAFKA_IT_MIXED_GROUP`, `KAFKA_IT_MIXED_COOP_GROUP`, `KAFKA_IT_MIXED_SECONDS` | java | the groups the range and the cooperative-sticky Java member are in; how long to poll (default 20) |
 | `KAFKA_IT_SASL_BOOTSTRAP` | sasl | `localhost:9093` from `tools/sasl-broker.sh` |
 | `KAFKA_IT_TLS_BOOTSTRAP`, `KAFKA_IT_TLS_CA` | tls | `localhost:9094` and `DIR/ca.pem` from `tools/tls-broker.sh DIR` |
 | `KAFKA_IT_REGISTRY` | registry, java-avro | `http://localhost:8081` from `tools/registry-broker.sh` |
@@ -140,9 +140,10 @@ every version `--kafka` starts. To see what a Java read_committed consumer makes
 The other targets by hand:
 
 ```sh
-# java: the Java member first, on the run's topic (create it with 3 partitions), then the test.
-scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce-1 140 &
-KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_MIXED_GROUP=mixed-group blood test --tag java
+# java: the Java members first, on the run's topic (create it with 3 partitions), then the tests.
+scala tools/java-reference/group-member.scala -- localhost:9092 mixed-group it-produce-1 160 range &
+scala tools/java-reference/group-member.scala -- localhost:9092 mixed-coop it-produce-1 160 cooperative-sticky &
+KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_RUN=1 KAFKA_IT_MIXED_GROUP=mixed-group KAFKA_IT_MIXED_COOP_GROUP=mixed-coop blood test --tag java
 
 # sasl: SASL_PLAINTEXT on 9093, PLAIN and SCRAM for alice/alice-secret, and OAUTHBEARER with unsigned JWTs
 # (Kafka's unsecured validator) and 10 s sessions, so re-authentication is tested too.
