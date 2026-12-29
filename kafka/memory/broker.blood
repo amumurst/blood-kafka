@@ -146,6 +146,15 @@ pub service MemoryControl {
     fn start_node(node: kafka.protocol.NodeId);
     /// How many times a client tried to connect to `node`, refused attempts included.
     fn connection_attempts(node: kafka.protocol.NodeId) -> u64;
+    /// Puts `node` in `rack` (`broker.rack`): metadata shows it, and a leader with a follower in a consumer's
+    /// rack points the consumer's fetches there (KIP-392).
+    fn set_rack(node: kafka.protocol.NodeId, rack: str);
+    /// Makes `node` a follower of the partition: it answers fetches for it, from the same log as the
+    /// leader (an in-sync follower that never lags). Other nodes but the leader answer them with
+    /// `NOT_LEADER_OR_FOLLOWER`.
+    fn add_follower(topic: str, partition: i32, node: kafka.protocol.NodeId);
+    /// How many Fetch requests `node` answered.
+    fn fetches_from(node: kafka.protocol.NodeId) -> u64;
 }
 
 /// A producer's open transaction in a partition, from its first record.
@@ -195,6 +204,8 @@ priv struct MemPartition {
     leader: kafka.protocol.NodeId = MEMORY_NODE
     leader_epoch: i32 = 0
     producers: Vec<MemProducer> = []
+    /// Nodes besides the leader that serve fetches (`MemoryControl.add_follower`).
+    followers: Vec<kafka.protocol.NodeId> = []
 }
 
 /// The partition's last stable offset: the first offset of its earliest open transaction, or the end.
@@ -340,6 +351,10 @@ priv struct MemState {
     down: Vec<kafka.protocol.NodeId> = []
     /// Connection attempts per node, refused ones included.
     dials: Map<kafka.protocol.NodeId, u64> = Map.new()
+    /// The rack of each node `set_rack` placed.
+    racks: Map<kafka.protocol.NodeId, str> = Map.new()
+    /// Fetch requests per node.
+    fetches: Map<kafka.protocol.NodeId, u64> = Map.new()
 }
 
 /// The seed of the next `Network.entropy` draw.
@@ -675,6 +690,18 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
     fn connection_attempts(node: kafka.protocol.NodeId) -> u64 {
         state.with_mutex { s => s.dials.lookup(node) ?? 0 }
     }
+
+    fn set_rack(node: kafka.protocol.NodeId, rack: str) {
+        state.with_mutex { s => s.racks.insert(node, rack.clone()) }
+    }
+
+    fn add_follower(topic: str, partition: i32, node: kafka.protocol.NodeId) {
+        state.with_mutex { s => s.add_follower(topic, partition, node) }
+    }
+
+    fn fetches_from(node: kafka.protocol.NodeId) -> u64 {
+        state.with_mutex { s => s.fetches.lookup(node) ?? 0 }
+    }
 }
 
 /// Milliseconds as an `i64` for `std.time.millis`, saturating.
@@ -724,6 +751,44 @@ priv fn MemState.leader_error(s: MemState, node: kafka.protocol.NodeId, topic: s
     match s.partition_view(topic, partition) {
         .Some(mp) if mp.leader != node => .Some(.NotLeaderOrFollower)
         _ => .None
+    }
+}
+
+/// For a fetch: `NOT_LEADER_OR_FOLLOWER` when the partition exists and `node` neither leads nor follows
+/// it, else none.
+priv fn MemState.replica_error(s: MemState, node: kafka.protocol.NodeId, topic: str, partition: i32) -> Option<kafka.protocol.ErrorCode> {
+    match s.partition_view(topic, partition) {
+        .Some(mp) if mp.leader != node && !mp.followers.contains(node) => .Some(.NotLeaderOrFollower)
+        _ => .None
+    }
+}
+
+/// The follower of `mp` in `rack` that is up, as a node id for `preferred_read_replica`, or -1: none, or
+/// the leader is in that rack itself, or the consumer named no rack.
+priv fn MemState.follower_in_rack(s: MemState, mp: MemPartition, rack: str) -> i32 {
+    if rack == "" || s.racks.lookup(mp.leader) == .Some(rack.clone()) {
+        return -1
+    }
+    for f in mp.followers {
+        if s.racks.lookup(f) == .Some(rack.clone()) && !s.down.contains(f) {
+            return f.to_i32()
+        }
+    }
+    -1
+}
+
+priv fn MemState.add_follower(mut s: MemState, topic: str, partition: i32, node: kafka.protocol.NodeId) {
+    for t in mut s.topics {
+        if t.name != topic {
+            continue
+        }
+        let index: i32 = 0
+        for mp in mut t.partitions {
+            if index == partition && !mp.followers.contains(node) {
+                mp.followers.push(node)
+            }
+            index += 1
+        }
     }
 }
 
@@ -1088,7 +1153,7 @@ priv fn MemState.answer(mut s: MemState, node: kafka.protocol.NodeId, h: kafka.p
     if key == kafka.protocol.FETCH.key {
         let .Some(v) = h.version<kafka.protocol.FetchApi>(s.offered) else { return .Drop }
         let req = kafka.protocol.decode_fetch_request(mut d, v)?
-        return .Reply { frame: kafka.protocol.encode_fetch_response(v, id, s.fetch(node, req, err)) }
+        return .Reply { frame: kafka.protocol.encode_fetch_response(v, id, s.fetch(node, v.number, req, err)) }
     }
     if key == kafka.protocol.PRODUCE.key {
         let .Some(v) = h.version<kafka.protocol.ProduceApi>(s.offered) else { return .Drop }
@@ -1202,7 +1267,7 @@ priv fn MemState.metadata(s: MemState, req: kafka.protocol.MetadataRequest, err:
         }
         topics.push(kafka.protocol.TopicMetadata { error: code, name: name.clone(), is_internal: name == "__consumer_offsets" || name == "__transaction_state", partitions: parts })
     }
-    let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: n, host: MEMORY_HOST, port: memory_port(n).to_i32(), rack: .None } for n in s.nodes]
+    let brokers: Vec<kafka.protocol.Broker> = [kafka.protocol.Broker { node_id: n, host: MEMORY_HOST, port: memory_port(n).to_i32(), rack: s.racks.lookup(n) } for n in s.nodes]
     kafka.protocol.MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("memory"), controller_id: MEMORY_NODE, topics }
 }
 
@@ -1490,25 +1555,35 @@ priv fn MemState.partition_view(s: MemState, topic: str, partition: i32) -> Opti
 
 /// Every stored batch that holds offsets at or past the fetch offset, at least one, up to the
 /// partition's byte limit. Under read_committed only batches before the last stable offset, plus the
-/// aborted transactions the consumer must skip. Never waits: an empty answer comes back at once.
-priv fn MemState.fetch(s: MemState, node: kafka.protocol.NodeId, req: kafka.protocol.FetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.FetchResponse {
+/// aborted transactions the consumer must skip. Never waits: an empty answer comes back at once. A
+/// follower answers as the leader does. A leader asked (in version 11 or later) by a consumer in another
+/// rack than its own, with a follower in that rack that is up, names the follower as the preferred read
+/// replica and sends no records, as Kafka's `RackAwareReplicaSelector` does.
+priv fn MemState.fetch(mut s: MemState, node: kafka.protocol.NodeId, version: i16, req: kafka.protocol.FetchRequest, err: Option<kafka.protocol.ErrorCode>) -> kafka.protocol.FetchResponse {
+    s.fetches.insert(node, (s.fetches.lookup(node) ?? 0) + 1)
     let committed_only = req.isolation_level == kafka.protocol.READ_COMMITTED
     let topics: Vec<kafka.protocol.FetchTopicResponse> = []
     for t in req.topics {
         let parts: Vec<kafka.protocol.FetchPartitionResponse> = []
         for p in t.partitions {
             let records = kafka.wire.Encoder.new()
-            let code: Option<kafka.protocol.ErrorCode> = if err.is_some() { err } else { s.leader_error(node, t.topic, p.partition) }
+            let code: Option<kafka.protocol.ErrorCode> = if err.is_some() { err } else { s.replica_error(node, t.topic, p.partition) }
             let hw: i64 = -1
             let lso: i64 = -1
             let aborted: Vec<kafka.protocol.AbortedTransaction> = []
+            let preferred: i32 = -1
             if code.is_none() {
                 match s.partition_view(t.topic, p.partition) {
                     .Some(mp) => {
                         hw = mp.next_offset
                         lso = mp.stable_offset()
                         let visible = if committed_only { lso } else { hw }
-                        if p.fetch_offset > mp.next_offset || p.fetch_offset < 0 {
+                        if version >= 11 && mp.leader == node {
+                            preferred = s.follower_in_rack(mp, req.rack_id)
+                        }
+                        if preferred >= 0 {
+                            // The consumer fetches from the follower instead.
+                        } else if p.fetch_offset > mp.next_offset || p.fetch_offset < 0 {
                             code = .Some(.OffsetOutOfRange)
                         } else {
                             for b in mp.batches {
@@ -1529,7 +1604,7 @@ priv fn MemState.fetch(s: MemState, node: kafka.protocol.NodeId, req: kafka.prot
                     .None => code = .Some(.UnknownTopicOrPartition)
                 }
             }
-            parts.push(kafka.protocol.FetchPartitionResponse { partition: p.partition, error: code, high_watermark: hw, last_stable_offset: lso, log_start_offset: 0, aborted_transactions: aborted, preferred_read_replica: -1, records: records.into_vec() })
+            parts.push(kafka.protocol.FetchPartitionResponse { partition: p.partition, error: code, high_watermark: hw, last_stable_offset: lso, log_start_offset: 0, aborted_transactions: aborted, preferred_read_replica: preferred, records: records.into_vec() })
         }
         topics.push(kafka.protocol.FetchTopicResponse { topic: t.topic.clone(), partitions: parts })
     }

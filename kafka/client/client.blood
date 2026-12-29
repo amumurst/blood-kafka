@@ -171,6 +171,8 @@ priv struct Sent {
 priv struct Settings {
     pub request_timeout: std.time.Duration
     pub retries: u32
+    /// How long a preferred read replica is followed before the leader is asked again.
+    pub metadata_max_age: std.time.Duration
 }
 
 /// The state behind `Kafka.Live`: metadata cache and connection pool.
@@ -296,7 +298,7 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
         }
     }
     fn settings() -> Settings {
-        cell.with_mutex { c => Settings { request_timeout: c.config.request_timeout, retries: c.config.retries } }
+        cell.with_mutex { c => Settings { request_timeout: c.config.request_timeout, retries: c.config.retries, metadata_max_age: c.config.metadata_max_age } }
     }
     fn now() -> u64 {
         std.sys.Clock.now()

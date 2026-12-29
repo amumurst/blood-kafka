@@ -49,7 +49,6 @@ priv const FETCH_MAX_BYTES: ByteCount = 52_428_800
 priv const PARTITION_MAX_BYTES: ByteCount = 1_048_576
 priv const MAX_POLL_RECORDS: RecordCount = 500
 
-@derive(Copy)
 pub struct ConsumerConfig {
     /// `fetch.max.wait.ms`: how long a broker may hold a fetch while it has less than `min_bytes`.
     pub max_wait: std.time.Duration = std.time.millis(500)
@@ -66,6 +65,11 @@ pub struct ConsumerConfig {
     /// assignment then reads what was written before it started instead of silently skipping it,
     /// which is the safer surprise. Set `.Latest` for Java's behaviour.
     pub reset: OffsetReset = .Earliest
+    /// `client.rack`: the rack (or zone) the consumer runs in, sent with every fetch. A leader whose
+    /// broker has a `replica.selector.class` (such as Kafka's `RackAwareReplicaSelector`) may then name
+    /// a follower in that rack, and the consumer fetches the partition from it, for up to
+    /// `ClientConfig.metadata_max_age` at a time (KIP-392, Kafka 2.4 or newer). Empty: always the leader.
+    pub rack: str = ""
 }
 
 pub struct ConsumerRecord {
@@ -87,6 +91,15 @@ pub struct Position {
     pub start: StartFrom
     /// Paused partitions stay assigned but aren't fetched.
     pub paused: bool = false
+    /// The follower the leader named to fetch from (`ConsumerConfig.rack`), while it holds.
+    priv read_replica: Option<ReadReplica> = .None
+}
+
+/// A follower a partition is fetched from instead of its leader, until `until` (a `Kafka.now` reading).
+@derive(Copy)
+priv struct ReadReplica {
+    node: kafka.protocol.NodeId
+    until: u64
 }
 
 /// A consumer of manually assigned partitions. Its positions change only through `assign`, `seek`,
@@ -191,12 +204,14 @@ pub fn Consumer.poll(mut cons: Consumer) -> Vec<ConsumerRecord> needs { Kafka } 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
 priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Kafka } fails { ClientError } {
     let stale = cons.resolve_positions()?
+    let now = Kafka.now()
+    let brokers = Kafka.broker_ids()
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {
-        match Kafka.leader_of(p.topic, p.partition) {
-            .Some(leader) => {
-                if !nodes.contains(leader) {
-                    nodes.push(leader)
+        match fetch_node(p, now, brokers) {
+            .Some(node) => {
+                if !nodes.contains(node) {
+                    nodes.push(node)
                 }
             }
             .None => {
@@ -207,7 +222,7 @@ priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRec
         }
     }
     for node in nodes {
-        let r = try cons.fetch_from(node, max_wait_ms, mut out)
+        let r = try cons.fetch_from(node, now, brokers, max_wait_ms, mut out)
         match move r {
             .Ok(topics) => {
                 for t in topics {
@@ -220,7 +235,9 @@ priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRec
                 if !e.is_retriable() {
                     fail e
                 }
-                // The broker went away or moved leadership: refresh and pick it up on the next poll.
+                // The broker went away or moved leadership: refresh and pick it up on the next poll. A
+                // read replica that failed is dropped, so the next poll asks the leader again.
+                cons.forget_read_replica(node)
                 for p in cons.positions {
                     if Kafka.leader_of(p.topic, p.partition) == .Some(node) && !stale.contains(p.topic) {
                         stale.push(p.topic.clone())
@@ -234,15 +251,49 @@ priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRec
     }
 }
 
-/// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
+/// Where `p` is fetched from: the read replica its leader named, while that holds and the replica is
+/// among `brokers`, else the leader.
+priv fn fetch_node(p: Position, now: u64, brokers: Vec<kafka.protocol.NodeId>) -> Option<kafka.protocol.NodeId> needs { Kafka } {
+    if p.read_replica is .Some(r) && now < r.until && brokers.contains(r.node) {
+        return .Some(r.node)
+    }
+    Kafka.leader_of(p.topic, p.partition)
+}
+
+/// Drops every read replica that is `node`: those partitions are fetched from their leaders again.
+priv fn Consumer.forget_read_replica(mut cons: Consumer, node: kafka.protocol.NodeId) {
+    for p in mut cons.positions {
+        if p.read_replica is .Some(r) && r.node == node {
+            p.read_replica = .None
+        }
+    }
+}
+
+/// Sets (or with `.None` drops) the read replica of `topic`/`partition`.
+priv fn Consumer.set_read_replica(mut cons: Consumer, topic: str, partition: i32, replica: Option<ReadReplica>) {
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.read_replica = replica
+        }
+    }
+}
+
+/// One Fetch to `node`, for the partitions fetched from it (see `fetch_node`). Appends records to `out`
+/// and returns topics whose metadata is stale. A leader that names a preferred read replica (KIP-392)
+/// sends that partition's records from there from the next poll on; a read replica that answers a
+/// partition with an error is dropped, so the leader is asked again, without resetting the position.
+priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now: u64, brokers: Vec<kafka.protocol.NodeId>, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
     let names: Vec<str> = []
     let parts: Vec<kafka.protocol.FetchPartition> = []
+    let replicated: Vec<TopicPartition> = []
     for p in cons.positions {
-        if p.paused || Kafka.leader_of(p.topic, p.partition) != .Some(node) {
+        if p.paused || fetch_node(p, now, brokers) != .Some(node) {
             continue
         }
         let .Some(offset) = p.offset else { continue }
+        if Kafka.leader_of(p.topic, p.partition) != .Some(node) {
+            replicated.push(TopicPartition { topic: p.topic.clone(), partition: p.partition })
+        }
         names.push(p.topic.clone())
         parts.push(kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes.to_i32() })
     }
@@ -257,6 +308,7 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max
         max_bytes: cons.config.max_bytes.to_i32(),
         isolation_level: isolation_code(cons.config.isolation),
         topics,
+        rack_id: cons.config.rack.clone(),
     }
     let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
     let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
@@ -265,10 +317,16 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max
     if resp.error is .Some(error) {
         fail ClientError.Broker { context: "fetch from broker ${node.to_i32()}", error, message: .None }
     }
+    let follow_for = duration_ns(Kafka.settings().metadata_max_age)
     for t in resp.topics {
         for p in t.partitions {
+            let from_replica = replicated.contains(TopicPartition { topic: t.topic.clone(), partition: p.partition })
+            if p.error.is_none() && p.preferred_read_replica >= 0 && p.preferred_read_replica != node.to_i32() {
+                cons.set_read_replica(t.topic, p.partition, .Some(ReadReplica { node: kafka.protocol.NodeId.new(p.preferred_read_replica), until: now + follow_for }))
+            }
             match p.error {
                 .None => cons.take_records(t.topic, p, mut out)?
+                .Some(_) if from_replica => cons.set_read_replica(t.topic, p.partition, .None)
                 .Some(.OffsetOutOfRange) => cons.reset_position(t.topic, p.partition)?
                 .Some(.CorruptMessage) => {
                     // Retriable for a producer, but fetching again returns the same bytes: fail as for a

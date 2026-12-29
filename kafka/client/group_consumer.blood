@@ -225,7 +225,7 @@ pub linear struct GroupConsumer {
 pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { ClientError } {
     check_group(group)?
     let live = Liveness { group_id: group.group_id.clone(), group_instance_id: group.membership.instance_id(), interval_ns: duration_ns(group.heartbeat_interval) }
-    let consumer = Consumer.new(group.consumer)
+    let consumer = Consumer.new(group.consumer.clone())
     GroupConsumer { group, consumer, live }
 }
 

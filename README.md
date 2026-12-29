@@ -22,6 +22,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
   commits of processed offsets only (see below), pause/resume/seek. Works in the same group as Java consumers.
+- Rack-aware fetching (KIP-392): a consumer with a `rack` fetches from the follower its leader names in that rack.
 - TLS 1.3 (`SSL` and `SASL_SSL`), checking the broker certificate against system roots or a PEM CA bundle.
 - SASL/PLAIN and SASL/SCRAM-SHA-256 or -512 (the broker's signature is checked too).
 - Typed keys and values: `Topic<K, V>` with string, integer, float, byte and JSON formats laid out like the Java
@@ -280,6 +281,30 @@ Other things to know:
   once the group starts moving: finish up and commit before `rebalance_timeout`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
   client. `seek_to(topic, partition, start)` moves to the log start, the end, an offset or a time (see below).
+
+### Fetching from the nearest replica
+
+A consumer that says which rack (or zone) it runs in, `ConsumerConfig.rack` (Java's `client.rack`), sends it with
+every fetch (KIP-392, Fetch version 11, Kafka 2.4 or newer). A cluster that sets `broker.rack` and a
+`replica.selector.class` (Kafka's `RackAwareReplicaSelector`) then has the leader name a follower in that rack, and
+the consumer fetches the partition from that follower, which saves cross-zone traffic. Without the selector, or
+without a rack, the leader serves, as before:
+
+```blood
+fn consume_nearby(zone: str) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let consumer = kafka.ConsumerConfig { rack: zone.clone() }
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders", topics: ["orders"], consumer })?
+    defer g.close()
+    let lease = g.poll()?
+    let _ = g.commit(lease.done())?
+}
+```
+
+As in the Java client, the follower is used for `ClientConfig.metadata_max_age` (5 minutes), and then the leader is
+asked again. A follower that fails (a broken connection, an error for the partition) is dropped at once, and the
+next poll goes to the leader. An `OFFSET_OUT_OF_RANGE` from a follower means it lags behind, not that the position
+is gone, so it doesn't reset the position. `ConsumerConfig` holds text now, so it no longer copies: `.clone()` one
+to use it twice.
 
 ## Offsets, times and lag
 
@@ -1207,6 +1232,10 @@ versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as th
   moves, and the old node answers `NOT_LEADER_OR_FOLLOWER` or `NOT_COORDINATOR`, as a real cluster does.
 - `stop_node(node)` breaks a node's connections and refuses new ones until `start_node(node)`;
   `connection_attempts(node)` counts the dials, refused ones included.
+- `set_rack(node, rack)` puts a node in a rack, and `add_follower(topic, partition, node)` makes it a follower that
+  answers fetches from the leader's log. A leader asked by a consumer in another rack, with a follower in that
+  rack that is up, names the follower as the preferred read replica, as `RackAwareReplicaSelector` does;
+  `fetches_from(node)` counts the fetches each node answered.
 - `add_member` adds another member; `rebalance` starts a rebalance; `expire_members` times out the session.
   `remove_member` takes a member out again, `commit_as` commits as a member (a ghost committing its own
   partitions), and `assignment_of` says what the last SyncGroup gave a member.

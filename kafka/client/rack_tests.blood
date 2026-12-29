@@ -1,0 +1,167 @@
+namespace kafka
+
+// Rack-aware fetching (KIP-392) against the memory broker: the leader in rack "a" has a follower in
+// rack "b", and a consumer in rack "b" fetches from the follower once the leader names it.
+
+/// Adds a node in rack "b" that follows partition 0 of `t`, with the leader in rack "a", and returns it.
+fn follower_in_rack_b() -> kafka.protocol.NodeId needs { MemoryControl } {
+    let f = MemoryControl.add_node()
+    MemoryControl.set_rack(MEMORY_NODE, "a")
+    MemoryControl.set_rack(f, "b")
+    MemoryControl.add_follower("t", 0, f)
+    f
+}
+
+/// A consumer in `rack` of partition 0 of `t`, from the start.
+fn rack_consumer(rack: str) -> Consumer needs { Kafka } fails { ClientError } {
+    let cons = Consumer.new(ConsumerConfig { rack: rack.clone() })
+    cons.assign("t", .Some([0]), .Earliest)?
+    cons
+}
+
+/// The values of what `cons` polls next, as text.
+fn polled(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
+    [text(r.value) for r in cons.poll()?]
+}
+
+test "memory: a consumer in a rack fetches from the follower its leader names there" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            let cons = rack_consumer("b")?
+            // The leader names the follower and sends nothing; the next poll reads from the follower.
+            assert polled(mut cons)?.is_empty()
+            assert MemoryControl.fetches_from(MEMORY_NODE) == 1 && MemoryControl.fetches_from(f) == 0
+            assert polled(mut cons)? == ["a", "b"]
+            let _ = send_plain([memory_record(0, "c")])?
+            assert polled(mut cons)? == ["c"]
+            assert MemoryControl.fetches_from(MEMORY_NODE) == 1 && MemoryControl.fetches_from(f) == 2
+        }
+    }
+}
+
+test "memory: without a rack, in the leader's rack, or in a rack with no follower, the consumer stays on the leader" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            for rack in ["", "a", "c"] {
+                let cons = rack_consumer(rack)?
+                assert polled(mut cons)? == ["a"]
+            }
+            assert MemoryControl.fetches_from(f) == 0
+        }
+    }
+}
+
+test "memory: a broker that speaks no Fetch version 11 (Kafka 2.1) gets no rack, and its leader serves" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.offer_versions(kafka_2_1_versions())
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let cons = rack_consumer("b")?
+            assert polled(mut cons)? == ["a"]
+            assert MemoryControl.fetches_from(f) == 0
+            assert MemoryControl.version_used(kafka.protocol.FETCH.key) == 10
+        }
+    }
+}
+
+test "memory: a read replica that goes down is dropped, and the leader serves again" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let cons = rack_consumer("b")?
+            let _ = polled(mut cons)?
+            assert polled(mut cons)? == ["a"]
+            MemoryControl.stop_node(f)
+            let _ = send_plain([memory_record(0, "b")])?
+            // The fetch from the follower breaks; the next poll goes back to the leader, which no longer
+            // names a follower that is down.
+            let got: Vec<str> = []
+            for _ in 0..3 {
+                for v in polled(mut cons)? {
+                    got.push(v.clone())
+                }
+            }
+            assert got == ["b"]
+            assert MemoryControl.fetches_from(MEMORY_NODE) >= 2
+        }
+    }
+}
+
+test "memory: a read replica that answers with an error is dropped without moving the position" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let cons = rack_consumer("b")?
+            let _ = polled(mut cons)?
+            assert polled(mut cons)? == ["a"]
+            assert MemoryControl.fetches_from(f) == 1
+            // OFFSET_OUT_OF_RANGE from a follower means it lags, not that the position is gone (Java
+            // clears the read replica the same way): no reset to the earliest offset, so "a" isn't read twice.
+            MemoryControl.error_next(kafka.protocol.FETCH.key, .OffsetOutOfRange)
+            let _ = send_plain([memory_record(0, "b")])?
+            let leader_fetches = MemoryControl.fetches_from(MEMORY_NODE)
+            let got: Vec<str> = []
+            for _ in 0..3 {
+                for v in polled(mut cons)? {
+                    got.push(v.clone())
+                }
+            }
+            assert got == ["b"]
+            assert cons.position("t", 0) == .Some(2)
+            assert MemoryControl.fetches_from(MEMORY_NODE) == leader_fetches + 1
+        }
+    }
+}
+
+test "memory: a read replica is followed for metadata_max_age, then the leader is asked again" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(ClientConfig { bootstrap: memory_bootstrap(), metadata_max_age: std.time.seconds(60) }) } {
+            let cons = rack_consumer("b")?
+            let _ = polled(mut cons)?
+            let _ = polled(mut cons)?
+            assert MemoryControl.fetches_from(MEMORY_NODE) == 1 && MemoryControl.fetches_from(f) == 1
+            std.sys.Clock.Test.advance(std.time.seconds(59))
+            let _ = polled(mut cons)?
+            assert MemoryControl.fetches_from(MEMORY_NODE) == 1
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            let _ = polled(mut cons)?
+            assert MemoryControl.fetches_from(MEMORY_NODE) == 2 && MemoryControl.fetches_from(f) == 2
+        }
+    }
+}
+
+test "memory: a group consumer in a rack fetches from the follower too" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        let f = follower_in_rack_b()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = GroupConsumer.new(GroupConfig { group_id: "racked", topics: ["t"], consumer: ConsumerConfig { rack: "b" } })?
+            defer g.close()
+            let got: Vec<str> = []
+            for _ in 0..3 {
+                let lease = g.poll()?
+                for i in 0..lease.len() {
+                    got.push(text(lease.records[i].value))
+                }
+                let _ = g.commit(lease.done())?
+            }
+            assert got == ["a"]
+            assert MemoryControl.fetches_from(f) >= 1
+        }
+    }
+}
