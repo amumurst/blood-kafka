@@ -6,167 +6,167 @@ namespace kafka
 test "memory: produce, consume in a group, and commit what was processed" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
-        let c = memory_client()?
-        defer c.close()
-        let meta = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
-        assert meta.len() == 3
-        assert meta[1].offset == 1
+        provide { Kafka.Live(memory_config()) } {
+            let meta = send_plain([memory_record(0, "a"), memory_record(0, "b"), memory_record(1, "c")])?
+            assert meta.len() == 3
+            assert meta[1].offset == 1
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
-        defer g.close(mut c)
-        let l = g.poll(mut c)?
-        let joined = l.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty()
-        let n = l.len()
-        // Only the first record counts as processed; "b" (and "c", after it) come back.
-        let first_is_a = l.len() > 0 && l.records[0].offset == 0 && l.records[0].partition == 0
-        assert g.commit(mut c, l.done_through(0))? == .Committed
-        assert joined
-        assert n == 3
-        assert first_is_a
-        assert MemoryControl.committed("g", "t", 0) == 1
-        assert MemoryControl.committed("g", "t", 1) == -1
+            let g = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
+            defer g.close()
+            let l = g.poll()?
+            let joined = l.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty()
+            let n = l.len()
+            // Only the first record counts as processed; "b" (and "c", after it) come back.
+            let first_is_a = l.len() > 0 && l.records[0].offset == 0 && l.records[0].partition == 0
+            assert g.commit(l.done_through(0))? == .Committed
+            assert joined
+            assert n == 3
+            assert first_is_a
+            assert MemoryControl.committed("g", "t", 0) == 1
+            assert MemoryControl.committed("g", "t", 1) == -1
 
-        let again = g.poll(mut c)?
-        let values: Vec<str> = []
-        for i in 0..again.len() {
-            values.push(text(again.records[i].value))
+            let again = g.poll()?
+            let values: Vec<str> = []
+            for i in 0..again.len() {
+                values.push(text(again.records[i].value))
+            }
+            assert g.commit(again.done())? == .Committed
+            let want: Vec<str> = ["b", "c"]
+            assert values == want
+            assert MemoryControl.committed("g", "t", 0) == 2
+            assert MemoryControl.committed("g", "t", 1) == 1
+            assert MemoryControl.generation("g") == 1
         }
-        assert g.commit(mut c, again.done())? == .Committed
-        let want: Vec<str> = ["b", "c"]
-        assert values == want
-        assert MemoryControl.committed("g", "t", 0) == 2
-        assert MemoryControl.committed("g", "t", 1) == 1
-        assert MemoryControl.generation("g") == 1
     }
 }
 
 test "memory: a rebalance during a lease is seen by keep_alive, the commit still lands, and poll reports it" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
-        let c = memory_client()?
-        defer c.close()
-        let g = joined_consumer(mut c, "g")?
-        defer g.close(mut c)
-        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(2, "z")])?
+        provide { Kafka.Live(memory_config()) } {
+            let g = joined_consumer("g")?
+            defer g.close()
+            let _ = send_plain([memory_record(0, "a"), memory_record(2, "z")])?
 
-        let l = g.poll(mut c)?
-        // Another member joins while the batch is being processed.
-        MemoryControl.add_member("g", "zz-ghost", ["t"])
-        std.sys.Clock.Test.advance(std.time.millis(3_001))
-        let seen = try l.keep_alive(mut c)
-        let n = l.len()
-        let committed = g.commit(mut c, l.done())?
-        assert seen is .Ok(Membership.Rebalancing)
-        assert n == 2
-        assert committed == .Committed
-        assert MemoryControl.committed("g", "t", 0) == 1
-        assert MemoryControl.committed("g", "t", 2) == 1
+            let l = g.poll()?
+            // Another member joins while the batch is being processed.
+            MemoryControl.add_member("g", "zz-ghost", ["t"])
+            std.sys.Clock.Test.advance(std.time.millis(3_001))
+            let seen = try l.keep_alive()
+            let n = l.len()
+            let committed = g.commit(l.done())?
+            assert seen is .Ok(Membership.Rebalancing)
+            assert n == 2
+            assert committed == .Committed
+            assert MemoryControl.committed("g", "t", 0) == 1
+            assert MemoryControl.committed("g", "t", 2) == 1
 
-        // The next poll rejoins: range assignment gives the ghost (sorted after us) partition 2.
-        let next = g.poll(mut c)?
-        let moved = next.rebalance is .Some(r) && r.revoked.len() == 3 && r.assigned.len() == 2 && !r.lost
-        let _ = g.accept(next.release())
-        assert moved
-        assert MemoryControl.generation("g") == 2
-        assert g.assignment().len() == 2
+            // The next poll rejoins: range assignment gives the ghost (sorted after us) partition 2.
+            let next = g.poll()?
+            let moved = next.rebalance is .Some(r) && r.revoked.len() == 3 && r.assigned.len() == 2 && !r.lost
+            let _ = g.accept(next.release())
+            assert moved
+            assert MemoryControl.generation("g") == 2
+            assert g.assignment().len() == 2
+        }
     }
 }
 
 test "memory: an expired member's progress is refused and the rejoin reports the partitions as lost" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 3)
-        let c = memory_client()?
-        defer c.close()
-        let g = joined_consumer(mut c, "g")?
-        defer g.close(mut c)
-        let _ = send_plain(mut c, [memory_record(1, "a")])?
-        let first_member = g.member_id()
+        provide { Kafka.Live(memory_config()) } {
+            let g = joined_consumer("g")?
+            defer g.close()
+            let _ = send_plain([memory_record(1, "a")])?
+            let first_member = g.member_id()
 
-        let l = g.poll(mut c)?
-        MemoryControl.expire_members("g")
-        std.sys.Clock.Test.advance(std.time.millis(3_001))
-        let seen = try l.keep_alive(mut c)
-        let committed = g.commit(mut c, l.done())?
-        assert seen is .Ok(Membership.Rebalancing)
-        assert committed == .Rebalancing
-        assert MemoryControl.committed("g", "t", 1) == -1
+            let l = g.poll()?
+            MemoryControl.expire_members("g")
+            std.sys.Clock.Test.advance(std.time.millis(3_001))
+            let seen = try l.keep_alive()
+            let committed = g.commit(l.done())?
+            assert seen is .Ok(Membership.Rebalancing)
+            assert committed == .Rebalancing
+            assert MemoryControl.committed("g", "t", 1) == -1
 
-        let next = g.poll(mut c)?
-        let lost = next.rebalance is .Some(r) && r.lost
-        // The record was never committed, so it is delivered again.
-        let redelivered = next.len() == 1
-        let _ = g.commit(mut c, next.done())?
-        assert lost
-        assert redelivered
-        assert g.member_id() != first_member
-        assert MemoryControl.committed("g", "t", 1) == 1
+            let next = g.poll()?
+            let lost = next.rebalance is .Some(r) && r.lost
+            // The record was never committed, so it is delivered again.
+            let redelivered = next.len() == 1
+            let _ = g.commit(next.done())?
+            assert lost
+            assert redelivered
+            assert g.member_id() != first_member
+            assert MemoryControl.committed("g", "t", 1) == 1
+        }
     }
 }
 
 test "memory: a dropped fetch connection is retried on the next poll" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let g = joined_consumer(mut c, "g")?
-        defer g.close(mut c)
-        let _ = send_plain(mut c, [memory_record(0, "a")])?
-        MemoryControl.drop_next(kafka.protocol.FETCH.key)
-        let dropped = g.poll(mut c)?
-        let empty = dropped.is_empty()
-        let _ = g.accept(dropped.release())
-        let got = g.poll(mut c)?
-        let one = got.len() == 1
-        let _ = g.commit(mut c, got.done())?
-        assert empty
-        assert one
-        assert MemoryControl.committed("g", "t", 0) == 1
+        provide { Kafka.Live(memory_config()) } {
+            let g = joined_consumer("g")?
+            defer g.close()
+            let _ = send_plain([memory_record(0, "a")])?
+            MemoryControl.drop_next(kafka.protocol.FETCH.key)
+            let dropped = g.poll()?
+            let empty = dropped.is_empty()
+            let _ = g.accept(dropped.release())
+            let got = g.poll()?
+            let one = got.len() == 1
+            let _ = g.commit(got.done())?
+            assert empty
+            assert one
+            assert MemoryControl.committed("g", "t", 0) == 1
+        }
     }
 }
 
 test "memory: an unavailable coordinator is looked up again" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        MemoryControl.error_next(kafka.protocol.FIND_COORDINATOR.key, .CoordinatorNotAvailable)
-        let g = joined_consumer(mut c, "g")?
-        defer g.close(mut c)
-        assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == 2
-        assert MemoryControl.generation("g") == 1
+        provide { Kafka.Live(memory_config()) } {
+            MemoryControl.error_next(kafka.protocol.FIND_COORDINATOR.key, .CoordinatorNotAvailable)
+            let g = joined_consumer("g")?
+            defer g.close()
+            assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == 2
+            assert MemoryControl.generation("g") == 1
+        }
     }
 }
 
 test "memory: a successor resumes from the committed offset" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
-        assert commit_first_and_leave(mut c)?
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            assert commit_first_and_leave()?
 
-        let next = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
-        defer next.close(mut c)
-        let l2 = next.poll(mut c)?
-        let values: Vec<str> = []
-        for i in 0..l2.len() {
-            values.push(text(l2.records[i].value))
+            let next = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
+            defer next.close()
+            let l2 = next.poll()?
+            let values: Vec<str> = []
+            for i in 0..l2.len() {
+                values.push(text(l2.records[i].value))
+            }
+            let _ = next.commit(l2.done())?
+            let want: Vec<str> = ["b"]
+            assert values == want
         }
-        let _ = next.commit(mut c, l2.done())?
-        let want: Vec<str> = ["b"]
-        assert values == want
     }
 }
 
 /// Joins group `g`, commits only the first record, and leaves. True if leaving went through.
-fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock } fails { ClientError } {
+fn commit_first_and_leave() -> bool needs { Kafka } fails { ClientError } {
     let first = GroupConsumer.new(GroupConfig { group_id: "g", topics: ["t"] })?
-    let polled = try first.poll(mut c)
+    let polled = try first.poll()
     let committed = match move polled {
-        .Ok(l) => try first.commit(mut c, l.done_through(0))
+        .Ok(l) => try first.commit(l.done_through(0))
         .Err(e) => Result<Commit, ClientError>.Err(e)
     }
-    let left = first.close(mut c)
+    let left = first.close()
     let _ = committed?
     left.is_none()
 }
@@ -174,89 +174,89 @@ fn commit_first_and_leave(mut c: Client) -> bool needs { Network, std.sys.Clock 
 test "memory: each delivery mode writes, and only fire-and-forget leaves offsets unknown" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let blind = send_records(mut c, ProducerConfig { delivery: .FireAndForget }, [memory_record(0, "a")])?
-        let leader = send_records(mut c, ProducerConfig { delivery: .Leader }, [memory_record(0, "b")])?
-        let all = send_records(mut c, ProducerConfig { delivery: .AllReplicas }, [memory_record(0, "c")])?
-        let p = Producer.new(c, ProducerConfig {})?
-        let idem = p.send(mut c, [memory_record(0, "d")])?
-        assert blind[0].offset == -1
-        assert leader[0].offset == 1
-        assert all[0].offset == 2
-        assert idem[0].offset == 3
-        assert p.producer_id().is_some()
-        assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
+        provide { Kafka.Live(memory_config()) } {
+            let blind = send_records(ProducerConfig { delivery: .FireAndForget }, [memory_record(0, "a")])?
+            let leader = send_records(ProducerConfig { delivery: .Leader }, [memory_record(0, "b")])?
+            let all = send_records(ProducerConfig { delivery: .AllReplicas }, [memory_record(0, "c")])?
+            let p = Producer.new(ProducerConfig {})?
+            let idem = p.send([memory_record(0, "d")])?
+            assert blind[0].offset == -1
+            assert leader[0].offset == 1
+            assert all[0].offset == 2
+            assert idem[0].offset == 3
+            assert p.producer_id().is_some()
+            assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 1
+        }
     }
 }
 
 test "memory: a transaction the coordinator timed out is aborted, and its producer is fenced" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
-        defer c.close()
-        let p = txn_producer(mut c, "timed-out")?
-        defer p.close(mut c)
-        let t = p.begin(mut c)?
-        let sent = try p.send(mut c, t, [txn_record(0, "late")])
-        let open = MemoryControl.transaction_open("timed-out")
-        MemoryControl.expire_transaction("timed-out")
-        let r = try p.commit(mut c, t)
-        assert sent.is_ok()
-        assert open
-        assert r is .Err(ClientError.Broker { .. })
-        assert p.state() == .Fenced
-        assert !MemoryControl.transaction_open("timed-out")
-        assert txn_values(mut c, Isolation.ReadCommitted, "late")?.is_empty()
-        let all: Vec<str> = ["late"]
-        assert txn_values(mut c, Isolation.ReadUncommitted, "late")? == all
+        provide { Kafka.Live(memory_config()) } {
+            let p = txn_producer("timed-out")?
+            defer p.close()
+            let t = p.begin()?
+            let sent = try p.send(t, [txn_record(0, "late")])
+            let open = MemoryControl.transaction_open("timed-out")
+            MemoryControl.expire_transaction("timed-out")
+            let r = try p.commit(t)
+            assert sent.is_ok()
+            assert open
+            assert r is .Err(ClientError.Broker { .. })
+            assert p.state() == .Fenced
+            assert !MemoryControl.transaction_open("timed-out")
+            assert txn_values(Isolation.ReadCommitted, "late")?.is_empty()
+            let all: Vec<str> = ["late"]
+            assert txn_values(Isolation.ReadUncommitted, "late")? == all
+        }
     }
 }
 
 test "memory: a commit the coordinator can't take yet is retried" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
-        defer c.close()
-        let p = txn_producer(mut c, "retried")?
-        defer p.close(mut c)
-        MemoryControl.error_next(kafka.protocol.END_TXN.key, .CoordinatorNotAvailable)
-        p.transaction(mut c) { p, c, t =>
-            let _ = p.send(mut c, t, [txn_record(1, "retried")])?
-        }?
-        assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
-        let want: Vec<str> = ["retried"]
-        assert txn_values(mut c, Isolation.ReadCommitted, "retried")? == want
+        provide { Kafka.Live(memory_config()) } {
+            let p = txn_producer("retried")?
+            defer p.close()
+            MemoryControl.error_next(kafka.protocol.END_TXN.key, .CoordinatorNotAvailable)
+            p.transaction { p, t =>
+                let _ = p.send(t, [txn_record(1, "retried")])?
+            }?
+            assert MemoryControl.requests(kafka.protocol.END_TXN.key) == 2
+            let want: Vec<str> = ["retried"]
+            assert txn_values(Isolation.ReadCommitted, "retried")? == want
+        }
     }
 }
 
 test "memory: a member that expired mid-transaction can't commit its progress, so nothing commits" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic(TXN_TOPIC, 2)
-        let c = memory_client()?
-        defer c.close()
-        let _ = send_plain(mut c, [txn_record(0, "in")])?
-        let g = GroupConsumer.new(GroupConfig { group_id: "ctp", topics: [TXN_TOPIC], consumer: ConsumerConfig { isolation: .ReadCommitted } })?
-        defer g.close(mut c)
-        let p = txn_producer(mut c, "ctp-zombie")?
-        defer p.close(mut c)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([txn_record(0, "in")])?
+            let g = GroupConsumer.new(GroupConfig { group_id: "ctp", topics: [TXN_TOPIC], consumer: ConsumerConfig { isolation: .ReadCommitted } })?
+            defer g.close()
+            let p = txn_producer("ctp-zombie")?
+            defer p.close()
 
-        let l = g.poll(mut c)?
-        let n = l.len()
-        let done = l.done()
-        // The session times out while the batch is being processed.
-        MemoryControl.expire_members("ctp")
-        let r = try p.transaction(mut c) { p, c, t =>
-            let _ = p.send(mut c, t, [txn_record(1, "out")])?
-            p.send_progress(mut c, t, g, done)?
+            let l = g.poll()?
+            let n = l.len()
+            let done = l.done()
+            // The session times out while the batch is being processed.
+            MemoryControl.expire_members("ctp")
+            let r = try p.transaction { p, t =>
+                let _ = p.send(t, [txn_record(1, "out")])?
+                p.send_progress(t, g, done)?
+            }
+            // The rejoin delivers the input again, to whichever member owns the partition then.
+            let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }
+            assert n == 1
+            assert r is .Err(ClientError.Broker { .. })
+            assert MemoryControl.committed("ctp", TXN_TOPIC, 0) == -1
+            assert txn_values(Isolation.ReadCommitted, "out")?.is_empty()
+            assert !MemoryControl.transaction_open("ctp-zombie")
         }
-        // The rejoin delivers the input again, to whichever member owns the partition then.
-        let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }
-        assert n == 1
-        assert r is .Err(ClientError.Broker { .. })
-        assert MemoryControl.committed("ctp", TXN_TOPIC, 0) == -1
-        assert txn_values(mut c, Isolation.ReadCommitted, "out")?.is_empty()
-        assert !MemoryControl.transaction_open("ctp-zombie")
     }
 }
 
@@ -265,47 +265,47 @@ test "memory: typed records round-trip, and one that isn't JSON goes to a dead-l
         MemoryControl.create_topic("orders", 1)
         MemoryControl.create_topic("orders.dlt", 1)
         let orders: Topic<str, kafka.format.Json<Order>> = Topic { name: "orders" }
-        let c = memory_client()?
-        defer c.close()
-        let p = Producer.new(c, ProducerConfig {})?
-        let w = orders.writer()
-        let _ = p.send(mut c, [
-            w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
-            ProducerRecord { topic: "orders", key: bytes("o-2"), value: bytes("not json") },
-            w.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } })?,
-        ])?
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            let w = orders.writer()
+            let _ = p.send([
+                w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
+                ProducerRecord { topic: "orders", key: bytes("o-2"), value: bytes("not json") },
+                w.record("o-3", kafka.format.Json { value: Order { id: 3, item: "desk" } })?,
+            ])?
 
-        let g = GroupConsumer.new(GroupConfig { group_id: "shop", topics: [orders.name.clone()] })?
-        defer g.close(mut c)
-        let l = g.poll(mut c)?
-        let items: Vec<str> = []
-        let dead: Vec<ProducerRecord> = []
-        for i in 0..l.len() {
-            match orders.decode(l.records[i]) {
-                .Ok(r) => {
-                    if r.value is .Some(o) {
-                        items.push(o.value.item.clone())
+            let g = GroupConsumer.new(GroupConfig { group_id: "shop", topics: [orders.name.clone()] })?
+            defer g.close()
+            let l = g.poll()?
+            let items: Vec<str> = []
+            let dead: Vec<ProducerRecord> = []
+            for i in 0..l.len() {
+                match orders.decode(l.records[i]) {
+                    .Ok(r) => {
+                        if r.value is .Some(o) {
+                            items.push(o.value.item.clone())
+                        }
                     }
+                    .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
                 }
-                .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
             }
-        }
-        let parked = try send_plain(mut c, dead)
-        // Only once the bad record is parked does the whole batch count as processed.
-        let committed = if parked.is_ok() { g.commit(mut c, l.done())? } else { g.retry(l.done()); Commit.Stale }
-        let parked = parked?
-        let want: Vec<str> = ["lamp", "desk"]
-        assert items == want
-        assert parked.len() == 1
-        assert committed == .Committed
-        assert MemoryControl.committed("shop", "orders", 0) == 3
+            let parked = try send_plain(dead)
+            // Only once the bad record is parked does the whole batch count as processed.
+            let committed = if parked.is_ok() { g.commit(l.done())? } else { g.retry(l.done()); Commit.Stale }
+            let parked = parked?
+            let want: Vec<str> = ["lamp", "desk"]
+            assert items == want
+            assert parked.len() == 1
+            assert committed == .Committed
+            assert MemoryControl.committed("shop", "orders", 0) == 3
 
-        let dlt = Consumer.new(ConsumerConfig {})
-        dlt.assign(mut c, "orders.dlt", .Some([0]), .Earliest)?
-        let got = dlt.poll(mut c)?
-        assert got.len() == 1
-        assert got[0].key == bytes("o-2")
-        assert header_text(got[0].headers, "error.offset") == "1"
-        assert header_text(got[0].headers, "error.reason").starts_with("JSON")
+            let dlt = Consumer.new(ConsumerConfig {})
+            dlt.assign("orders.dlt", .Some([0]), .Earliest)?
+            let got = dlt.poll()?
+            assert got.len() == 1
+            assert got[0].key == bytes("o-2")
+            assert header_text(got[0].headers, "error.offset") == "1"
+            assert header_text(got[0].headers, "error.reason").starts_with("JSON")
+        }
     }
 }

@@ -8,12 +8,17 @@ pub fn produce_statelessly() {
 }
 
 /// Raw requests would bypass retries, metadata refresh and the coordinator bookkeeping.
-pub fn raw_call(mut c: kafka.Client) {
-    let _ = kafka.call(mut c, 1, kafka.default_options()) { h => kafka.protocol.encode_metadata_request(h, .None, false) }
+pub fn raw_call() needs { kafka.Kafka } {
+    let _ = kafka.call(1, kafka.default_options()) { h => kafka.protocol.encode_metadata_request(h, .None, false) }
 }
 
-pub fn raw_leader(c: kafka.Client) {
-    let _ = kafka.partition_leader(c, "t", 0)
+pub fn raw_leader() needs { kafka.Kafka } {
+    let _ = kafka.partition_leader("t", 0)
+}
+
+/// The state behind `Kafka.Live` is the layer's alone: holding it would bring back a client handle.
+pub fn hold_the_cluster() {
+    let _: Option<kafka.Cluster> = .None
 }
 
 pub fn raw_acks() {

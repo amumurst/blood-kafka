@@ -26,6 +26,12 @@ pub const MEMORY_NODE: kafka.protocol.NodeId = kafka.protocol.NodeId.new(1)
 pub const MEMORY_HOST: str = "memory"
 pub const MEMORY_PORT: u16 = 9092
 
+/// The memory broker's first node as a bootstrap list, for a client over `Network.Memory`:
+/// `Kafka.Live(ClientConfig { bootstrap: memory_bootstrap() })`.
+pub fn memory_bootstrap() -> str {
+    "$MEMORY_HOST:$MEMORY_PORT"
+}
+
 /// The port memory node `node` listens on.
 pub fn memory_port(node: kafka.protocol.NodeId) -> u16 {
     (MEMORY_PORT.to_i32() + node.to_i32() - MEMORY_NODE.to_i32()).to_u16()

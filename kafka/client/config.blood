@@ -56,7 +56,7 @@ pub enum Sasl {
 }
 
 pub struct ClientConfig {
-    /// `bootstrap.servers`: `host:port[,host:port...]`, parsed by `Client.connect`.
+    /// `bootstrap.servers`: `host:port[,host:port...]`, parsed when `Kafka.Live` starts.
     pub bootstrap: str
     /// `client.id`.
     pub client_id: str = "blood-kafka"

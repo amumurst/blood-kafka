@@ -1,4 +1,4 @@
-/// The broker connections under a `Client`, as a service. Library code says `needs { Network }` and
+/// The broker connections under `Kafka.Live`, as a service. Library code says `needs { Network }` and
 /// never touches a socket, so the whole cluster can be swapped: `Network.Live` speaks TCP or TLS to real
 /// brokers, and `Network.Memory` is an in-process broker for tests, with `Network.MemoryControl` to
 /// script faults (dropped connections, error codes, rebalances).

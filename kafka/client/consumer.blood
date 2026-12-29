@@ -98,14 +98,14 @@ pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {
 }
 
 /// Assigns `partitions` of `topic` (all of them for `.None`), starting at `start`.
-pub fn Consumer.assign(mut cons: Consumer, mut c: Client, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { Network } fails { ClientError } {
+pub fn Consumer.assign(mut cons: Consumer, topic: str, partitions: Option<Vec<i32>>, start: StartFrom) needs { Kafka } fails { ClientError } {
     let names: Vec<str> = [topic.clone()]
-    c.ensure_topics(names)?
+    Kafka.ensure_topics(names)?
     let wanted: Vec<i32> = match partitions {
         .Some(ps) => ps.clone()
         .None => {
             let all: Vec<i32> = []
-            if c.topic(topic) is .Some(info) {
+            if Kafka.topic(topic) is .Some(info) {
                 for p in info.partitions {
                     all.push(p.partition)
                 }
@@ -164,19 +164,19 @@ fn Consumer.set_paused(mut cons: Consumer, topic: str, partition: i32, paused: b
 
 /// Fetches once from every leader of an assigned, unpaused partition and returns the records, in offset
 /// order per partition. Returns an empty list when nothing new arrives within `max_wait`.
-pub fn Consumer.poll(mut cons: Consumer, mut c: Client) -> Vec<ConsumerRecord> needs { Network } fails { ClientError } {
+pub fn Consumer.poll(mut cons: Consumer) -> Vec<ConsumerRecord> needs { Kafka } fails { ClientError } {
     let out: Vec<ConsumerRecord> = []
     let wait = wire_ms(cons.config.max_wait)
-    cons.poll_into(mut c, wait, mut out)?
+    cons.poll_into(wait, mut out)?
     out
 }
 
 /// `poll`, waiting at most `max_wait_ms` and appending to `out`.
-fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Network } fails { ClientError } {
-    let stale = cons.resolve_positions(mut c)?
+fn Consumer.poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) needs { Kafka } fails { ClientError } {
+    let stale = cons.resolve_positions()?
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {
-        match c.leader_of(p.topic, p.partition) {
+        match Kafka.leader_of(p.topic, p.partition) {
             .Some(leader) => {
                 if !nodes.contains(leader) {
                     nodes.push(leader)
@@ -190,7 +190,7 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
         }
     }
     for node in nodes {
-        let r = try cons.fetch_from(mut c, node, max_wait_ms, mut out)
+        let r = try cons.fetch_from(node, max_wait_ms, mut out)
         match move r {
             .Ok(topics) => {
                 for t in topics {
@@ -205,7 +205,7 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
                 }
                 // The broker went away or moved leadership: refresh and pick it up on the next poll.
                 for p in cons.positions {
-                    if c.leader_of(p.topic, p.partition) == .Some(node) && !stale.contains(p.topic) {
+                    if Kafka.leader_of(p.topic, p.partition) == .Some(node) && !stale.contains(p.topic) {
                         stale.push(p.topic.clone())
                     }
                 }
@@ -213,16 +213,16 @@ fn Consumer.poll_into(mut cons: Consumer, mut c: Client, max_wait_ms: i32, mut o
         }
     }
     if !stale.is_empty() {
-        c.refresh_metadata(stale)?
+        Kafka.refresh_metadata(stale)?
     }
 }
 
 /// One Fetch to `node`. Appends records to `out` and returns topics whose metadata is stale.
-fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Network } fails { ClientError } {
+fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
     let names: Vec<str> = []
     let parts: Vec<kafka.protocol.FetchPartition> = []
     for p in cons.positions {
-        if p.paused || c.leader_of(p.topic, p.partition) != .Some(node) {
+        if p.paused || Kafka.leader_of(p.topic, p.partition) != .Some(node) {
             continue
         }
         let .Some(offset) = p.offset else { continue }
@@ -241,7 +241,7 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: kafka.protocol.N
         isolation_level: cons.config.isolation.code(),
         topics,
     }
-    let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
     let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
@@ -346,12 +346,12 @@ fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
 /// Resolves `.None` positions with ListOffsets, one request per leader. Returns topics whose metadata
 /// is stale: their positions stay unresolved until a later poll. Partitions without a leader are left
 /// for the caller, which refreshes their metadata.
-fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> needs { Network } fails { ClientError } {
+fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
     let stale: Vec<str> = []
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {
         if p.offset.is_none() {
-            if c.leader_of(p.topic, p.partition) is .Some(leader) && !nodes.contains(leader) {
+            if Kafka.leader_of(p.topic, p.partition) is .Some(leader) && !nodes.contains(leader) {
                 nodes.push(leader)
             }
         }
@@ -360,7 +360,7 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
         let names: Vec<str> = []
         let parts: Vec<kafka.protocol.ListOffsetsPartition> = []
         for p in cons.positions {
-            if p.offset.is_some() || c.leader_of(p.topic, p.partition) != .Some(node) {
+            if p.offset.is_some() || Kafka.leader_of(p.topic, p.partition) != .Some(node) {
                 continue
             }
             let ts = match p.start {
@@ -372,7 +372,7 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
         }
         let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
         let isolation = cons.config.isolation.code()
-        let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
+        let reply = call(node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
         let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)
         }

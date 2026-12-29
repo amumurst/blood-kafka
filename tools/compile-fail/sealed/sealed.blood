@@ -38,6 +38,13 @@ pub fn move_positions(mut cons: kafka.Consumer) {
     cons.positions.clear()
 }
 
-pub fn reconfigure_client(mut c: kafka.Client) {
-    c.config.client_id = "other"
+/// The `Kafka` service's private operations are the raw connection: sending a hand-made frame would
+/// skip version negotiation, retries and the metadata the client keeps.
+pub fn raw_exchange() needs { kafka.Kafka } {
+    let _ = kafka.Kafka.targets()
+}
+
+/// Forgetting the controller or topics from outside would desynchronise the metadata cache.
+pub fn forget_controller() needs { kafka.Kafka } {
+    kafka.Kafka.forget_controller()
 }

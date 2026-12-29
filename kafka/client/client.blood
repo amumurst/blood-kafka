@@ -1,4 +1,6 @@
-/// A cluster client: bootstrap, metadata cache and one connection per broker.
+/// The connection to a cluster, as the `Kafka` service. `Kafka.Live(config)` bootstraps, keeps the
+/// metadata cache and one connection per broker, and closes them when the `provide` that holds it ends.
+/// Producers, consumers and admin calls say `needs { Kafka }` and never see a connection.
 namespace kafka
 
 pub enum ClientError {
@@ -56,23 +58,123 @@ pub struct TopicInfo {
     pub partitions: Vec<PartitionInfo>
 }
 
-/// A client of one cluster: metadata cache and connection pool. Its configuration is fixed at `connect`,
-/// because changing it later would apply only to connections opened afterwards.
-pub linear struct Client {
-    priv config: ClientConfig
-    /// `config.bootstrap`, parsed.
-    priv bootstrap: Vec<BrokerAddress>
-    priv conns: Vec<Link>
-    priv brokers: Map<kafka.protocol.NodeId, BrokerAddress>
-    priv topics: Map<str, TopicInfo>
-    /// The error code of each topic the last metadata response refused.
-    priv topic_errors: Map<str, kafka.protocol.ErrorCode>
-    priv next_id: i32
-    /// The controller from the last metadata response; admin requests go to it.
-    priv controller: Option<kafka.protocol.NodeId>
-    /// Jitter for retry backoffs, seeded from `Network.entropy` at `connect`.
-    priv rng: std.rand.Rng
+/// One cluster's connections and metadata, as the `Kafka` service. Library code says `needs { Kafka }`;
+/// an application provides the service once, next to the network:
+///
+/// ```blood
+/// provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+///     let p = kafka.Producer.new(kafka.ProducerConfig {})?
+///     let _ = p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])?
+/// }
+/// ```
+///
+/// The layer owns the connections, so nothing in user code can leak one: they close when the
+/// `provide` ends, on every path. Its configuration is fixed when the layer starts, because changing
+/// it later would apply only to connections opened afterwards. A nested `provide` of another
+/// `Kafka.Live` talks to another cluster for the length of its block.
+pub service Kafka {
+    /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
+    fn refresh_metadata(topics: [str]) fails { ClientError };
+    /// Makes sure metadata for every topic in `topics` is cached, loading what's missing. A topic that
+    /// may still appear fails with `UnknownTopic`; one the broker refuses for good with its error.
+    fn ensure_topics(topics: [str]) fails { ClientError };
+    /// The cached metadata for `topic`, if it has been loaded.
+    fn topic(topic: str) -> Option<TopicInfo>;
+    /// The ids of the brokers in the last metadata response, in ascending order.
+    fn broker_ids() -> Vec<kafka.protocol.NodeId>;
+    /// The configured `client_id`.
+    fn client_id() -> str;
+
+    /// The versions agreed with `target` (connecting first if needed), a fresh correlation id and
+    /// what a request header carries. `call` builds on it.
+    priv fn prepare(target: Target) -> Prepared fails { ClientError };
+    /// Sends `frame`, which `prepare` stamped, to `target` and returns the response body. A
+    /// connection that fails is dropped, so the next request to that broker reconnects.
+    priv fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError };
+    /// Sends `frame` without waiting for a response (Produce with acks=0).
+    priv fn send_only(target: Target, sent: Sent, frame: [u8]) fails { ClientError };
+    /// Where `call_any` tries a request: brokers with a connection, the other known brokers, then
+    /// the bootstrap servers.
+    priv fn targets() -> Vec<Target>;
+    /// The error code the last metadata response gave `topic`, if it refused it.
+    priv fn topic_error(topic: str) -> Option<kafka.protocol.ErrorCode>;
+    /// The number of partitions of `topic` in cached metadata.
+    priv fn partition_count(topic: str) -> Option<u64>;
+    /// The leader of `topic`/`partition` from cached metadata, if it is known and has one.
+    priv fn leader_of(topic: str, partition: i32) -> Option<kafka.protocol.NodeId>;
+    /// The controller from the last metadata response.
+    priv fn controller() -> Option<kafka.protocol.NodeId>;
+    /// Forgets the controller (it moved), so the next admin request looks it up again.
+    priv fn forget_controller();
+    /// Drops `topics` from the metadata cache (deleted).
+    priv fn forget_topics(topics: [str]);
+    /// Records a broker address learned outside metadata (such as a group coordinator).
+    priv fn remember_broker(node: kafka.protocol.NodeId, host: str, port: u16);
+    /// The settings requests and retries follow.
+    priv fn settings() -> Settings;
+    /// The client's clock (`std.sys.Clock.now`): deadlines and heartbeats are measured on it.
+    priv fn now() -> u64;
+    /// Wall-clock milliseconds since the epoch, for record timestamps.
+    priv fn wall_ms() -> i64;
+    /// Waits `ns` nanoseconds on the client's clock.
+    priv fn sleep(ns: u64);
+    /// Sleeps the backoff before retry number `attempt` (from 1), but not past `deadline` (a `now`
+    /// reading). Every retry in the client waits this way.
+    priv fn back_off(attempt: u32, deadline: u64);
 }
+
+/// Where a request goes: a broker by node id, or one of the bootstrap servers (by position), which
+/// gets a connection of its own that closes after the request.
+@derive(Copy, Eq)
+priv enum Target {
+    Node(kafka.protocol.NodeId)
+    Bootstrap(u64)
+}
+
+/// What `Kafka.prepare` hands a request: the versions agreed with its broker, and the rest of the
+/// header.
+priv struct Prepared {
+    pub versions: kafka.protocol.Versions
+    pub correlation_id: i32
+    pub client_id: str
+    pub request_timeout: std.time.Duration
+}
+
+/// How a request stamped by `prepare` went out, so `exchange` can check the connection still speaks
+/// that version and read the response.
+@derive(Copy)
+priv struct Sent {
+    pub key: i16
+    pub version: i16
+    pub header: kafka.protocol.ResponseHeader
+    pub correlation_id: i32
+    pub timeout_ms: u64
+}
+
+/// The settings of a `ClientConfig` that requests and retries follow.
+@derive(Copy)
+priv struct Settings {
+    pub request_timeout: std.time.Duration
+    pub retries: u32
+}
+
+/// The state behind `Kafka.Live`: metadata cache and connection pool.
+priv linear struct Cluster {
+    config: ClientConfig
+    /// `config.bootstrap`, parsed.
+    bootstrap: Vec<BrokerAddress>
+    conns: Vec<Link>
+    brokers: Map<kafka.protocol.NodeId, BrokerAddress>
+    topics: Map<str, TopicInfo>
+    /// The error code of each topic the last metadata response refused.
+    topic_errors: Map<str, kafka.protocol.ErrorCode>
+    next_id: i32
+    /// The controller from the last metadata response; admin requests go to it.
+    controller: Option<kafka.protocol.NodeId>
+    /// Jitter for retry backoffs, seeded from `Network.entropy` when the layer starts.
+    rng: std.rand.Rng
+}
+
 
 fn conn_error(move e: ConnectionError) -> ClientError {
     ClientError.Connection { error: e }
@@ -82,44 +184,137 @@ fn decode_error(context: str, move e: kafka.wire.Error) -> ClientError {
     ClientError.Decode { context: context.clone(), error: e }
 }
 
+/// A cluster: one of `config`'s bootstrap servers answered, and the broker list is loaded. Fails
+/// with `ClientError.Config` for a bootstrap list that doesn't parse.
+pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.Clock } fails { ClientError } {
+    let cell: std.sync.Shared<std.sync.Mutex<Cluster>> = connect_cell(move config)?
+    defer close_cell(move cell)
+
+    fn refresh_metadata(topics: [str]) fails { ClientError } {
+        cell.with_mutex { c => c.refresh_metadata(topics)? }
+    }
+    fn ensure_topics(topics: [str]) fails { ClientError } {
+        cell.with_mutex { c => c.ensure_topics(topics)? }
+    }
+    fn topic(topic: str) -> Option<TopicInfo> {
+        cell.with_mutex { c => c.topics.lookup(topic) }
+    }
+    fn broker_ids() -> Vec<kafka.protocol.NodeId> {
+        cell.with_mutex { c => c.broker_ids() }
+    }
+    fn client_id() -> str {
+        cell.with_mutex { c => c.config.client_id.clone() }
+    }
+    fn prepare(target: Target) -> Prepared fails { ClientError } {
+        cell.with_mutex { c => c.prepare(target)? }
+    }
+    fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError } {
+        cell.with_mutex { c => c.exchange(target, sent, frame)? }
+    }
+    fn send_only(target: Target, sent: Sent, frame: [u8]) fails { ClientError } {
+        cell.with_mutex { c => c.send_only(target, sent, frame)? }
+    }
+    fn targets() -> Vec<Target> {
+        cell.with_mutex { c => c.targets() }
+    }
+    fn topic_error(topic: str) -> Option<kafka.protocol.ErrorCode> {
+        cell.with_mutex { c => c.topic_errors.lookup(topic) }
+    }
+    fn partition_count(topic: str) -> Option<u64> {
+        cell.with_mutex { c => c.partition_count(topic) }
+    }
+    fn leader_of(topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
+        cell.with_mutex { c => c.leader_of(topic, partition) }
+    }
+    fn controller() -> Option<kafka.protocol.NodeId> {
+        cell.with_mutex { c => c.controller }
+    }
+    fn forget_controller() {
+        cell.with_mutex { c => c.controller = .None }
+    }
+    fn forget_topics(topics: [str]) {
+        cell.with_mutex { c => c.forget_topics(topics) }
+    }
+    fn remember_broker(node: kafka.protocol.NodeId, host: str, port: u16) {
+        cell.with_mutex { c => c.remember_broker(node, host, port) }
+    }
+    fn settings() -> Settings {
+        cell.with_mutex { c => Settings { request_timeout: c.config.request_timeout, retries: c.config.retries } }
+    }
+    fn now() -> u64 {
+        std.sys.Clock.now()
+    }
+    fn wall_ms() -> i64 {
+        std.sys.Clock.wall().ns / 1_000_000
+    }
+    fn sleep(ns: u64) {
+        std.sys.Clock.sleep(std.time.nanos(ns))
+    }
+    fn back_off(attempt: u32, deadline: u64) {
+        let wait = cell.with_mutex { c => c.retry_backoff_ns(attempt) }
+        sleep_until(wait, deadline)
+    }
+}
+
+/// Connects (see `Cluster.connect`) and puts the cluster behind a lock.
+fn connect_cell(move config: ClientConfig) -> std.sync.Shared<std.sync.Mutex<Cluster>> needs { Network } fails { ClientError } {
+    let c = Cluster.connect(move config)?
+    std.sync.Shared.new_mutex(c)
+}
+
+/// Closes every connection of the cluster when the `provide` that holds `Kafka.Live` ends.
+fn close_cell(move cell: std.sync.Shared<std.sync.Mutex<Cluster>>) needs { Network } {
+    std.sync.Shared.release_mutex_with(move cell) { move c => c.close() }
+}
+
+/// Sleeps `wait` nanoseconds, but not past `deadline` (a `Clock.now` reading).
+fn sleep_until(wait: u64, deadline: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        return
+    }
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(wait, deadline - now)))
+}
+
 /// Connects to the first reachable bootstrap server and loads the broker list.
-pub fn Client.connect(move config: ClientConfig) -> Client needs { Network } fails { ClientError } {
+fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network } fails { ClientError } {
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
-    let c = Client { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng }
+    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng }
     errdefer c.close()
     let empty: Vec<str> = []
     c.refresh_metadata(empty)?
     c
 }
 
-pub fn Client.close(move c: Client) needs { Network } {
-    let Client { conns, .. } = move c
+fn Cluster.close(move c: Cluster) needs { Network } {
+    let Cluster { conns, .. } = move c
     Vec.drain_with(move conns) { move conn => Network.close(conn) }
 }
 
 /// The next request's correlation id.
-priv fn Client.correlation_id(mut c: Client) -> i32 {
+fn Cluster.correlation_id(mut c: Cluster) -> i32 {
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
     id
 }
 
-pub fn Client.client_id(c: Client) -> str {
-    c.config.client_id.clone()
-}
-
-/// The cached metadata for `topic`, if it has been loaded.
-pub fn Client.topic(c: Client, topic: str) -> Option<view TopicInfo> from { c } {
-    c.topics.get_view(topic)
-}
-
-/// The ids of the brokers in the last metadata response, in ascending order.
-pub fn Client.broker_ids(c: Client) -> Vec<kafka.protocol.NodeId> {
+fn Cluster.broker_ids(c: Cluster) -> Vec<kafka.protocol.NodeId> {
     let ids = c.brokers.keys_view().to_vec()
     ids.sort_by { a, b => a.to_i32().cmp(b.to_i32()) }
     ids
+}
+
+fn Cluster.partition_count(c: Cluster, topic: str) -> Option<u64> {
+    let .Some(t) = c.topics.get_view(topic) else { return .None }
+    .Some(t.partitions.len())
+}
+
+fn Cluster.forget_topics(mut c: Cluster, topics: [str]) {
+    for t in topics {
+        let _ = c.topics.remove(t)
+    }
 }
 
 /// A response body and the version it was asked in, which is the version to decode it in.
@@ -133,18 +328,25 @@ priv fn default_options<A: kafka.protocol.ApiKind>() -> kafka.protocol.CallOptio
     kafka.protocol.CallOptions {}
 }
 
-/// The version of `A` to use on `conn`: the highest both sides speak, new enough for `feature` if
-/// there is one.
-fn version_on<A: kafka.protocol.ApiKind>(conn: Link, feature: Option<kafka.protocol.Feature<A>>) -> kafka.protocol.Version<A> fails { ClientError } {
-    try { conn.versions.get_for(feature)? } catch { e => fail ClientError.Unsupported { error: e } }
+/// The version of `A` to use with versions `agreed`: the highest both sides speak, new enough for
+/// `feature` if there is one.
+fn pick_version<A: kafka.protocol.ApiKind>(agreed: kafka.protocol.Versions, feature: Option<kafka.protocol.Feature<A>>) -> kafka.protocol.Version<A> fails { ClientError } {
+    try { agreed.get_for(feature)? } catch { e => fail ClientError.Unsupported { error: e } }
 }
 
-/// One request and response on `conn`, in `version`. `encode` builds the frame from the header.
-fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, version: kafka.protocol.Version<A>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ConnectionError } {
-    let id = c.correlation_id()
-    let frame = encode(kafka.protocol.Header { version, correlation_id: id, client_id: c.config.client_id.clone() })
-    let body = conn.round_trip(version.response_header(), id, frame, timeout_ms)?
-    Reply { body, version }
+/// The version of `A` to use on `conn`.
+fn version_on<A: kafka.protocol.ApiKind>(conn: Link, feature: Option<kafka.protocol.Feature<A>>) -> kafka.protocol.Version<A> fails { ClientError } {
+    pick_version<A>(conn.versions, feature)?
+}
+
+/// How a request in `version`, stamped by `p`, goes out.
+fn sent_in<A: kafka.protocol.ApiKind>(version: kafka.protocol.Version<A>, p: Prepared, timeout: Option<std.time.Duration>) -> Sent {
+    Sent { key: A.api().key, version: version.number(), header: version.response_header(), correlation_id: p.correlation_id, timeout_ms: duration_ms(timeout ?? p.request_timeout) }
+}
+
+/// The request header for `version`, stamped by `p`.
+fn header_of<A: kafka.protocol.ApiKind>(version: kafka.protocol.Version<A>, p: Prepared) -> kafka.protocol.Header<A> {
+    kafka.protocol.Header { version, correlation_id: p.correlation_id, client_id: p.client_id.clone() }
 }
 
 /// Sends a request to broker `node` and returns the response. `opts` names a feature only newer
@@ -153,85 +355,37 @@ fn Client.exchange_on<A: kafka.protocol.ApiKind>(mut c: Client, mut conn: Link, 
 /// with the version agreed with that broker, and builds the frame:
 ///
 /// ```blood
-/// let reply = call(mut c, node, CallOptions {}) { h => kafka.protocol.encode_fetch_request(h, req) }?
+/// let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
 /// let r = kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?
 /// ```
 ///
 /// A connection that fails is dropped, so the next request to that broker reconnects.
-priv fn call<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
-    let timeout_ms = duration_ms(opts.timeout ?? c.config.request_timeout)
-    c.request(node, opts.feature, timeout_ms, encode)?
+priv fn call<A: kafka.protocol.ApiKind>(node: kafka.protocol.NodeId, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Kafka } fails { ClientError } {
+    call_target(.Node(node), opts, encode)?
 }
 
-fn Client.request<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, feature: Option<kafka.protocol.Feature<A>>, timeout_ms: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
-    let conn = c.take_connection(node)?
-    let picked = try version_on<A>(conn, feature)
-    let version = match move picked {
-        .Ok(v) => v
-        .Err(e) => {
-            c.conns.push_linear(move conn)
-            fail e
-        }
-    }
-    let result = try c.exchange_on(mut conn, version, timeout_ms, encode)
-    match move result {
-        .Ok(reply) => {
-            c.conns.push_linear(move conn)
-            reply
-        }
-        .Err(e) => {
-            Network.close(conn)
-            fail conn_error(move e)
-        }
-    }
+fn call_target<A: kafka.protocol.ApiKind>(target: Target, opts: kafka.protocol.CallOptions<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Kafka } fails { ClientError } {
+    let p = Kafka.prepare(target)?
+    let version = pick_version<A>(p.versions, opts.feature)?
+    let frame = encode(header_of(version, p))
+    let body = Kafka.exchange(target, sent_in(version, p, opts.timeout), frame)?
+    Reply { body, version }
 }
 
 /// Sends a request that expects no response (Produce with acks=0).
-priv fn send_only<A: kafka.protocol.ApiKind>(mut c: Client, node: kafka.protocol.NodeId, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Network } fails { ClientError } {
-    let conn = c.take_connection(node)?
-    let picked = try version_on<A>(conn, .None)
-    let version = match move picked {
-        .Ok(v) => v
-        .Err(e) => {
-            c.conns.push_linear(move conn)
-            fail e
-        }
-    }
-    let frame = encode(kafka.protocol.Header { version, correlation_id: c.correlation_id(), client_id: c.config.client_id.clone() })
-    let result = try Network.send(mut conn, frame)
-    match move result {
-        .Ok(_) => c.conns.push_linear(move conn)
-        .Err(e) => {
-            Network.close(conn)
-            fail conn_error(move e)
-        }
-    }
+priv fn send_only<A: kafka.protocol.ApiKind>(node: kafka.protocol.NodeId, encode: kafka.protocol.Header<A> -> Vec<u8>) needs { Kafka } fails { ClientError } {
+    let target = Target.Node(node)
+    let p = Kafka.prepare(target)?
+    let version = pick_version<A>(p.versions, .None)?
+    let frame = encode(header_of(version, p))
+    Kafka.send_only(target, sent_in(version, p, .None), frame)?
 }
 
 /// Sends to any broker, trying each known one (or the bootstrap servers) until one answers.
-priv fn call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+priv fn call_any<A: kafka.protocol.ApiKind>(encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Kafka } fails { ClientError } {
     let last: Option<ClientError> = .None
-    let nodes: Vec<kafka.protocol.NodeId> = []
-    for i in 0..c.conns.len_linear() {
-        if c.conns.view_linear()[i].node is .Some(node) {
-            nodes.push(node)
-        }
-    }
-    for id in c.brokers.keys_view() {
-        if !nodes.contains(id) {
-            nodes.push(id)
-        }
-    }
-    for node in nodes {
-        let r = try call(mut c, node, default_options(), encode)
-        match move r {
-            .Ok(reply) => return reply
-            .Err(e) => last = .Some(e)
-        }
-    }
-    // No known broker answered: fall back to the bootstrap list.
-    for i in 0..c.bootstrap.len() {
-        let r = try c.call_bootstrap(i, encode)
+    for target in Kafka.targets() {
+        let r = try call_target(target, default_options(), encode)
         match move r {
             .Ok(reply) => return reply
             .Err(e) => last = .Some(e)
@@ -243,29 +397,126 @@ priv fn call_any<A: kafka.protocol.ApiKind>(mut c: Client, encode: kafka.protoco
     }
 }
 
-fn Client.call_bootstrap<A: kafka.protocol.ApiKind>(mut c: Client, index: u64, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
-    let addr = c.bootstrap[index]
-    let conn = c.open(addr.host, addr.port, .None)?
-    let picked = try version_on<A>(conn, .None)
-    let version = match move picked {
-        .Ok(v) => v
-        .Err(e) => {
-            Network.close(conn)
-            fail e
+/// `back_off` without a deadline.
+priv fn retry_wait(attempt: u32) needs { Kafka } {
+    Kafka.back_off(attempt, std.u64.MAX)
+}
+
+/// `call_target` inside the layer, for the requests the cluster makes itself (metadata).
+fn Cluster.call_target<A: kafka.protocol.ApiKind>(mut c: Cluster, target: Target, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+    let p = c.prepare(target)?
+    let version = pick_version<A>(p.versions, .None)?
+    let frame = encode(header_of(version, p))
+    let body = c.exchange(target, sent_in(version, p, .None), frame)?
+    Reply { body, version }
+}
+
+/// `call_any` inside the layer.
+fn Cluster.call_any<A: kafka.protocol.ApiKind>(mut c: Cluster, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ClientError } {
+    let last: Option<ClientError> = .None
+    for target in c.targets() {
+        let r = try c.call_target(target, encode)
+        match move r {
+            .Ok(reply) => return reply
+            .Err(e) => last = .Some(e)
         }
     }
-    let result = try c.exchange_on(mut conn, version, duration_ms(c.config.request_timeout), encode)
-    Network.close(conn)
-    match move result {
-        .Ok(reply) => reply
-        .Err(e) => fail conn_error(move e)
+    match move last {
+        .Some(e) => fail e
+        .None => fail ClientError.Config { error: ConfigError { reason: "no bootstrap servers" } }
     }
 }
 
+/// Brokers with a connection first, then the other known brokers, then the bootstrap servers.
+fn Cluster.targets(c: Cluster) -> Vec<Target> {
+    let nodes: Vec<kafka.protocol.NodeId> = []
+    for i in 0..c.conns.len_linear() {
+        if c.conns.view_linear()[i].node is .Some(node) && !nodes.contains(node) {
+            nodes.push(node)
+        }
+    }
+    for id in c.brokers.keys_view() {
+        if !nodes.contains(id) {
+            nodes.push(id)
+        }
+    }
+    let out: Vec<Target> = [Target.Node(n) for n in nodes]
+    for i in 0..c.bootstrap.len() {
+        out.push(.Bootstrap(i))
+    }
+    out
+}
+
+/// The connection for `target` taken out of the pool (opened if there is none), its versions put back.
+fn Cluster.prepare(mut c: Cluster, target: Target) -> Prepared needs { Network } fails { ClientError } {
+    let conn = c.take_connection(target)?
+    let versions = conn.versions.clone()
+    c.conns.push_linear(move conn)
+    Prepared { versions, correlation_id: c.correlation_id(), client_id: c.config.client_id.clone(), request_timeout: c.config.request_timeout }
+}
+
+/// Fails, putting `conn` back, unless it agreed on `sent`'s version (a connection replaced since
+/// `prepare` may not have).
+fn Cluster.check_speaks(mut c: Cluster, move conn: Link, sent: Sent) -> Link fails { ClientError } {
+    let range = conn.versions.broker_range(sent.key)
+    let ok = range is .Some(r) && r.min <= sent.version && sent.version <= r.max
+    if !ok {
+        c.conns.push_linear(move conn)
+        fail ClientError.Connection { error: .Protocol { reason: "the connection was replaced after the request was encoded" } }
+    }
+    conn
+}
+
+/// Hands `conn` back after a request: pooled for a broker, closed for a bootstrap server.
+fn Cluster.release(mut c: Cluster, target: Target, move conn: Link) needs { Network } {
+    match target {
+        .Node(_) => c.conns.push_linear(move conn)
+        .Bootstrap(_) => Network.close(conn)
+    }
+}
+
+fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
+    let taken = c.take_connection(target)?
+    let conn = c.check_speaks(move taken, sent)?
+    let result = try conn.round_trip(sent.header, sent.correlation_id, frame, sent.timeout_ms)
+    match move result {
+        .Ok(body) => {
+            c.release(target, move conn)
+            body
+        }
+        .Err(e) => {
+            Network.close(conn)
+            fail conn_error(move e)
+        }
+    }
+}
+
+fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) needs { Network } fails { ClientError } {
+    let taken = c.take_connection(target)?
+    let conn = c.check_speaks(move taken, sent)?
+    let result = try Network.send(mut conn, frame)
+    match move result {
+        .Ok(_) => c.release(target, move conn)
+        .Err(e) => {
+            Network.close(conn)
+            fail conn_error(move e)
+        }
+    }
+}
+
+/// One request and response on `conn`, in `version`, before it joins the pool (the handshake).
+/// `encode` builds the frame from the header.
+fn Cluster.exchange_on<A: kafka.protocol.ApiKind>(mut c: Cluster, mut conn: Link, version: kafka.protocol.Version<A>, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Reply<A> needs { Network } fails { ConnectionError } {
+    let id = c.correlation_id()
+    let frame = encode(kafka.protocol.Header { version, correlation_id: id, client_id: c.config.client_id.clone() })
+    let body = conn.round_trip(version.response_header(), id, frame, duration_ms(c.config.request_timeout))?
+    Reply { body, version }
+}
+
 /// Reloads metadata for `topics` (all topics if empty), keeping brokers and leaders current.
-pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network } fails { ClientError } {
+fn Cluster.refresh_metadata(mut c: Cluster, topics: [str]) needs { Network } fails { ClientError } {
     let names: Option<Vec<str>> = if topics.is_empty() { .Some([]) } else { .Some(topics.to_vec()) }
-    let reply = call_any(mut c) { h => kafka.protocol.encode_metadata_request(h, names, false) }?
+    let reply = c.call_any { h => kafka.protocol.encode_metadata_request(h, names, false) }?
     let r = try { kafka.protocol.decode_metadata_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("metadata response", move e)
     }
@@ -293,7 +544,7 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network } f
 }
 
 /// Makes sure metadata for every topic in `topics` is cached, loading what's missing.
-pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fails { ClientError } {
+fn Cluster.ensure_topics(mut c: Cluster, topics: [str]) needs { Network } fails { ClientError } {
     let missing: Vec<str> = []
     for t in topics {
         if !c.topics.contains(t) && !missing.contains(t) {
@@ -319,10 +570,12 @@ pub fn Client.ensure_topics(mut c: Client, topics: [str]) needs { Network } fail
 }
 
 /// The leader of `topic`/`partition` from cached metadata; fails if it isn't known or has none.
-priv fn partition_leader(c: Client, topic: str, partition: i32) -> kafka.protocol.NodeId fails { ClientError } {
-    let .Some(t) = c.topics.get_view(topic) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
-    let .Some(p) = t.partitions.get_view(partition.to_u64()) else { fail ClientError.UnknownTopic { topic: topic.clone() } }
-    let .Some(leader) = p.leader else {
+priv fn partition_leader(topic: str, partition: i32) -> kafka.protocol.NodeId needs { Kafka } fails { ClientError } {
+    let count = Kafka.partition_count(topic) ?? 0
+    if partition < 0 || partition.to_u64() >= count {
+        fail ClientError.UnknownTopic { topic: topic.clone() }
+    }
+    let .Some(leader) = Kafka.leader_of(topic, partition) else {
         fail ClientError.Broker {
             context: "partition $topic-$partition",
             error: kafka.protocol.ErrorCode.LeaderNotAvailable,
@@ -333,7 +586,7 @@ priv fn partition_leader(c: Client, topic: str, partition: i32) -> kafka.protoco
 }
 
 /// The leader of `topic`/`partition` from cached metadata, if it is known and has one.
-fn Client.leader_of(c: Client, topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
+fn Cluster.leader_of(c: Cluster, topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
     let .Some(t) = c.topics.get_view(topic) else { return .None }
     let .Some(p) = t.partitions.get_view(partition.to_u64()) else { return .None }
     p.leader
@@ -367,7 +620,7 @@ priv fn group_by_topic<T: std.Clone, G>(topics: [str], items: [T], make: |move s
     out
 }
 
-fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
+fn Cluster.drop_connections_to_removed_brokers(mut c: Cluster) needs { Network } {
     let i: u64 = 0
     while i < c.conns.len_linear() {
         let known = c.conns.view_linear()[i].node
@@ -380,22 +633,39 @@ fn Client.drop_connections_to_removed_brokers(mut c: Client) needs { Network } {
     }
 }
 
-/// Takes the connection to `node` out of the pool, opening one if there is none.
-fn Client.take_connection(mut c: Client, node: kafka.protocol.NodeId) -> Link needs { Network } fails { ClientError } {
-    for i in 0..c.conns.len_linear() {
-        if c.conns.view_linear()[i].node == .Some(node) {
-            let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
-            return conn
+/// Takes the connection for `target` out of the pool, opening one if there is none.
+fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { Network } fails { ClientError } {
+    match target {
+        .Node(node) => {
+            for i in 0..c.conns.len_linear() {
+                if c.conns.view_linear()[i].node == .Some(node) {
+                    let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
+                    return conn
+                }
+            }
+            let .Some(addr) = c.brokers.get_view(node) else {
+                fail ClientError.Connection { error: .Resolve { host: "broker ${node.to_i32()}", reason: "the cluster metadata doesn't list it" } }
+            }
+            c.open(addr.host, addr.port, .Some(node))?
+        }
+        .Bootstrap(index) => {
+            let .Some(addr) = c.bootstrap.get_view(index) else {
+                fail ClientError.Config { error: ConfigError { reason: "no bootstrap server $index" } }
+            }
+            for i in 0..c.conns.len_linear() {
+                let l = c.conns.view_linear()[i]
+                if l.node.is_none() && l.host == addr.host && l.port == addr.port {
+                    let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
+                    return conn
+                }
+            }
+            c.open(addr.host, addr.port, .None)?
         }
     }
-    let .Some(addr) = c.brokers.get_view(node) else {
-        fail ClientError.Connection { error: .Resolve { host: "broker ${node.to_i32()}", reason: "the cluster metadata doesn't list it" } }
-    }
-    c.open(addr.host, addr.port, .Some(node))?
 }
 
 /// Opens a connection and runs the per-connection handshake: ApiVersions, then SASL if configured.
-fn Client.open(mut c: Client, host: str, port: u16, node: Option<kafka.protocol.NodeId>) -> Link needs { Network } fails { ClientError } {
+fn Cluster.open(mut c: Cluster, host: str, port: u16, node: Option<kafka.protocol.NodeId>) -> Link needs { Network } fails { ClientError } {
     let options = ConnectOptions {
         client_id: c.config.client_id.clone(),
         connect_timeout: c.config.connect_timeout,
@@ -417,7 +687,7 @@ fn required_apis(mut conn: Link) fails { ClientError } {
 }
 
 /// ApiVersions, which agrees on the version of every other API, then SASL if configured.
-fn Client.handshake(mut c: Client, mut conn: Link) needs { Network } fails { ClientError } {
+fn Cluster.handshake(mut c: Cluster, mut conn: Link) needs { Network } fails { ClientError } {
     let first = c.ask_versions(mut conn, kafka.protocol.first_api_versions())?
     // A broker that doesn't speak our newest ApiVersions says which versions it does.
     let versions = match first.retry_version() {
@@ -434,8 +704,8 @@ fn Client.handshake(mut c: Client, mut conn: Link) needs { Network } fails { Cli
     }
 }
 
-fn Client.ask_versions(mut c: Client, mut conn: Link, v: kafka.protocol.Version<kafka.protocol.ApiVersionsApi>) -> kafka.protocol.ApiVersionsResponse needs { Network } fails { ClientError } {
-    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_api_versions_request(h, "blood-kafka", "0.1.0") }? } catch {
+fn Cluster.ask_versions(mut c: Cluster, mut conn: Link, v: kafka.protocol.Version<kafka.protocol.ApiVersionsApi>) -> kafka.protocol.ApiVersionsResponse needs { Network } fails { ClientError } {
+    let reply = try { c.exchange_on(mut conn, v) { h => kafka.protocol.encode_api_versions_request(h, "blood-kafka", "0.1.0") }? } catch {
         ConnectionError.Closed => fail ClientError.Connection {
             error: .Protocol { reason: "${conn.host}:${conn.port} closed the connection during the first request; does the listener require SASL or TLS?" },
         }
@@ -446,13 +716,13 @@ fn Client.ask_versions(mut c: Client, mut conn: Link, v: kafka.protocol.Version<
     }
 }
 
-fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Network } fails { ClientError } {
+fn Cluster.authenticate(mut c: Cluster, mut conn: Link, sasl: Sasl) needs { Network } fails { ClientError } {
     let mechanism = match sasl {
         .Plain { .. } => "PLAIN"
         .Scram { mechanism, .. } => mechanism.name()
     }
     let v = version_on<kafka.protocol.SaslHandshakeApi>(conn, .None)?
-    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
+    let reply = try { c.exchange_on(mut conn, v) { h => kafka.protocol.encode_sasl_handshake_request(h, mechanism) }? } catch { e => fail conn_error(move e) }
     let hs = try { kafka.protocol.decode_sasl_handshake_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("sasl handshake response", move e)
     }
@@ -483,9 +753,9 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
 }
 
 /// One SaslAuthenticate round trip; the broker's reply bytes.
-fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
+fn Cluster.sasl_step(mut c: Cluster, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> needs { Network } fails { ClientError } {
     let v = version_on<kafka.protocol.SaslAuthenticateApi>(conn, .None)?
-    let reply = try { c.exchange_on(mut conn, v, duration_ms(c.config.request_timeout)) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
+    let reply = try { c.exchange_on(mut conn, v) { h => kafka.protocol.encode_sasl_authenticate_request(h, auth_bytes) }? } catch { e => fail conn_error(move e) }
     let r = try { kafka.protocol.decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("sasl authenticate response", move e)
     }
@@ -496,17 +766,17 @@ fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> 
 }
 
 /// A SaslAuthenticate round trip whose reply is text, as in SCRAM.
-fn Client.sasl_text(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> str needs { Network } fails { ClientError } {
+fn Cluster.sasl_text(mut c: Cluster, mut conn: Link, auth_bytes: [u8]) -> str needs { Network } fails { ClientError } {
     let reply = c.sasl_step(mut conn, auth_bytes)?
     try { std.text.from_utf8(reply)? } catch { std.Malformed { .. } => fail ClientError.Auth { reason: "the broker's SASL reply is not UTF-8" } }
 }
 
-/// How long to wait before retry number `attempt` (from 1): `retry_backoff`, doubled for each retry
-/// up to `retry_backoff_max`, then moved up or down by as much as a fifth at random so that clients
-/// don't retry in step. The same formula as the Java client (KIP-580).
-fn Client.retry_backoff_ns(mut c: Client, attempt: u32) -> u64 {
-    let cap = duration_ns(c.config.retry_backoff_max)
-    let first = duration_ns(c.config.retry_backoff)
+/// How long to wait before retry number `attempt` (from 1): `config.retry_backoff`, doubled for each
+/// retry up to `retry_backoff_max`, then moved up or down by as much as a fifth at random (from `rng`)
+/// so that clients don't retry in step. The same formula as the Java client (KIP-580).
+fn backoff_ns(config: ClientConfig, attempt: u32, mut rng: std.rand.Rng) -> u64 {
+    let cap = duration_ns(config.retry_backoff_max)
+    let first = duration_ns(config.retry_backoff)
     let base = if first > cap { cap } else { first }
     let term = base
     for _ in 1..attempt.to_u64() {
@@ -520,28 +790,16 @@ fn Client.retry_backoff_ns(mut c: Client, attempt: u32) -> u64 {
     if spread == 0 {
         return term
     }
-    let draw = c.rng.below(2 * spread + 1)
+    let draw = rng.below(2 * spread + 1)
     term - spread + draw
 }
 
-/// Sleeps the backoff before retry number `attempt` (from 1), but not past `deadline` (a `Clock.now`
-/// reading). Every retry in the client waits this way.
-fn Client.back_off(mut c: Client, attempt: u32, deadline: u64) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now >= deadline {
-        return
-    }
-    let wait = std.num.min(c.retry_backoff_ns(attempt), deadline - now)
-    std.sys.Clock.sleep(std.time.nanos(wait))
-}
-
-/// `back_off` without a deadline.
-fn Client.retry_wait(mut c: Client, attempt: u32) needs { std.sys.Clock } {
-    c.back_off(attempt, std.u64.MAX)
+fn Cluster.retry_backoff_ns(mut c: Cluster, attempt: u32) -> u64 {
+    backoff_ns(c.config, attempt, mut c.rng)
 }
 
 /// Records a broker address learned outside metadata (such as a group coordinator).
-priv fn remember_broker(mut c: Client, node: kafka.protocol.NodeId, host: str, port: u16) {
+fn Cluster.remember_broker(mut c: Cluster, node: kafka.protocol.NodeId, host: str, port: u16) {
     if !c.brokers.contains(node) {
         c.brokers.insert(node, BrokerAddress { host: host.clone(), port })
     }

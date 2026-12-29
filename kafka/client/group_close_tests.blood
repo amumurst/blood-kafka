@@ -5,51 +5,51 @@ namespace kafka
 test "memory: close commits accepted progress before leaving the group" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
-        let g = joined_consumer(mut c, "g")?
-        errdefer { let _ = g.close(mut c) }
-        let l = g.poll(mut c)?
-        let n = l.len()
-        let progress = g.accept(l.done())
-        let left = g.close(mut c)
-        assert n == 2 && progress == .Recorded
-        assert left.is_none()
-        assert MemoryControl.committed("g", "t", 0) == 2
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            let g = joined_consumer("g")?
+            errdefer { let _ = g.close() }
+            let l = g.poll()?
+            let n = l.len()
+            let progress = g.accept(l.done())
+            let left = g.close()
+            assert n == 2 && progress == .Recorded
+            assert left.is_none()
+            assert MemoryControl.committed("g", "t", 0) == 2
+        }
     }
 }
 
 test "memory: close without accepted progress commits nothing" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let _ = send_plain(mut c, [memory_record(0, "a")])?
-        let g = joined_consumer(mut c, "g")?
-        errdefer { let _ = g.close(mut c) }
-        let l = g.poll(mut c)?
-        let _ = g.retry(l.release())
-        let commits = MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key)
-        assert g.close(mut c).is_none()
-        assert MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key) == commits
-        assert MemoryControl.committed("g", "t", 0) == -1
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = joined_consumer("g")?
+            errdefer { let _ = g.close() }
+            let l = g.poll()?
+            let _ = g.retry(l.release())
+            let commits = MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key)
+            assert g.close().is_none()
+            assert MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key) == commits
+            assert MemoryControl.committed("g", "t", 0) == -1
+        }
     }
 }
 
 test "memory: a commit that fails during close is reported, and the member still leaves" {
     provide { std.sys.Clock.Test, Network.Memory } {
         MemoryControl.create_topic("t", 1)
-        let c = memory_client()?
-        defer c.close()
-        let _ = send_plain(mut c, [memory_record(0, "a")])?
-        let g = joined_consumer(mut c, "g")?
-        errdefer { let _ = g.close(mut c) }
-        let l = g.poll(mut c)?
-        let _ = g.accept(l.done())
-        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .GroupAuthorizationFailed)
-        let left = g.close(mut c)
-        assert left is .Some(ClientError.Broker { error: kafka.protocol.ErrorCode.GroupAuthorizationFailed, .. })
-        assert MemoryControl.requests(kafka.protocol.LEAVE_GROUP.key) == 1
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let g = joined_consumer("g")?
+            errdefer { let _ = g.close() }
+            let l = g.poll()?
+            let _ = g.accept(l.done())
+            MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .GroupAuthorizationFailed)
+            let left = g.close()
+            assert left is .Some(ClientError.Broker { error: kafka.protocol.ErrorCode.GroupAuthorizationFailed, .. })
+            assert MemoryControl.requests(kafka.protocol.LEAVE_GROUP.key) == 1
+        }
     }
 }

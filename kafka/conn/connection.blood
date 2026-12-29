@@ -51,7 +51,7 @@ pub fn trust_from_pem(pem: [u8]) -> tls.TrustStore fails { ConfigError } {
     roots
 }
 
-/// How `Connection.open` connects; `Client` fills it from its `ClientConfig`.
+/// How `Connection.open` connects; `Kafka.Live` fills it from its `ClientConfig`.
 pub struct ConnectOptions {
     /// `client.id`, sent in every request header.
     pub client_id: str

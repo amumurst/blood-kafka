@@ -28,9 +28,88 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Avro values with a Confluent-compatible schema registry: schemas derived from Blood types, schema evolution on
   read, the same bytes as Confluent's serializers (see below).
 - Admin: create, validate and delete topics.
+- The connection to a cluster is a service, `kafka.Kafka`, provided by a layer that owns the connections, so
+  no connection handle is passed around or left open (see "Connecting").
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
 Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
+
+## Connecting
+
+The connection to a cluster is a service, `kafka.Kafka`, and `kafka.Kafka.Live(config)` is the layer that
+provides it. The layer bootstraps, keeps the metadata cache and one connection per broker, and closes every
+connection when its `provide` block ends, on every path. Producers, consumers and admin calls say
+`needs { kafka.Kafka }` and take no connection argument:
+
+```blood
+@derive(std.Json)
+struct Order { id: i64, item: str }
+
+fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+        publish(Order { id: 1, item: "lamp" })?
+    }
+}
+
+/// Library code names the service, never a connection.
+fn publish(order: Order) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let sent = try p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str(std.json.encode(order))) }])
+    if sent is .Err(e) { fail e.cause }
+}
+```
+
+`Kafka.Live` connects when the `provide` is entered: a bootstrap list that doesn't parse, or one where no server
+answers, fails the `provide` with `ClientError`. It needs `kafka.Network` (`Network.Live` for TCP and TLS,
+`Network.Memory` for tests, see "Testing without a broker") and `std.sys.Clock`. Every deadline, heartbeat and
+backoff in the client is measured on the clock the layer was given, so code that uses the client needs only
+`kafka.Kafka`, not the clock. Producers, consumers and transactions are still values with state of their own
+(idempotence, group membership, the open transaction), and stay linear where that state has to be ended: a
+`GroupConsumer` must leave its group, a `TransactionalProducer` must abort what it left open.
+
+### Several clusters
+
+A `provide` of another `Kafka.Live` inside the first one talks to the other cluster for the length of its
+block, and the outer one again after it. That's how one program uses two clusters, here a mirror:
+
+```blood
+fn mirror(move source: kafka.ClientConfig, target: kafka.ClientConfig, running: || -> bool) needs { kafka.Network, std.sys.Clock } fails { kafka.ClientError } {
+    provide { kafka.Kafka.Live(source) } {
+        let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "mirror", topics: ["orders"] })?
+        defer g.close()
+        while running() {
+            let lease = g.poll()?
+            let copies: Vec<kafka.ProducerRecord> = []
+            for i in 0..lease.len() {
+                let r = lease.records[i]
+                copies.push(kafka.ProducerRecord { topic: r.topic.clone(), key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() })
+            }
+            let done = lease.done()
+            let sent = try { provide { kafka.Kafka.Live(target.clone()) } { copy_over(copies)? } }   // reconnects for each batch
+            match sent {
+                .Ok(_) => { let _ = g.commit(done)? }
+                .Err(_) => { let _ = g.retry(done) }   // not copied: its records come back
+            }
+        }
+    }
+}
+
+fn copy_over(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let sent = try p.send(records)
+    if sent is .Err(e) { fail e.cause }
+}
+```
+
+The limits, in Blood 0.0.19:
+- Only one cluster is in scope at a time. Each inner `provide` connects when entered and closes when left, so a
+  mirror that switches for every batch reconnects for every batch.
+- A producer, consumer or transaction belongs to the cluster it was first used with. Using one under another
+  cluster's `provide` is refused by that cluster at runtime (an unknown producer id or member id), as it was with
+  a client handle.
+- Two clusters in scope at once, by name, can't be written: a service can't be provided twice in one scope, and
+  service operations can't be generic, so there is no `Kafka<Source>` and `Kafka<Target>`. A cluster key on every
+  operation would do it, at the cost of an argument on every call; the mirror case didn't seem worth that.
 
 ## Configuration
 
@@ -41,12 +120,17 @@ instead of `-1`, `Isolation.ReadCommitted` instead of `1`, `GroupMembership.Stat
 optional string). SASL passwords are `std.Redacted<str>`, so showing a configuration never prints them.
 
 ```blood
-let c = Client.connect(ClientConfig { bootstrap: "h1:9092,h2:9092", client_id: "orders" })?
-// or, from KAFKA_BOOTSTRAP_SERVERS, KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_USERNAME, ...:
-let c = Client.connect(try { ClientConfig.from_env("KAFKA")? } catch { e => fail ClientError.Config { error: e } })?
+fn from_env() needs { kafka.Network, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { kafka.ClientError } {
+    // kafka.ClientConfig { bootstrap: "h1:9092,h2:9092", client_id: "orders" }, or from KAFKA_BOOTSTRAP_SERVERS,
+    // KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_USERNAME, ...:
+    let config = try { kafka.ClientConfig.from_env("KAFKA")? } catch { e => fail kafka.ClientError.Config { error: e } }
+    provide { kafka.Kafka.Live(config) } {
+        let _ = kafka.Kafka.broker_ids()
+    }
+}
 ```
 
-`connect` parses the bootstrap list, and a bad one fails with `ClientError.Config`. Settings that contradict each
+`Kafka.Live` parses the bootstrap list, and a bad one fails with `ClientError.Config`. Settings that contradict each
 other fail when the object is made, with a sentence saying why: a producer whose `ack_timeout` isn't shorter than
 the client's `request_timeout`, a group whose `heartbeat_interval` isn't shorter than its `session_timeout`, an
 empty `group_id`, `transactional_id` or static `instance_id`.
@@ -60,14 +144,16 @@ before it started instead of silently skipping it. Set `.Latest` for Java's beha
 the `SendError` hands back the ones it didn't write, so retrying them can't write anything twice:
 
 ```blood
-let p = Producer.new(c, ProducerConfig {})?    // idempotent by default
-let sent = try p.send(mut c, records)
-match move sent {
-    .Ok(metadata) => log_offsets(metadata)
-    .Err(e) => {
-        log_offsets(e.written)                 // one per record: where it landed, or .None
-        retry_later(e.unsent)                  // refused or never sent: safe to send again
-        decide(e.in_doubt)                     // a response was lost: resending may duplicate, dropping may lose
+fn produce(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?    // idempotent by default
+    let sent = try p.send(records)
+    match move sent {
+        .Ok(metadata) => log_offsets(metadata)
+        .Err(e) => {
+            let _ = e.written                          // one per record: where it landed, or .None
+            retry_later(e.unsent)                      // refused or never sent: safe to send again
+            let _ = e.in_doubt                         // a response was lost: resending may duplicate, dropping may lose
+        }
     }
 }
 ```
@@ -105,22 +191,24 @@ from read_committed consumers.
 consumer's buffer without copying, and the compiler checks how you use it:
 
 ```blood
-let g = GroupConsumer.new(GroupConfig { group_id: "orders", topics: ["orders"] })?
-defer g.close(mut c)                        // linear too: commits accepted progress and leaves, or it won't compile
-loop {
-    let lease = g.poll(mut c)?
-    if lease.rebalance is .Some(r) { log_assignment(r.assigned) }   // rebalances are values, not callbacks
-    let failed_at = for i in 0..lease.len() {
-        if (try handle(lease.records[i])).is_err() { break Option<u64>.Some(i) }
-    } else { .None }
-    let done = match failed_at {
-        .None => lease.done()
-        .Some(0) => lease.release()                // nothing processed: all of it comes back
-        .Some(i) => lease.done_through(i - 1)      // commit what worked; the rest comes back
-    }
-    match g.commit(mut c, done)? {
-        .Committed => {}
-        .Stale | .Rebalancing => {}                // refused: someone else owns these records now
+fn consume(running: || -> bool) needs { kafka.Kafka } fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders", topics: ["orders"] })?
+    defer g.close()                               // linear too: commits accepted progress and leaves, or it won't compile
+    while running() {
+        let lease = g.poll()?
+        if lease.rebalance is .Some(r) { log_assignment(r.assigned) }   // rebalances are values, not callbacks
+        let failed_at = for i in 0..lease.len() {
+            if (try handle(lease.records[i])).is_err() { break Option<u64>.Some(i) }
+        } else { .None }
+        let done = match failed_at {
+            .None => lease.done()
+            .Some(0) => lease.release()                // nothing processed: all of it comes back
+            .Some(i) => lease.done_through(i - 1)      // commit what worked; the rest comes back
+        }
+        match g.commit(done)? {
+            .Committed => {}
+            .Stale | .Rebalancing => {}                // refused: someone else owns these records now
+        }
     }
 }
 ```
@@ -136,9 +224,9 @@ loop {
 Other things to know:
 - **Batching commits:** `accept` records progress without committing. Commit it later with `commit_accepted`;
   `close` also commits whatever was accepted and not yet committed before it leaves the group, so `defer
-  g.close(mut c)` doesn't lose finished work.
+  g.close()` doesn't lose finished work.
   `retry` hands progress back as undone, and its records are fetched again. For transactions, see below.
-- **Long-running batches:** call `lease.keep_alive(mut c)` to heartbeat while processing. It returns `.Rebalancing`
+- **Long-running batches:** call `lease.keep_alive()` to heartbeat while processing. It returns `.Rebalancing`
   once the group starts moving: finish up and commit before `rebalance_timeout`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
   client.
@@ -152,14 +240,17 @@ format: set up a `Writer<K, V>` once, build records with it, and decode what a c
 @derive(std.Json)
 struct Order { id: i64, item: str }
 
-let orders: kafka.Topic<str, kafka.format.Json<Order>> = kafka.Topic { name: "orders" }
-let w = orders.writer()                                   // plain formats: nothing to set up
-let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-let _ = p.send(mut c, [
-    w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
-    w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
-    w.tombstone("o-3")?,                                  // a key and no value: deletes o-3 on a compacted topic
-])?
+fn typed() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+    let orders: kafka.Topic<str, kafka.format.Json<Order>> = kafka.Topic { name: "orders" }
+    let w = orders.writer()                                   // plain formats: nothing to set up
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let records: Vec<kafka.ProducerRecord> = [
+        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
+        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
+        w.tombstone("o-3")?,                                  // a key and no value: deletes o-3 on a compacted topic
+    ]
+    let _ = p.send(records)?
+}
 ```
 
 A writer only takes a `K` and a `V`, so writing an order to the payments topic is a compile error, and what it builds
@@ -180,12 +271,16 @@ schema formats `ShortFrame`, `NotFramed`, `Unregistered`, `Refused`, `Schema`; `
 marked done:
 
 ```blood
-let dead: Vec<kafka.ProducerRecord> = []
-for i in 0..lease.len() {
-    match orders.decode(lease.records[i]) {
-        .Ok(r) => handle(r.key, r.value)                        // Option<str>, Option<kafka.format.Json<Order>>
-        .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // error.topic/partition/offset/part/reason
+/// Handles the orders in `lease`; returns the records that aren't orders, addressed to a dead-letter topic.
+fn sort_out(orders: kafka.Topic<str, kafka.format.Json<Order>>, lease: kafka.Lease) -> Vec<kafka.ProducerRecord> {
+    let dead: Vec<kafka.ProducerRecord> = []
+    for i in 0..lease.len() {
+        match orders.decode(lease.records[i]) {
+            .Ok(r) => handle(r.key, r.value)                        // Option<str>, Option<kafka.format.Json<Order>>
+            .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // error.topic/partition/offset/part/reason
+        }
     }
+    dead
 }
 ```
 
@@ -208,19 +303,49 @@ struct Order {
     status: Option<Status>            // ["null", ...] with default null
 }
 
-let orders: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "orders" }
-let w = kafka.avro.writer(orders)?                // needs { Registry }: registers "orders-value"
-let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-let _ = p.send(mut c, [w.record("o-1", kafka.avro.Avro { value: Order { id: 1, item: "lamp", status: .None } })?])?
+fn produce() needs { kafka.Kafka, kafka.avro.Registry } fails { kafka.ClientError, kafka.SendError, kafka.avro.RegistryError, kafka.format.Error } {
+    let orders: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "orders" }
+    let w = kafka.avro.writer(orders)?                // registers "orders-value"
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let _ = p.send([w.record("o-1", kafka.avro.Avro { value: Order { id: 1, item: "lamp", status: .None } })?])?
+}
 
-let dead: Vec<kafka.ProducerRecord> = []
-for i in 0..lease.len() {
-    match kafka.avro.decode(orders, lease.records[i])? {   // needs { Registry }
-        .Ok(r) => if r.value is .Some(o) { handle(o.value) }  // o: kafka.avro.Avro<Order>
-        .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+fn consume() needs { kafka.Kafka, kafka.avro.Registry } fails { kafka.ClientError, kafka.SendError, kafka.avro.RegistryError } {
+    let orders: kafka.Topic<str, kafka.avro.Avro<Order>> = kafka.Topic { name: "orders" }
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "shop", topics: ["orders"] })?
+    defer g.close()
+    let lease = g.poll()?
+    let decoded = try sort_out(orders, lease)                 // no `?` while the lease is out
+    let dead = match move decoded {
+        .Ok(d) => d
+        .Err(e) => {
+            let _ = g.retry(lease.release())                  // the registry is down: try them again later
+            fail e
+        }
+    }
+    let parked = try p.send(dead)
+    match parked {
+        .Ok(_) => { let _ = g.commit(lease.done())? }
+        .Err(_) => { let _ = g.retry(lease.release()) }
     }
 }
+
+/// Handles the orders in `lease`; returns the records that aren't orders, addressed to the dead-letter topic.
+fn sort_out(orders: kafka.Topic<str, kafka.avro.Avro<Order>>, lease: kafka.Lease) -> Vec<kafka.ProducerRecord> needs { kafka.avro.Registry } fails { kafka.avro.RegistryError } {
+    let dead: Vec<kafka.ProducerRecord> = []
+    for i in 0..lease.len() {
+        match kafka.avro.decode(orders, lease.records[i])? {
+            .Ok(r) => if r.value is .Some(o) { handle(o.value) }  // o: kafka.avro.Avro<Order>
+            .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))
+        }
+    }
+    dead
+}
 ```
+
+Wiring both services is one `provide`: `provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(config),
+http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.avro.Registry.Live(url) } { consume()? }`.
 
 It's the same `kafka.Topic`, `kafka.Writer`, `TypedRecord` and `Undecodable` as with plain formats. Only setting up
 the writer and decoding are spelled `kafka.avro.writer(topic)` and `kafka.avro.decode(topic, record)`, because they
@@ -625,14 +750,14 @@ A transaction is a linear `Txn` token. `send` and `send_offsets` require it, and
 it back. The usual form is the scope, which commits when the body returns and aborts when it fails:
 
 ```blood
-let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "orders-enricher" })?
-defer p.close(mut c)
-let lease = g.poll(mut c)?
+let p = TransactionalProducer.init(TxnConfig { transactional_id: "orders-enricher" })?
+defer p.close()
+let lease = g.poll()?
 let enriched = enrich(lease.records.view_of())
 let done = lease.done()                         // linear: no `?` until it's handed back
-let r = try p.transaction(mut c) { p, c, t =>
-    let _ = p.send(mut c, t, enriched)?
-    p.send_progress(mut c, t, g, done)?         // the consumer's offsets, committed atomically with the records
+let r = try p.transaction { p, t =>
+    let _ = p.send(t, enriched)?
+    p.send_progress(t, g, done)?                // the consumer's offsets, committed atomically with the records
 }
 let _ = if r.is_ok() { g.accept(done) } else { g.retry(done) }   // aborted: the input comes back
 ```
@@ -658,13 +783,13 @@ producer just isn't there any more:
 
 ```blood
 loop (p: TransactionalProducer = producer) {
-    let t = match move p.open(mut c) {
+    let t = match move p.open() {
         .Open { txn } => txn
         .NotOpened { producer, error } => { report(error); continue(producer) }
         .Fenced { error } => break                     // no producer to misuse
     }
-    let sent = try t.send(mut c, records)
-    match move (if sent.is_ok() { t.commit(mut c) } else { t.abort(mut c) }) {
+    let sent = try t.send(records)
+    match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
         .Committed { producer } | .Aborted { producer, .. } | .Unfinished { producer, .. } => continue(producer)
         .Fenced { .. } => break
     }
@@ -672,7 +797,7 @@ loop (p: TransactionalProducer = producer) {
 ```
 
 Why both exist:
-- **Token API.** The producer stays a local guarded by `defer p.close(mut c)`, so `?` works around transactions.
+- **Token API.** The producer stays a local guarded by `defer p.close()`, so `?` works around transactions.
   Fencing is a runtime refusal. Use it when transactions are one part of a larger program.
 - **Owned API.** Fencing is a type-level fact, and every way a transaction ends must be matched. The cost: while a
   transaction is open the producer lives inside it, so `defer` can't guard it, and every fallible step in between
@@ -717,10 +842,11 @@ The types make it impossible to send a version the broker didn't agree to:
   checked against the offered range. A `Version<FetchApi>` can't be handed to the Produce encoder.
 - Encoders take a `Header<A>`, and decoders take the `Version<A>` the request went out in. The client hands the
   header to the encoder through a closure, so library code never picks a version itself. Inside the package
-  every request goes through one private `call`:
+  every request goes through one private `call`, which asks the `Kafka` layer for the versions agreed with that
+  broker, encodes, and hands the frame back to the layer to send:
 
   ```blood
-  let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+  let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
   let resp = kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)?
   ```
 - A connection's `Versions` is empty until the handshake has filled it, so before that nothing but ApiVersions
@@ -790,32 +916,54 @@ On older brokers, some features are missing:
 Fields that hold a guarantee are `priv`: other packages can read them but can't write or borrow them mutably.
 So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactional records with acks=0),
 `g.consumer.seek(..)` on a `GroupConsumer` (around the group's lease and offset bookkeeping), or changing a
-`Producer`'s delivery, a `Consumer`'s positions or a `Client`'s configuration doesn't compile
-(`sealed_field_write`). `tools/compile-fail/check.sh` checks that each of these is refused, and CI runs it.
+`Producer`'s delivery or a `Consumer`'s positions doesn't compile (`sealed_field_write`). The `Kafka` service's
+raw operations (sending a frame, forgetting the controller) are private operations of the service, which only
+`kafka` itself can call, and the cluster state behind `Kafka.Live` is a private type. `tools/compile-fail/check.sh` checks that each of these is refused, and CI runs it.
 
 ## Testing without a broker
 
-The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
-provides it next to the host services: `provide { std.sys.Host, Network.Live } { ... }`. Tests can provide
-`Network.Memory` instead, an in-process broker (one node unless a test adds more). With it and the std test clock, client code runs
-without sockets or containers, deterministically. `Network.Memory` needs only the clock: a `Link` holds no
-socket, just an id the layer that opened it knows its connection by, so the memory layer never handles a live
-connection. Randomness comes through `Network.entropy` too (SCRAM nonces, the jitter of retry backoffs), so
-client code needs at most `{ Network, std.sys.Clock }`:
+`Kafka.Live` reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application
+provides it next to the host services: `provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(config) }`.
+Tests provide `Network.Memory` instead, an in-process broker (one node unless a test adds more), under the same
+`Kafka.Live`, pointed at `kafka.memory_bootstrap()`. With it and the std test clock, code that needs
+`kafka.Kafka` runs without sockets or containers, deterministically. `Network.Memory` needs only the clock: a
+`Link` holds no socket, just an id the layer that opened it knows its connection by, so the memory layer never
+handles a live connection. Randomness comes through `Network.entropy` too (SCRAM nonces, the jitter of retry
+backoffs):
 
 ```blood
+test "an order is published" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        publish(Order { id: 1, item: "lamp" })?                           // from "Connecting"
+        assert kafka.MemoryControl.end_offset("orders", 0) == 1
+    }
+}
+
 test "a rebalance during a lease is seen, and the commit still lands" {
-    provide { std.sys.Clock.Test, Network.Memory } {
-        MemoryControl.create_topic("t", 3)
-        let c = memory_client()?
-        // ... join, produce, poll a lease ...
-        MemoryControl.add_member("g", "zz-ghost", ["t"])          // another member joins mid-batch
-        std.sys.Clock.Test.advance(std.time.millis(3_001))        // a heartbeat is due
-        assert (try lease.keep_alive(mut c)) is .Ok(Membership.Rebalancing)
-        ...
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("t", 3)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+            let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "g", topics: ["t"] })?
+            defer g.close()
+            let first = g.poll()?                                         // joins
+            let _ = g.accept(first.release())
+            copy_over([kafka.ProducerRecord { topic: "t", partition: .Some(0), value: .Some(std.bytes.of_str("a")) }])?
+            let lease = g.poll()?
+            kafka.MemoryControl.add_member("g", "zz-ghost", ["t"])        // another member joins mid-batch
+            std.sys.Clock.Test.advance(std.time.millis(3_001))           // a heartbeat is due
+            let seen = try lease.keep_alive()
+            let committed = g.commit(lease.done())?
+            assert seen is .Ok(kafka.Membership.Rebalancing)
+            assert committed == .Committed
+            assert kafka.MemoryControl.committed("g", "t", 0) == 1
+        }
     }
 }
 ```
+
+`Kafka.Live` connects when its `provide` is entered, so a test that scripts the broker first (offering other
+versions, adding nodes) nests it inside the `provide` of `Network.Memory`, as the second test does.
 
 `MemoryControl` scripts what's hard to provoke on a real cluster:
 - `drop_next(api)` drops the connection on the next request for that API, before it is applied.
@@ -859,8 +1007,8 @@ Validating checks the same without creating anything. Deleting drops the records
 offsets, and metadata no longer lists the topic. See `kafka/client/admin_tests.blood`.
 
 The transaction scenarios in `kafka/client/txn_it_tests.blood`, and the producer, consumer and group scenarios in
-`kafka/client/client_it_tests.blood`, are functions of a `Client`, run twice: against
-the memory broker in the unit run, and against a real broker under `--tag broker`. That keeps the memory broker
+`kafka/client/client_it_tests.blood`, are functions that need `Kafka`, run twice: under a `Kafka.Live` over
+the memory broker in the unit run, and over a real broker under `--tag broker`. That keeps the memory broker
 honest. They use `check(ok, what)` rather than `assert`, because a failing `assert` outside a test block skips
 the `defer` that closes the producer.
 
@@ -872,7 +1020,7 @@ the `defer` that closes the producer.
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages in every supported version, version negotiation (`Version<A>`, `Versions`), error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
-| `kafka/client/` | `Client` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>` |
+| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>` |
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |

@@ -50,14 +50,10 @@ test "config: from_env names the variable that is missing or wrong" {
 
 test "config: a bad bootstrap list fails connect with a configuration error" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let r = try Client.connect(ClientConfig { bootstrap: "memory" })
-        let reason = match move r {
-            .Ok(c) => {
-                c.close()
-                ""
-            }
+        let r = connect_with(ClientConfig { bootstrap: "memory" })
+        let reason = match r {
             .Err(ClientError.Config { error }) => error.reason.clone()
-            .Err(_) => ""
+            .Ok(_) | .Err(_) => ""
         }
         assert reason == "Bootstrap server `memory` is not host:port."
     }
@@ -65,20 +61,20 @@ test "config: a bad bootstrap list fails connect with a configuration error" {
 
 test "config: a producer whose ack timeout isn't shorter than the request timeout is refused" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        let r = try Producer.new(c, ProducerConfig { ack_timeout: std.time.seconds(30) })
-        assert config_reason(r).starts_with("The producer's ack_timeout (30000 ms) must be shorter than the client's request_timeout (30000 ms)")
-        let txn = try TransactionalProducer.init(mut c, TxnConfig { transactional_id: " " })
-        let reason = match move txn {
-            .Ok(p) => {
-                let _ = p.close(mut c)
-                ""
+        provide { Kafka.Live(memory_config()) } {
+            let r = try Producer.new(ProducerConfig { ack_timeout: std.time.seconds(30) })
+            assert config_reason(r).starts_with("The producer's ack_timeout (30000 ms) must be shorter than the client's request_timeout (30000 ms)")
+            let txn = try TransactionalProducer.init(TxnConfig { transactional_id: " " })
+            let reason = match move txn {
+                .Ok(p) => {
+                    let _ = p.close()
+                    ""
+                }
+                .Err(ClientError.Config { error }) => error.reason.clone()
+                .Err(_) => ""
             }
-            .Err(ClientError.Config { error }) => error.reason.clone()
-            .Err(_) => ""
+            assert reason == "TxnConfig.transactional_id must not be empty."
         }
-        assert reason == "TxnConfig.transactional_id must not be empty."
     }
 }
 

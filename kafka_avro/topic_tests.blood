@@ -125,41 +125,41 @@ test "decode: unframed bytes, an unknown schema id and a wrong type are undecoda
 test "end to end: a producer on the old schema, a group consumer on the new one, through the memory broker" {
     provide { std.sys.Clock.Test, kafka.Network.Memory, Registry.Memory } {
         kafka.MemoryControl.create_topic("orders", 1)
-        let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap(), client_id: "avro-test" })?
-        defer c.close()
-        let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: "orders" }
-        let w1 = writer(old)?
-        let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
-        let w2 = writer(orders)?
-        let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-        let _ = p.send(mut c, [
-            w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
-            w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Placed) } })?,
-            w2.tombstone("o-1")?,
-        ])?
-        let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "shop", topics: [orders.name.clone()] })?
-        defer g.close(mut c)
-        let l = g.poll(mut c)?
-        let seen: Vec<str> = []
-        let decoded = try {
-            for i in 0..l.len() {
-                match decode(orders, l.records[i])? {
-                    .Ok(r) => {
-                        let key = r.key ?? "-"
-                        match r.value {
-                            .Some(o) => seen.push("$key=${o.value.item}/${o.value.status != .None}")
-                            .None => seen.push("$key=<tombstone>")
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap(), client_id: "avro-test" }) } {
+            let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: "orders" }
+            let w1 = writer(old)?
+            let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "orders" }
+            let w2 = writer(orders)?
+            let p = kafka.Producer.new(kafka.ProducerConfig {})?
+            let _ = p.send([
+                w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
+                w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Placed) } })?,
+                w2.tombstone("o-1")?,
+            ])?
+            let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "shop", topics: [orders.name.clone()] })?
+            defer g.close()
+            let l = g.poll()?
+            let seen: Vec<str> = []
+            let decoded = try {
+                for i in 0..l.len() {
+                    match decode(orders, l.records[i])? {
+                        .Ok(r) => {
+                            let key = r.key ?? "-"
+                            match r.value {
+                                .Some(o) => seen.push("$key=${o.value.item}/${o.value.status != .None}")
+                                .None => seen.push("$key=<tombstone>")
+                            }
                         }
+                        .Err(bad) => seen.push(bad.show())
                     }
-                    .Err(bad) => seen.push(bad.show())
                 }
             }
+            let committed = if decoded.is_ok() { g.commit(l.done())? } else { g.retry(l.done()); kafka.Commit.Stale }
+            decoded?
+            let want: Vec<str> = ["o-1=lamp/false", "o-2=desk/true", "o-1=<tombstone>"]
+            assert seen == want
+            assert committed == .Committed
         }
-        let committed = if decoded.is_ok() { g.commit(mut c, l.done())? } else { g.retry(l.done()); kafka.Commit.Stale }
-        decoded?
-        let want: Vec<str> = ["o-1=lamp/false", "o-2=desk/true", "o-1=<tombstone>"]
-        assert seen == want
-        assert committed == .Committed
     }
 }
 

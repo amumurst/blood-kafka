@@ -99,14 +99,14 @@ pub linear struct TransactionalProducer {
 /// Registers `transactional_id` with its coordinator and gets the producer id and epoch. This fences
 /// any older producer with the same id and aborts a transaction it left open. Fails at once for an
 /// empty `transactional_id`, or an `ack_timeout` not shorter than the client's `request_timeout`.
-pub fn TransactionalProducer.init(mut c: Client, move config: TxnConfig) -> TransactionalProducer needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.init(move config: TxnConfig) -> TransactionalProducer needs { Kafka } fails { ClientError } {
     require_id(config.transactional_id, "TxnConfig.transactional_id")?
-    check_ack_timeout(c, config.ack_timeout)?
+    check_ack_timeout(config.ack_timeout)?
     let TxnConfig { transactional_id, transaction_timeout, compression, ack_timeout, delivery_timeout, max_block } = config
     let producer = ProducerConfig { delivery: .Idempotent, compression, ack_timeout, delivery_timeout, max_block }
     let p = TransactionalProducer { config: producer, transactional_id, transaction_timeout }
     errdefer p.discard()
-    p.init_producer_id(mut c)?
+    p.init_producer_id()?
     p
 }
 
@@ -131,13 +131,13 @@ pub fn TransactionalProducer.transactional_id(p: TransactionalProducer) -> str {
 
 /// Starts a transaction. If the previous one failed, aborts it first. Fails if the producer was fenced
 /// or a transaction is already open.
-pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) -> Txn needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.begin(mut p: TransactionalProducer) -> Txn needs { Kafka } fails { ClientError } {
     p.check_not_fenced()?
     if p.state == .InTransaction {
         fail txn_config_error("a transaction is already open: commit or abort its Txn first")
     }
     if p.state == .MustAbort {
-        p.abort_failed(mut c)?
+        p.abort_failed()?
     }
     p.state = .InTransaction
     p.started = false
@@ -147,9 +147,9 @@ pub fn TransactionalProducer.begin(mut p: TransactionalProducer, mut c: Client) 
 }
 
 /// Writes `records` as part of the transaction. read_committed consumers see them after `commit`.
-pub fn TransactionalProducer.send(mut p: TransactionalProducer, mut c: Client, t: Txn, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.send(mut p: TransactionalProducer, t: Txn, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Kafka } fails { ClientError } {
     p.check_txn(t)?
-    let r = try p.send_in_transaction(mut c, records)
+    let r = try p.send_in_transaction(records)
     match move r {
         .Ok(metadata) => metadata
         .Err(e) => {
@@ -162,9 +162,9 @@ pub fn TransactionalProducer.send(mut p: TransactionalProducer, mut c: Client, t
 /// Commits a consumer group's offsets as part of the transaction, so that consuming, producing and
 /// committing happen exactly once together. `generation_id` and `member_id` come from the group member
 /// that consumed the records (-1 and "" for none).
-pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, t: Txn, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Kafka } fails { ClientError } {
     p.check_txn(t)?
-    let r = try p.commit_offsets(mut c, group_id, generation_id, member_id, offsets)
+    let r = try p.commit_offsets(group_id, generation_id, member_id, offsets)
     if r is .Err(e) {
         p.failed(e)
         fail e
@@ -172,55 +172,55 @@ pub fn TransactionalProducer.send_offsets(mut p: TransactionalProducer, mut c: C
 }
 
 /// `send_offsets` with a group consumer's accepted (processed) offsets, generation and member id.
-pub fn TransactionalProducer.send_group_offsets(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer) needs { Network, std.sys.Clock } fails { ClientError } {
-    p.send_offsets(mut c, t, g.group.group_id, g.generation_id(), g.member_id(), g.processed())?
+pub fn TransactionalProducer.send_group_offsets(mut p: TransactionalProducer, t: Txn, g: GroupConsumer) needs { Kafka } fails { ClientError } {
+    p.send_offsets(t, g.group.group_id, g.generation_id(), g.member_id(), g.processed())?
 }
 
 /// `send_group_offsets` including `done`, a lease's progress not yet handed back. Keep `done` until the
 /// transaction ends: `accept` it after the commit, `retry` it after an abort so its records come back.
-pub fn TransactionalProducer.send_progress(mut p: TransactionalProducer, mut c: Client, t: Txn, g: GroupConsumer, done: Processed) needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.send_progress(mut p: TransactionalProducer, t: Txn, g: GroupConsumer, done: Processed) needs { Kafka } fails { ClientError } {
     let .Some(offsets) = g.offsets_with(done) else {
         fail txn_config_error("the progress belongs to a lease a later poll superseded")
     }
-    p.send_offsets(mut c, t, g.group.group_id, g.generation_id(), g.member_id(), offsets)?
+    p.send_offsets(t, g.group.group_id, g.generation_id(), g.member_id(), offsets)?
 }
 
 /// Commits the transaction: its records and offsets become visible to read_committed consumers. If this
 /// fails the transaction counts as failed, and the next `begin` aborts whatever is left of it.
-pub fn TransactionalProducer.commit(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.commit(mut p: TransactionalProducer, move t: Txn) needs { Kafka } fails { ClientError } {
     let owned = p.owns(t)
     p.forget(t)
     if !owned {
         fail txn_config_error("this Txn belongs to another transaction or producer")
     }
-    p.commit_txn(mut c)?
+    p.commit_txn()?
 }
 
 /// Aborts the transaction: read_committed consumers never see its records, and its offsets are dropped.
 /// If the abort itself fails, the next `begin` tries again.
-pub fn TransactionalProducer.abort(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } fails { ClientError } {
+pub fn TransactionalProducer.abort(mut p: TransactionalProducer, move t: Txn) needs { Kafka } fails { ClientError } {
     let owned = p.owns(t)
     p.forget(t)
     if !owned {
         fail txn_config_error("this Txn belongs to another transaction or producer")
     }
-    p.abort_txn(mut c)?
+    p.abort_txn()?
 }
 
 /// Runs `body` in a transaction: commits when it returns, aborts when it (or the commit) fails, and
 /// passes the failure on.
-pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, mut c: Client, body: (mut TransactionalProducer, mut Client, view Txn) -> () fails E) needs { Network, std.sys.Clock } fails { ClientError, E } {
-    let t = p.begin(mut c)?
-    errdefer p.abort_quietly(mut c, t)
-    body(mut p, mut c, t)?
-    p.commit_txn(mut c)?
+pub fn TransactionalProducer.transaction(mut p: TransactionalProducer, body: (mut TransactionalProducer, view Txn) -> () fails E) needs { Kafka } fails { ClientError, E } {
+    let t = p.begin()?
+    errdefer p.abort_quietly(t)
+    body(mut p, t)?
+    p.commit_txn()?
     p.forget(t)
 }
 
 /// Aborts a failed or open transaction, best effort, and releases the producer. Returns the error if
 /// that abort failed; the coordinator then aborts the transaction after `transaction_timeout`.
-pub fn TransactionalProducer.close(move p: TransactionalProducer, mut c: Client) -> Option<ClientError> needs { Network, std.sys.Clock } {
-    let aborted: Option<ClientError> = if p.state == .MustAbort || p.state == .InTransaction { (try p.abort_failed(mut c)).err() } else { .None }
+pub fn TransactionalProducer.close(move p: TransactionalProducer) -> Option<ClientError> needs { Kafka } {
+    let aborted: Option<ClientError> = if p.state == .MustAbort || p.state == .InTransaction { (try p.abort_failed()).err() } else { .None }
     p.discard()
     aborted
 }
@@ -240,10 +240,10 @@ fn TransactionalProducer.forget(mut p: TransactionalProducer, move t: Txn) {
 
 /// The `errdefer` of `transaction`: aborts without failing. If the abort doesn't get through, the
 /// producer stays `MustAbort` and the next `begin` aborts.
-fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, mut c: Client, move t: Txn) needs { Network, std.sys.Clock } {
+fn TransactionalProducer.abort_quietly(mut p: TransactionalProducer, move t: Txn) needs { Kafka } {
     p.forget(t)
     if p.state == .InTransaction || p.state == .MustAbort {
-        try { p.abort_txn(mut c)? } catch { e => p.failed(e) }
+        try { p.abort_txn()? } catch { e => p.failed(e) }
     }
 }
 
@@ -284,14 +284,14 @@ fn TransactionalProducer.check_txn(p: TransactionalProducer, t: Txn) fails { Cli
 
 /// InitProducerId for the transactional id. With a current id and epoch it bumps the epoch,
 /// which also aborts the open transaction and lets sequences start over.
-fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let tid: Option<str> = .Some(p.transactional_id.clone())
         let timeout = wire_ms(p.transaction_timeout)
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
-        let got = p.request(mut c) { h => kafka.protocol.encode_init_producer_id_request(h, tid, timeout, id, epoch) }?
+        let got = p.request { h => kafka.protocol.encode_init_producer_id_request(h, tid, timeout, id, epoch) }?
         let r = match move got {
             .Some(reply) => try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                 e => fail decode_error("init producer id response", move e)
@@ -303,7 +303,7 @@ fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: C
             p.sequences = Map.new()
             return
         }
-        p.check(mut c, error, attempt, "init producer id")?
+        p.check(error, attempt, "init producer id")?
         attempt += 1
     }
 }
@@ -317,12 +317,12 @@ fn TransactionalProducer.failed(mut p: TransactionalProducer, e: ClientError) {
     }
 }
 
-fn TransactionalProducer.commit_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.commit_txn(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
     if p.state == .MustAbort {
         fail txn_config_error("the transaction failed and must be aborted")
     }
     if p.started {
-        let r = try p.end_txn(mut c, true)
+        let r = try p.end_txn(true)
         if r is .Err(e) {
             p.failed(e)
             fail e
@@ -331,13 +331,13 @@ fn TransactionalProducer.commit_txn(mut p: TransactionalProducer, mut c: Client)
     p.state = .Ready
 }
 
-fn TransactionalProducer.abort_txn(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.abort_txn(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
     if p.state == .MustAbort {
-        p.abort_failed(mut c)?
+        p.abort_failed()?
         return
     }
     if p.started {
-        let r = try p.end_txn(mut c, false)
+        let r = try p.end_txn(false)
         if r is .Err(e) {
             p.failed(e)
             fail e
@@ -348,8 +348,8 @@ fn TransactionalProducer.abort_txn(mut p: TransactionalProducer, mut c: Client) 
 
 /// Aborts a transaction that failed. InitProducerId with the current epoch aborts the open
 /// transaction itself, and also works when the failure left the coordinator unsure about it.
-fn TransactionalProducer.abort_failed(mut p: TransactionalProducer, mut c: Client) needs { Network, std.sys.Clock } fails { ClientError } {
-    let r = try p.init_producer_id(mut c)
+fn TransactionalProducer.abort_failed(mut p: TransactionalProducer) needs { Kafka } fails { ClientError } {
+    let r = try p.init_producer_id()
     if r is .Err(e) {
         p.failed(e)
         if !(p.state is .Fenced { .. }) {
@@ -360,16 +360,16 @@ fn TransactionalProducer.abort_failed(mut p: TransactionalProducer, mut c: Clien
     p.state = .Ready
 }
 
-fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Kafka } fails { ClientError } {
     let topics: Vec<str> = []
     for r in records {
         if !topics.contains(r.topic) {
             topics.push(r.topic.clone())
         }
     }
-    c.await_topics(topics, instant_after(std.sys.Clock.now(), p.config.max_block))?
+    await_topics(topics, instant_after(Kafka.now(), p.config.max_block))?
     // Choose partitions now: they must be added to the transaction before anything is written.
-    let batches = c.partition_records(records, std.sys.Clock.now())?
+    let batches = partition_records(records, Kafka.now())?
     let pinned: Vec<ProducerRecord> = []
     let partition_of: Vec<i32> = Vec.filled(records.len(), -1)
     let added_topics: Vec<str> = []
@@ -387,7 +387,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     }
     if !added_topics.is_empty() {
         let added = group_by_topic(added_topics, added_partitions) { move topic, move partitions => kafka.protocol.TxnTopic { topic, partitions } }
-        p.add_partitions(mut c, added)?
+        p.add_partitions(added)?
     }
     for i in 0..records.len() {
         let r = records[i].clone()
@@ -396,7 +396,7 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     }
     // A failure fails the transaction, and the abort that follows bumps the epoch, which starts the
     // sequences over and hides whatever part of the send was written from read_committed consumers.
-    let done = c.produce_as(p.config.request(), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))
+    let done = produce_as(p.config.request(), pinned, p.identity, mut p.sequences, .Some(p.transactional_id.clone()))
     let Produced { metadata, cause, .. } = done
     match move cause {
         .Some(e) => fail e
@@ -404,13 +404,13 @@ fn TransactionalProducer.send_in_transaction(mut p: TransactionalProducer, mut c
     }
 }
 
-fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Client, topics: [kafka.protocol.TxnTopic]) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, topics: [kafka.protocol.TxnTopic]) needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
         let tid = p.transactional_id.clone()
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
-        let got = p.request(mut c) { h => kafka.protocol.encode_add_partitions_to_txn_request(h, tid, id, epoch, topics) }?
+        let got = p.request { h => kafka.protocol.encode_add_partitions_to_txn_request(h, tid, id, epoch, topics) }?
         let outcome: Option<kafka.protocol.ErrorCode> = match move got {
             .Some(reply) => {
                 let results = try { kafka.protocol.decode_add_partitions_to_txn_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
@@ -421,7 +421,7 @@ fn TransactionalProducer.add_partitions(mut p: TransactionalProducer, mut c: Cli
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { break }
-        p.check(mut c, error, attempt, "add partitions to transaction")?
+        p.check(error, attempt, "add partitions to transaction")?
         attempt += 1
     }
     p.started = true
@@ -446,7 +446,7 @@ fn first_error(results: [kafka.protocol.PartitionError]) -> Option<kafka.protoco
     fallback
 }
 
-fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Client, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, group_id: str, generation_id: i32, member_id: str, offsets: [PartitionOffset]) needs { Kafka } fails { ClientError } {
     if offsets.is_empty() {
         return
     }
@@ -456,7 +456,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
         let tid = p.transactional_id.clone()
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
-        let got = p.request(mut c) { h => kafka.protocol.encode_add_offsets_to_txn_request(h, tid, id, epoch, group_id) }?
+        let got = p.request { h => kafka.protocol.encode_add_offsets_to_txn_request(h, tid, id, epoch, group_id) }?
         let outcome: Option<kafka.protocol.ErrorCode> = match move got {
             .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                 e => fail decode_error("add offsets to txn response", move e)
@@ -464,7 +464,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { break }
-        p.check(mut c, error, attempt, "add offsets to transaction")?
+        p.check(error, attempt, "add offsets to transaction")?
         attempt += 1
     }
     p.started = true
@@ -476,7 +476,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
     loop {
         let group_coordinator = match known {
             .Some(node) => node
-            .None => c.find_coordinator(group_id)?
+            .None => find_coordinator(group_id)?
         }
         known = .Some(group_coordinator)
         let req = kafka.protocol.TxnOffsetCommitRequest {
@@ -488,7 +488,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
             member_id: member_id.clone(),
             topics: topics.clone(),
         }
-        let sent = try call(mut c, group_coordinator, default_options()) { h => kafka.protocol.encode_txn_offset_commit_request(h, req) }
+        let sent = try call(group_coordinator, default_options()) { h => kafka.protocol.encode_txn_offset_commit_request(h, req) }
         let outcome: Option<kafka.protocol.ErrorCode> = match move sent {
             .Ok(reply) => {
                 let results = try { kafka.protocol.decode_txn_offset_commit_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
@@ -507,22 +507,22 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
         if error.needs_coordinator_refresh() || error == .NetworkException {
             known = .None
         }
-        if !error.is_retriable() || tries >= c.config.retries {
+        if !error.is_retriable() || tries >= Kafka.settings().retries {
             fail ClientError.Broker { context: "commit offsets of $group_id in transaction", error, message: .None }
         }
         tries += 1
-        c.retry_wait(tries)
+        retry_wait(tries)
     }
 }
 
-fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, committed: bool) needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.end_txn(mut p: TransactionalProducer, committed: bool) needs { Kafka } fails { ClientError } {
     let what = if committed { "commit transaction" } else { "abort transaction" }
     let attempt: u32 = 0
     loop {
         let tid = p.transactional_id.clone()
         let id = identity_id(p.identity)
         let epoch = identity_epoch(p.identity)
-        let got = p.request(mut c) { h => kafka.protocol.encode_end_txn_request(h, tid, id, epoch, committed) }?
+        let got = p.request { h => kafka.protocol.encode_end_txn_request(h, tid, id, epoch, committed) }?
         let outcome: Option<kafka.protocol.ErrorCode> = match move got {
             .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
                 e => fail decode_error("end txn response", move e)
@@ -530,20 +530,20 @@ fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, co
             .None => .Some(.NetworkException)
         }
         let .Some(error) = outcome else { return }
-        p.check(mut c, error, attempt, what)?
+        p.check(error, attempt, what)?
         attempt += 1
     }
 }
 
 /// Sends to the transaction coordinator, finding it first if needed. `.None` when the connection
 /// failed in a way worth retrying (the coordinator is forgotten, so the retry looks it up again).
-fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: TransactionalProducer, mut c: Client, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Option<Reply<A>> needs { Network, std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: TransactionalProducer, encode: kafka.protocol.Header<A> -> Vec<u8>) -> Option<Reply<A>> needs { Kafka } fails { ClientError } {
     let coordinator = match p.coordinator {
         .Some(node) => node
-        .None => c.find_coordinator_of(p.transactional_id, kafka.protocol.COORDINATOR_TRANSACTION)?
+        .None => find_coordinator_of(p.transactional_id, kafka.protocol.COORDINATOR_TRANSACTION)?
     }
     p.coordinator = .Some(coordinator)
-    let r = try call(mut c, coordinator, default_options(), encode)
+    let r = try call(coordinator, default_options(), encode)
     match move r {
         .Ok(reply) => .Some(reply)
         .Err(e) => {
@@ -558,7 +558,7 @@ fn TransactionalProducer.request<A: kafka.protocol.ApiKind>(mut p: Transactional
 
 /// Handles a coordinator's error code: fails for fatal or non-retriable errors and when retries
 /// are used up; otherwise forgets a moved coordinator and waits before the next attempt.
-fn TransactionalProducer.check(mut p: TransactionalProducer, mut c: Client, code: kafka.protocol.ErrorCode, attempt: u32, context: str) needs { std.sys.Clock } fails { ClientError } {
+fn TransactionalProducer.check(mut p: TransactionalProducer, code: kafka.protocol.ErrorCode, attempt: u32, context: str) needs { Kafka } fails { ClientError } {
     let failed = ClientError.Broker { context: "$context for ${p.transactional_id}", error: code, message: .None }
     match code.reaction() {
         .Fence => {
@@ -570,8 +570,8 @@ fn TransactionalProducer.check(mut p: TransactionalProducer, mut c: Client, code
         // The caller marks the transaction failed, so it must be aborted.
         .Rejoin | .Abort | .Fail => fail failed
     }
-    if attempt >= c.config.retries {
+    if attempt >= Kafka.settings().retries {
         fail failed
     }
-    c.retry_wait(attempt + 1)
+    retry_wait(attempt + 1)
 }

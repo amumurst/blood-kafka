@@ -3,34 +3,29 @@ namespace kafka
 // SASL/PLAIN against a broker that only accepts SASL_PLAINTEXT, with user alice/alice-secret:
 // KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 blood test --tag sasl. See README for the container.
 
-fn sasl_client(password: str, use_sasl: bool) -> Result<Client, ClientError> needs { std.sys.Env, Network } fails { ClientError } {
+/// The SASL broker's configuration, with PLAIN credentials if `use_sasl`.
+fn sasl_config(password: str, use_sasl: bool) -> ClientConfig needs { std.sys.Env } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let sasl: Option<Sasl> = if use_sasl { .Some(Sasl.Plain { username: "alice", password: std.Redacted.new(password.clone()) }) } else { .None }
-    try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })
+    ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) }
 }
 
 @tag("it", "sasl")
 test "sasl broker: PLAIN with the right password connects and loads metadata" {
     provide { std.sys.Host, Network.Live } {
-        let r = sasl_client("alice-secret", true)?
-        let c = match move r {
-            .Ok(c) => c
-            .Err(e) => fail e
+        let config = sasl_config("alice-secret", true)?
+        provide { Kafka.Live(config) } {
+            assert Kafka.broker_ids().len() == 1
         }
-        defer c.close()
-        assert c.broker_ids().len() == 1
     }
 }
 
 @tag("it", "sasl")
 test "sasl broker: a wrong password fails with an authentication error" {
     provide { std.sys.Host, Network.Live } {
-        let r = sasl_client("wrong", true)?
-        match move r {
-            .Ok(c) => {
-                c.close()
-                assert false
-            }
+        let r = connect_with(sasl_config("wrong", true)?)
+        match r {
+            .Ok(_) => assert false
             .Err(e) => std.test.assert_msg(e is ClientError.Auth { .. }, "an authentication error, not ${e.show()}")
         }
     }
@@ -39,29 +34,25 @@ test "sasl broker: a wrong password fails with an authentication error" {
 @tag("it", "sasl")
 test "sasl broker: connecting without SASL is refused" {
     provide { std.sys.Host, Network.Live } {
-        let r = sasl_client("", false)?
-        match move r {
-            .Ok(c) => {
-                c.close()
-                assert false
-            }
+        let r = connect_with(sasl_config("", false)?)
+        match r {
+            .Ok(_) => assert false
             .Err(e) => std.test.assert_msg(!(e is ClientError.Auth { .. }), "a refused connection, not ${e.show()}")
         }
     }
 }
 
-fn scram_client(mechanism: ScramMechanism, password: str) -> Result<Client, ClientError> needs { std.sys.Env, Network } fails { ClientError } {
+fn scram_config(mechanism: ScramMechanism, password: str) -> ClientConfig needs { std.sys.Env } fails { ClientError } {
     let servers = it_env("KAFKA_IT_SASL_BOOTSTRAP")?
     let sasl: Option<Sasl> = .Some(Sasl.Scram { mechanism, username: "alice", password: std.Redacted.new(password.clone()) })
-    try Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) })
+    ClientConfig { bootstrap: servers, client_id: "blood-kafka-it", sasl, connect_timeout: std.time.seconds(3) }
 }
 
-/// "connected" if the connection came up and lists the broker (closing it), else what went wrong.
-fn connect_outcome(move r: Result<Client, ClientError>) -> str needs { Network } {
-    match move r {
-        .Ok(c) => {
-            let n = c.broker_ids().len()
-            c.close()
+/// "connected" if the connection came up and lists the broker, else what went wrong.
+fn connect_outcome(r: Result<Vec<kafka.protocol.NodeId>, ClientError>) -> str {
+    match r {
+        .Ok(brokers) => {
+            let n = brokers.len()
             if n == 1 { "connected" } else { "connected, but $n brokers" }
         }
         .Err(e) => e.show()
@@ -71,9 +62,9 @@ fn connect_outcome(move r: Result<Client, ClientError>) -> str needs { Network }
 @tag("it", "sasl")
 test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
     provide { std.sys.Host, Network.Live } {
-        let r256 = scram_client(.Sha256, "alice-secret")?
+        let r256 = connect_with(scram_config(.Sha256, "alice-secret")?)
         std.test.assert_eq_str("SCRAM-SHA-256", connect_outcome(r256), "connected")
-        let r512 = scram_client(.Sha512, "alice-secret")?
+        let r512 = connect_with(scram_config(.Sha512, "alice-secret")?)
         std.test.assert_eq_str("SCRAM-SHA-512", connect_outcome(r512), "connected")
     }
 }
@@ -81,12 +72,9 @@ test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
 @tag("it", "sasl")
 test "sasl broker: SCRAM with a wrong password fails with an authentication error" {
     provide { std.sys.Host, Network.Live } {
-        let r = scram_client(.Sha512, "wrong")?
-        match move r {
-            .Ok(c) => {
-                c.close()
-                assert false
-            }
+        let r = connect_with(scram_config(.Sha512, "wrong")?)
+        match r {
+            .Ok(_) => assert false
             .Err(e) => std.test.assert_msg(e is ClientError.Auth { .. }, "an authentication error, not ${e.show()}")
         }
     }

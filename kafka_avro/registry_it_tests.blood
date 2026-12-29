@@ -57,34 +57,34 @@ test "registry: produce with the old schema and the new, consume as the new, thr
         let run = std.sys.Clock.now()
         let topic = "it-avro-$run"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
-            defer c.close()
-            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
-            let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: topic.clone() }
-            let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
-            let w1 = writer(old)?
-            let w2 = writer(orders)?
-            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-            let _ = p.send(mut c, [
-                w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
-                w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Shipped) } })?,
-            ])?
-            let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
-            consumer.assign(mut c, topic, .Some([0]), .Earliest)?
-            let seen: Vec<str> = []
-            let deadline = kafka.deadline_in(30)
-            while seen.len() < 2 && std.sys.Clock.now() < deadline {
-                for r in consumer.poll(mut c)? {
-                    match decode(orders, r)? {
-                        .Ok(t) => if t.value is .Some(Avro { value: o }) {
-                            seen.push("${t.key ?? "-"}=${o.item}/${o.id}/${o.status == .Some(.Shipped)}")
+            provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
+                kafka.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
+                let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: topic.clone() }
+                let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
+                let w1 = writer(old)?
+                let w2 = writer(orders)?
+                let p = kafka.Producer.new(kafka.ProducerConfig {})?
+                let _ = p.send([
+                    w1.record("o-1", Avro { value: OrderV1 { id: 1, item: "lamp" } })?,
+                    w2.record("o-2", Avro { value: Order { id: 2, item: "desk", status: .Some(.Shipped) } })?,
+                ])?
+                let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+                consumer.assign(topic, .Some([0]), .Earliest)?
+                let seen: Vec<str> = []
+                let deadline = kafka.deadline_in(30)
+                while seen.len() < 2 && std.sys.Clock.now() < deadline {
+                    for r in consumer.poll()? {
+                        match decode(orders, r)? {
+                            .Ok(t) => if t.value is .Some(Avro { value: o }) {
+                                seen.push("${t.key ?? "-"}=${o.item}/${o.id}/${o.status == .Some(.Shipped)}")
+                            }
+                            .Err(bad) => seen.push(bad.show())
                         }
-                        .Err(bad) => seen.push(bad.show())
                     }
                 }
+                let want: Vec<str> = ["o-1=lamp/1/false", "o-2=desk/2/true"]
+                assert seen == want
             }
-            let want: Vec<str> = ["o-1=lamp/1/false", "o-2=desk/2/true"]
-            assert seen == want
         }
     }
 }
@@ -96,41 +96,41 @@ test "registry: Avro keys and logical types through a real registry and broker" 
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let topic = "it-avro-keys-${std.sys.Clock.now()}"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
-            defer c.close()
-            c.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
-            let invoices: kafka.Topic<Avro<InvoiceKey>, Avro<Invoice>> = kafka.Topic { name: topic.clone() }
-            let w = writer(invoices)?
-            let issued = std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
-            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-            let _ = p.send(mut c, [w.record(Avro { value: invoice_key() }, Avro { value: Invoice { issued, total: avro.Decimal { unscaled: 129900, scale: 2 } } })?])?
-            let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
-            consumer.assign(mut c, topic, .Some([0]), .Earliest)?
-            let seen: Vec<str> = []
-            let deadline = kafka.deadline_in(30)
-            while seen.len() < 1 && std.sys.Clock.now() < deadline {
-                for r in consumer.poll(mut c)? {
-                    match decode(invoices, r)? {
-                        .Ok(t) => if t.key is .Some(Avro { value: k }) && t.value is .Some(Avro { value: v }) {
-                            seen.push("${k.country}-${k.number}: ${v.issued == issued} ${v.total.unscaled}/${v.total.scale}")
+            provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
+                kafka.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
+                let invoices: kafka.Topic<Avro<InvoiceKey>, Avro<Invoice>> = kafka.Topic { name: topic.clone() }
+                let w = writer(invoices)?
+                let issued = std.time.Timestamp { ns: 1_700_000_000_123_000_000 }
+                let p = kafka.Producer.new(kafka.ProducerConfig {})?
+                let _ = p.send([w.record(Avro { value: invoice_key() }, Avro { value: Invoice { issued, total: avro.Decimal { unscaled: 129900, scale: 2 } } })?])?
+                let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+                consumer.assign(topic, .Some([0]), .Earliest)?
+                let seen: Vec<str> = []
+                let deadline = kafka.deadline_in(30)
+                while seen.len() < 1 && std.sys.Clock.now() < deadline {
+                    for r in consumer.poll()? {
+                        match decode(invoices, r)? {
+                            .Ok(t) => if t.key is .Some(Avro { value: k }) && t.value is .Some(Avro { value: v }) {
+                                seen.push("${k.country}-${k.number}: ${v.issued == issued} ${v.total.unscaled}/${v.total.scale}")
+                            }
+                            .Err(bad) => seen.push(bad.show())
                         }
-                        .Err(bad) => seen.push(bad.show())
                     }
                 }
+                let want: Vec<str> = ["no-42: true 129900/2"]
+                assert seen == want
             }
-            let want: Vec<str> = ["no-42: true 129900/2"]
-            assert seen == want
         }
     }
 }
 
-fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Clock } fails { kafka.ClientError } {
+fn read_topic(topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Kafka, std.sys.Clock } fails { kafka.ClientError } {
     let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
-    consumer.assign(mut c, topic, .Some([0]), .Earliest)?
+    consumer.assign(topic, .Some([0]), .Earliest)?
     let out: Vec<kafka.ConsumerRecord> = []
     let deadline = kafka.deadline_in(30)
     while out.len() < want && std.sys.Clock.now() < deadline {
-        for r in consumer.poll(mut c)? { out.push(r.clone()) }
+        for r in consumer.poll()? { out.push(r.clone()) }
     }
     out
 }
@@ -192,49 +192,49 @@ test "registry: every key layout, with and without keys and values, through a re
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let run = "it-layouts-${std.sys.Clock.now()}"
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
-            defer c.close()
-            let names: Vec<str> = ["$run-plain-int", "$run-plain-str", "$run-avro-int", "$run-avro-record"]
-            let topics: Vec<kafka.NewTopic> = []
-            for n in names { topics.push(kafka.NewTopic { name: n.clone(), partitions: .Count(1) }) }
-            c.create_topics(topics, std.time.seconds(10), .CreateIfMissing)?
+            provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
+                let names: Vec<str> = ["$run-plain-int", "$run-plain-str", "$run-avro-int", "$run-avro-record"]
+                let topics: Vec<kafka.NewTopic> = []
+                for n in names { topics.push(kafka.NewTopic { name: n.clone(), partitions: .Count(1) }) }
+                kafka.create_topics(topics, std.time.seconds(10), .CreateIfMissing)?
 
-            let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: names[0].clone() }
-            let plain_str: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: names[1].clone() }
-            let avro_int: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: names[2].clone() }
-            let avro_record: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: names[3].clone() }
-            let lamp = Order { id: 1, item: "lamp", status: .Some(.Shipped) }
-            let desk = Order { id: 2, item: "desk", status: .None }
-            let rug = Order { id: 3, item: "rug", status: .Some(.Shipped) }
+                let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: names[0].clone() }
+                let plain_str: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: names[1].clone() }
+                let avro_int: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: names[2].clone() }
+                let avro_record: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: names[3].clone() }
+                let lamp = Order { id: 1, item: "lamp", status: .Some(.Shipped) }
+                let desk = Order { id: 2, item: "desk", status: .None }
+                let rug = Order { id: 3, item: "rug", status: .Some(.Shipped) }
 
-            let w1 = writer(plain_int)?
-            let w2 = writer(plain_str)?
-            let w3 = writer(avro_int)?
-            let w4 = writer(avro_record)?
-            let k1 = InvoiceKey { country: "no", number: 1 }
-            let k2 = InvoiceKey { country: "no", number: 2 }
-            let lamp = Avro { value: lamp }
-            let desk = Avro { value: desk }
-            let rug = Avro { value: rug }
-            let k1 = Avro { value: k1 }
-            let p = kafka.Producer.new(c, kafka.ProducerConfig {})?
-            let _ = p.send(mut c, [
-                w1.record(1, lamp.clone())?, w1.record(2, desk.clone())?, w1.tombstone(1)?, w1.unkeyed(rug.clone())?,
-                w2.record("1", lamp.clone())?, w2.record("2", desk.clone())?, w2.tombstone("1")?, w2.unkeyed(rug.clone())?,
-                w3.record(Avro { value: 1 }, lamp.clone())?, w3.record(Avro { value: 2 }, desk.clone())?, w3.tombstone(Avro { value: 1 })?, w3.unkeyed(rug.clone())?,
-                w4.record(k1.clone(), lamp.clone())?, w4.record(Avro { value: k2 }, desk.clone())?, w4.tombstone(k1)?, w4.unkeyed(rug.clone())?,
-            ])?
+                let w1 = writer(plain_int)?
+                let w2 = writer(plain_str)?
+                let w3 = writer(avro_int)?
+                let w4 = writer(avro_record)?
+                let k1 = InvoiceKey { country: "no", number: 1 }
+                let k2 = InvoiceKey { country: "no", number: 2 }
+                let lamp = Avro { value: lamp }
+                let desk = Avro { value: desk }
+                let rug = Avro { value: rug }
+                let k1 = Avro { value: k1 }
+                let p = kafka.Producer.new(kafka.ProducerConfig {})?
+                let _ = p.send([
+                    w1.record(1, lamp.clone())?, w1.record(2, desk.clone())?, w1.tombstone(1)?, w1.unkeyed(rug.clone())?,
+                    w2.record("1", lamp.clone())?, w2.record("2", desk.clone())?, w2.tombstone("1")?, w2.unkeyed(rug.clone())?,
+                    w3.record(Avro { value: 1 }, lamp.clone())?, w3.record(Avro { value: 2 }, desk.clone())?, w3.tombstone(Avro { value: 1 })?, w3.unkeyed(rug.clone())?,
+                    w4.record(k1.clone(), lamp.clone())?, w4.record(Avro { value: k2 }, desk.clone())?, w4.tombstone(k1)?, w4.unkeyed(rug.clone())?,
+                ])?
 
-            assert plain_lines(plain_int, read_topic(mut c, names[0], 4)?, |k| "$k")? == java_lines()
-            assert plain_lines(plain_str, read_topic(mut c, names[1], 4)?, |k| k.clone())? == java_lines()
-            assert keyed_lines(avro_int, read_topic(mut c, names[2], 4)?, |k| "$k")? == java_lines()
-            let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
-            assert keyed_lines(avro_record, read_topic(mut c, names[3], 4)?, |k| "${k.country}-${k.number}")? == record_lines
+                assert plain_lines(plain_int, read_topic(names[0], 4)?, |k| "$k")? == java_lines()
+                assert plain_lines(plain_str, read_topic(names[1], 4)?, |k| k.clone())? == java_lines()
+                assert keyed_lines(avro_int, read_topic(names[2], 4)?, |k| "$k")? == java_lines()
+                let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
+                assert keyed_lines(avro_record, read_topic(names[3], 4)?, |k| "${k.country}-${k.number}")? == record_lines
 
-            // Plain keys register nothing for the key; registry keys do.
-            assert !subject_exists(url, "${names[0]}-key")? && subject_exists(url, "${names[0]}-value")?
-            assert !subject_exists(url, "${names[1]}-key")?
-            assert subject_exists(url, "${names[2]}-key")? && subject_exists(url, "${names[3]}-key")?
+                // Plain keys register nothing for the key; registry keys do.
+                assert !subject_exists(url, "${names[0]}-key")? && subject_exists(url, "${names[0]}-value")?
+                assert !subject_exists(url, "${names[1]}-key")?
+                assert subject_exists(url, "${names[2]}-key")? && subject_exists(url, "${names[3]}-key")?
+            }
         }
     }
 }
@@ -249,30 +249,30 @@ test "java avro: topics written by Confluent's serializers, with plain int, Avro
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO")?
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
-            defer c.close()
-            let plain = read_topic(mut c, "$prefix-plain-int", 4)?
-            let avro_int = read_topic(mut c, "$prefix-avro-int", 4)?
-            let avro_record = read_topic(mut c, "$prefix-avro-record", 4)?
+            provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
+                let plain = read_topic("$prefix-plain-int", 4)?
+                let avro_int = read_topic("$prefix-avro-int", 4)?
+                let avro_record = read_topic("$prefix-avro-record", 4)?
 
-            // The Java value schema has a `source` field Order doesn't: it's skipped.
-            let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "$prefix-plain-int" }
-            assert plain_lines(plain_int, plain.clone(), |k| "$k")? == java_lines()
-            let int_keys: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
-            assert keyed_lines(int_keys, avro_int.clone(), |k| "$k")? == java_lines()
-            let long_keys: kafka.Topic<Avro<i64>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
-            assert keyed_lines(long_keys, avro_int.clone(), |k| "$k")? == java_lines()
-            let record_keys: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-record" }
-            let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
-            assert keyed_lines(record_keys, avro_record, |k| "${k.country}-${k.number}")? == record_lines
+                // The Java value schema has a `source` field Order doesn't: it's skipped.
+                let plain_int: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "$prefix-plain-int" }
+                assert plain_lines(plain_int, plain.clone(), |k| "$k")? == java_lines()
+                let int_keys: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
+                assert keyed_lines(int_keys, avro_int.clone(), |k| "$k")? == java_lines()
+                let long_keys: kafka.Topic<Avro<i64>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
+                assert keyed_lines(long_keys, avro_int.clone(), |k| "$k")? == java_lines()
+                let record_keys: kafka.Topic<Avro<InvoiceKey>, Avro<Order>> = kafka.Topic { name: "$prefix-avro-record" }
+                let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
+                assert keyed_lines(record_keys, avro_record, |k| "${k.country}-${k.number}")? == record_lines
 
-            // Read with the wrong key layout, keyed records are undecodable, not misread.
-            let wrong: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "$prefix-plain-int" }
-            let wrong_lines = keyed_lines(wrong, plain, |k| "$k")?
-            assert wrong_lines[0] == "key: 4 bytes are too short for a schema registry frame"
-            assert wrong_lines[3] == "-=3:rug:true"
-            let wrong_plain: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
-            assert plain_lines(wrong_plain, avro_int, |k| "$k")?[0] == "key: an i32 is 4 bytes, not 6"
+                // Read with the wrong key layout, keyed records are undecodable, not misread.
+                let wrong: kafka.Topic<Avro<i32>, Avro<Order>> = kafka.Topic { name: "$prefix-plain-int" }
+                let wrong_lines = keyed_lines(wrong, plain, |k| "$k")?
+                assert wrong_lines[0] == "key: 4 bytes are too short for a schema registry frame"
+                assert wrong_lines[3] == "-=3:rug:true"
+                let wrong_plain: kafka.Topic<i32, Avro<Order>> = kafka.Topic { name: "$prefix-avro-int" }
+                assert plain_lines(wrong_plain, avro_int, |k| "$k")?[0] == "key: an i32 is 4 bytes, not 6"
+            }
         }
     }
 }
@@ -405,28 +405,28 @@ test "java avro: a value schema that takes shop.Money from another subject by re
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO_REFS")?
         provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
-            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" })?
-            defer c.close()
-            let records = read_topic(mut c, "$prefix-purchases", 2)?
-            let purchases: kafka.Topic<str, Avro<Purchase>> = kafka.Topic { name: "$prefix-purchases" }
-            let seen: Vec<str> = []
-            for r in records {
-                match decode(purchases, r)? {
-                    .Ok(t) => if t.value is .Some(Avro { value: p }) {
-                        let refund = match p.refund {
-                            .Some(m) => "${m.amount}"
-                            .None => "-"
+            provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
+                let records = read_topic("$prefix-purchases", 2)?
+                let purchases: kafka.Topic<str, Avro<Purchase>> = kafka.Topic { name: "$prefix-purchases" }
+                let seen: Vec<str> = []
+                for r in records {
+                    match decode(purchases, r)? {
+                        .Ok(t) => if t.value is .Some(Avro { value: p }) {
+                            let refund = match p.refund {
+                                .Some(m) => "${m.amount}"
+                                .None => "-"
+                            }
+                            seen.push("${t.key ?? "-"}=${p.id}:${p.price.amount}:${p.price.currency == .Eur}:$refund")
                         }
-                        seen.push("${t.key ?? "-"}=${p.id}:${p.price.amount}:${p.price.currency == .Eur}:$refund")
+                        .Err(bad) => seen.push("${bad.part.name()}: ${bad.error.show()}")
                     }
-                    .Err(bad) => seen.push("${bad.part.name()}: ${bad.error.show()}")
                 }
+                let want: Vec<str> = ["p-1=1:990:false:-", "p-2=2:1250:true:250"]
+                assert seen == want
+                let latest = Registry.latest("$prefix-purchases-value")?
+                let refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "$prefix-money", version: 1 }]
+                assert latest.references == refs
             }
-            let want: Vec<str> = ["p-1=1:990:false:-", "p-2=2:1250:true:250"]
-            assert seen == want
-            let latest = Registry.latest("$prefix-purchases-value")?
-            let refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "$prefix-money", version: 1 }]
-            assert latest.references == refs
         }
     }
 }

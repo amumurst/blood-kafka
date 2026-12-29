@@ -58,20 +58,22 @@ fn text(v: Option<Vec<u8>>) -> str {
     }
 }
 
-/// A client of the memory broker (provide `Network.Memory`).
-fn memory_client() -> Client needs { Network } fails { ClientError } {
-    Client.connect(ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test" })?
+/// The configuration of a client of the memory broker: `provide { Kafka.Live(memory_config()) }` inside
+/// a `provide` of `Network.Memory`.
+fn memory_config() -> ClientConfig {
+    ClientConfig { bootstrap: memory_bootstrap(), client_id: "memory-test" }
 }
 
-/// The memory broker's first node as a bootstrap list.
-fn memory_bootstrap() -> str {
-    "$MEMORY_HOST:$MEMORY_PORT"
+/// Connects with `config` and returns the brokers the metadata lists, or why connecting failed. The
+/// connection closes before this returns.
+fn connect_with(move config: ClientConfig) -> Result<Vec<kafka.protocol.NodeId>, ClientError> needs { Network, std.sys.Clock } {
+    try { provide { Kafka.Live(config) } { Kafka.broker_ids() } }
 }
 
 /// Writes `records` with a fresh `Producer` set up as `config`; a failed send fails with its cause.
-fn send_records(mut c: Client, config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
-    let p = Producer.new(c, config)?
-    let sent = try p.send(mut c, records.to_vec())
+fn send_records(config: ProducerConfig, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Kafka } fails { ClientError } {
+    let p = Producer.new(config)?
+    let sent = try p.send(records.to_vec())
     match move sent {
         .Ok(metadata) => metadata
         .Err(SendError { cause, .. }) => fail cause
@@ -79,8 +81,8 @@ fn send_records(mut c: Client, config: ProducerConfig, records: [ProducerRecord]
 }
 
 /// `send_records` with acks=all and no idempotence: one Produce request per leader, nothing more.
-fn send_plain(mut c: Client, records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { ClientError } {
-    send_records(mut c, ProducerConfig { delivery: .AllReplicas }, records)?
+fn send_plain(records: [ProducerRecord]) -> Vec<RecordMetadata> needs { Kafka } fails { ClientError } {
+    send_records(ProducerConfig { delivery: .AllReplicas }, records)?
 }
 
 /// A record for partition `partition` of topic `t`.
@@ -89,16 +91,16 @@ fn memory_record(partition: i32, value: str) -> ProducerRecord {
 }
 
 /// A group consumer of topic `t` that has joined (generation 1) and handed back its first, empty lease.
-fn joined_consumer(mut c: Client, group_id: str) -> GroupConsumer needs { Network, std.sys.Clock } fails { ClientError } {
+fn joined_consumer(group_id: str) -> GroupConsumer needs { Kafka } fails { ClientError } {
     let g = GroupConsumer.new(GroupConfig { group_id: group_id.clone(), topics: ["t"] })?
-    let first = try g.poll(mut c)
+    let first = try g.poll()
     match move first {
         .Ok(l) => {
             let _ = g.accept(l.release())
             g
         }
         .Err(e) => {
-            let _ = g.close(mut c)
+            let _ = g.close()
             fail e
         }
     }

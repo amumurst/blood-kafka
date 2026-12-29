@@ -29,58 +29,46 @@ fn it_txn_topic() -> str needs { std.sys.Env } {
     std.sys.Env.var("KAFKA_IT_TXN_TOPIC") ?? "it-txn"
 }
 
-fn it_client() -> Client needs { std.sys.Env, Network } fails { ClientError } {
+/// The integration broker's configuration. Inside `provide { Kafka.Live(it_config()?) }`, the tests
+/// call `it_topics(it_names())` first.
+fn it_config() -> ClientConfig needs { std.sys.Env } fails { ClientError } {
     let servers = it_env("KAFKA_IT_BOOTSTRAP")?
-    let c = Client.connect(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" })?
-    let made = try it_topics(mut c, it_names())
-    if made is .Err(e) {
-        c.close()
-        fail e
-    }
-    c
+    ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" }
 }
 
 /// Creates the topics in `t` unless they exist.
-fn it_topics(mut c: Client, t: ItTopics) needs { Network } fails { ClientError } {
-    c.create_topics([NewTopic { name: t.produce.clone(), partitions: .Count(3) }, NewTopic { name: t.offsets.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
-}
-
-/// A memory broker client with the topics `it_client` makes, under their plain names.
-fn memory_it_client() -> Client needs { Network } fails { ClientError } {
-    let c = memory_client()?
-    let made = try it_topics(mut c, it_topics_for(""))
-    if made is .Err(e) {
-        c.close()
-        fail e
-    }
-    c
+fn it_topics(t: ItTopics) needs { Kafka } fails { ClientError } {
+    create_topics([NewTopic { name: t.produce.clone(), partitions: .Count(3) }, NewTopic { name: t.offsets.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
 }
 
 @tag("it", "broker")
 test "broker: produce keyed records lands them on the Java client's partitions" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        scenario_keyed_records_land_on_java_partitions(mut c, it_names())?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_keyed_records_land_on_java_partitions(it_names())?
+        }
     }
 }
 
 test "memory: produce keyed records lands them on the Java client's partitions" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_it_client()?
-        defer c.close()
-        scenario_keyed_records_land_on_java_partitions(mut c, it_topics_for(""))?
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_keyed_records_land_on_java_partitions(it_topics_for(""))?
+        }
     }
 }
 
-fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
+fn scenario_keyed_records_land_on_java_partitions(t: ItTopics) needs { Kafka } fails { ClientError } {
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), key: bytes("foobar"), value: bytes("one") },
         ProducerRecord { topic: t.produce.clone(), key: bytes("k"), value: bytes("two") },
         ProducerRecord { topic: t.produce.clone(), key: bytes("foobar"), value: bytes("three") },
         ProducerRecord { topic: t.produce.clone(), value: bytes("no key") },
     ]
-    let meta = send_records(mut c, ProducerConfig { delivery: .AllReplicas, compression: .Lz4 }, records)?
+    let meta = send_records(ProducerConfig { delivery: .AllReplicas, compression: .Lz4 }, records)?
     check(meta.len() == 4, "one result per record")?
     check(meta[0].partition == partition_for_key(std.bytes.of_str("foobar"), 3).to_i32(), "foobar on its murmur2 partition")?
     check(meta[1].partition == partition_for_key(std.bytes.of_str("k"), 3).to_i32(), "k on its murmur2 partition")?
@@ -93,49 +81,54 @@ fn scenario_keyed_records_land_on_java_partitions(mut c: Client, t: ItTopics) ne
 @tag("it", "broker")
 test "broker: producing to a missing topic fails with UnknownTopic after max_block" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        // A fresh name each run: a broker that auto-creates topics would leave a fixed one behind.
-        let missing = "it-does-not-exist-${std.sys.Clock.now()}"
-        let records: Vec<ProducerRecord> = [ProducerRecord { topic: missing.clone(), value: bytes("x") }]
-        let got = try { send_records(mut c, ProducerConfig { delivery: .AllReplicas, max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
-        assert got == missing
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            // A fresh name each run: a broker that auto-creates topics would leave a fixed one behind.
+            let missing = "it-does-not-exist-${std.sys.Clock.now()}"
+            let records: Vec<ProducerRecord> = [ProducerRecord { topic: missing.clone(), value: bytes("x") }]
+            let got = try { send_records(ProducerConfig { delivery: .AllReplicas, max_block: std.time.seconds(2) }, records)?; "ok" } catch { ClientError.UnknownTopic { topic } => topic, _ => ? }
+            assert got == missing
+        }
     }
 }
 
 @tag("it", "broker")
 test "broker: a consumer reads back what the producer wrote, in partition order" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        scenario_consumer_reads_back_in_partition_order(mut c, it_names())?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_consumer_reads_back_in_partition_order(it_names())?
+        }
     }
 }
 
 test "memory: a consumer reads back what the producer wrote, in partition order" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_it_client()?
-        defer c.close()
-        scenario_consumer_reads_back_in_partition_order(mut c, it_topics_for(""))?
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_consumer_reads_back_in_partition_order(it_topics_for(""))?
+        }
     }
 }
 
-fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
+fn scenario_consumer_reads_back_in_partition_order(t: ItTopics) needs { Kafka, std.sys.Clock } fails { ClientError } {
     let marker = "marker-${std.sys.Clock.now()}"
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("a") },
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("b") },
         ProducerRecord { topic: t.produce.clone(), key: bytes(marker), value: bytes("c") },
     ]
-    let meta = send_records(mut c, ProducerConfig { delivery: .AllReplicas, compression: .Zstd }, records)?
+    let meta = send_records(ProducerConfig { delivery: .AllReplicas, compression: .Zstd }, records)?
     let partition = meta[0].partition
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(200) })
     let parts: Vec<i32> = [partition]
-    cons.assign(mut c, t.produce, .Some(parts), .Offset { offset: meta[0].offset })?
+    cons.assign(t.produce, .Some(parts), .Offset { offset: meta[0].offset })?
     let seen: Vec<str> = []
     let deadline = deadline_in(30)
     while seen.len() < 3 && std.sys.Clock.now() < deadline {
-        let got = cons.poll(mut c)?
+        let got = cons.poll()?
         pause_if_idle(got.is_empty())
         for r in got {
             if text(r.key) == marker {
@@ -151,31 +144,34 @@ fn scenario_consumer_reads_back_in_partition_order(mut c: Client, t: ItTopics) n
 @tag("it", "broker")
 test "broker: Latest starts after existing records, Earliest at the log start" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        scenario_latest_and_earliest(mut c, it_names())?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_latest_and_earliest(it_names())?
+        }
     }
 }
 
 test "memory: Latest starts after existing records, Earliest at the log start" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_it_client()?
-        defer c.close()
-        scenario_latest_and_earliest(mut c, it_topics_for(""))?
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_latest_and_earliest(it_topics_for(""))?
+        }
     }
 }
 
-fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
+fn scenario_latest_and_earliest(t: ItTopics) needs { Kafka } fails { ClientError } {
     let seed: Vec<ProducerRecord> = [ProducerRecord { topic: t.offsets.clone(), value: bytes("seed") }]
-    let _ = send_plain(mut c, seed)?
+    let _ = send_plain(seed)?
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
     let parts: Vec<i32> = [0]
-    cons.assign(mut c, t.offsets, .Some(parts.clone()), .Latest)?
-    let none = cons.poll(mut c)?
+    cons.assign(t.offsets, .Some(parts.clone()), .Latest)?
+    let none = cons.poll()?
     check(none.is_empty(), "nothing after Latest")?
     check((cons.position(t.offsets, 0) ?? -1) > 0, "Latest past the seed record")?
-    cons.assign(mut c, t.offsets, .Some(parts), .Earliest)?
-    let first = cons.poll(mut c)?
+    cons.assign(t.offsets, .Some(parts), .Earliest)?
+    let first = cons.poll()?
     check(first.len() > 0, "Earliest reads the seed record")?
     check(first[0].offset == 0, "Earliest from offset 0")?
 }
@@ -185,18 +181,18 @@ fn scenario_latest_and_earliest(mut c: Client, t: ItTopics) needs { Network, std
 
 /// The values in partition 0 of `topic`: polls until `want` arrived or 30 s passed, then once more so
 /// extra records show up too.
-fn read_all_values(mut c: Client, topic: str, isolation: Isolation, want: u64) -> Vec<str> needs { Network, std.sys.Clock } fails { ClientError } {
+fn read_all_values(topic: str, isolation: Isolation, want: u64) -> Vec<str> needs { Kafka, std.sys.Clock } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100), isolation })
     let parts: Vec<i32> = [0]
-    cons.assign(mut c, topic, .Some(parts), .Earliest)?
+    cons.assign(topic, .Some(parts), .Earliest)?
     let values: Vec<str> = []
     let deadline = deadline_in(30)
     while values.len() < want && std.sys.Clock.now() < deadline {
-        for r in cons.poll(mut c)? {
+        for r in cons.poll()? {
             values.push(text(r.value))
         }
     }
-    for r in cons.poll(mut c)? {
+    for r in cons.poll()? {
         values.push(text(r.value))
     }
     values
@@ -205,44 +201,49 @@ fn read_all_values(mut c: Client, topic: str, isolation: Isolation, want: u64) -
 @tag("it", "broker")
 test "broker: read_committed hides aborted transactions, read_uncommitted shows them" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        let topic = it_txn_topic()
-        let committed = read_all_values(mut c, topic, Isolation.ReadCommitted, 3)?
-        let want: Vec<str> = ["c1", "c2", "c3"]
-        assert committed == want
-        let all = read_all_values(mut c, topic, Isolation.ReadUncommitted, 4)?
-        let want_all: Vec<str> = ["c1", "c2", "a1", "c3"]
-        assert all == want_all
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let topic = it_txn_topic()
+            let committed = read_all_values(topic, Isolation.ReadCommitted, 3)?
+            let want: Vec<str> = ["c1", "c2", "c3"]
+            assert committed == want
+            let all = read_all_values(topic, Isolation.ReadUncommitted, 4)?
+            let want_all: Vec<str> = ["c1", "c2", "a1", "c3"]
+            assert all == want_all
+        }
     }
 }
 
 @tag("it", "broker")
 test "broker: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        scenario_group_member_commits_what_it_processed(mut c, it_names())?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_group_member_commits_what_it_processed(it_names())?
+        }
     }
 }
 
 test "memory: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_it_client()?
-        defer c.close()
-        scenario_group_member_commits_what_it_processed(mut c, it_topics_for(""))?
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_group_member_commits_what_it_processed(it_topics_for(""))?
+        }
     }
 }
 
-fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
+fn scenario_group_member_commits_what_it_processed(t: ItTopics) needs { Kafka, std.sys.Clock } fails { ClientError } {
     let group = "it-group-${std.sys.Clock.now()}"
     let marker = "group-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
     let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
-    defer g.close(mut c)
-    let first = g.poll(mut c)?
+    defer g.close()
+    let first = g.poll()?
     let joined = first.rebalance is .Some(r) && r.assigned.len() == 3 && r.revoked.is_empty() && !r.lost
-    check(g.commit(mut c, first.release())? == .Committed, "the empty first lease committed")?
+    check(g.commit(first.release())? == .Committed, "the empty first lease committed")?
     check(joined, "the first poll reports joining with every partition, nothing revoked or lost")?
     check(g.assignment().len() == 3, "every partition assigned")?
     check(g.generation_id() >= 1, "a generation after joining")?
@@ -250,12 +251,12 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("first") },
         ProducerRecord { topic: t.produce.clone(), partition: .Some(0), key: bytes(marker), value: bytes("second") },
     ]
-    let meta = send_plain(mut c, records)?
+    let meta = send_plain(records)?
     // Process only the first of the two: the commit covers it, and the second comes back.
     let seen: Vec<str> = []
     let deadline = deadline_in(30)
     while seen.len() < 2 && std.sys.Clock.now() < deadline {
-        let l = g.poll(mut c)?
+        let l = g.poll()?
         pause_if_idle(l.len() == 0)
         let mine = for i in 0..l.records.len() {
             if text(l.records[i].key) == marker {
@@ -274,46 +275,49 @@ fn scenario_group_member_commits_what_it_processed(mut c: Client, t: ItTopics) n
     }
     let want: Vec<str> = ["first", "second"]
     check(seen == want, "the unprocessed record delivered again")?
-    check(g.commit_accepted(mut c)? == .Committed, "the accepted progress committed")?
-    check(c.committed_offset(group, t.produce, 0)? == meta[1].offset + 1, "the commit past both records")?
+    check(g.commit_accepted()? == .Committed, "the accepted progress committed")?
+    check(committed_offset(group, t.produce, 0)? == meta[1].offset + 1, "the commit past both records")?
 }
 
 @tag("it", "broker")
 test "broker: an unfinished lease is fetched again, and stale progress is refused" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        scenario_unfinished_lease_fetched_again(mut c, it_names())?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_unfinished_lease_fetched_again(it_names())?
+        }
     }
 }
 
 test "memory: an unfinished lease is fetched again, and stale progress is refused" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_it_client()?
-        defer c.close()
-        scenario_unfinished_lease_fetched_again(mut c, it_topics_for(""))?
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_unfinished_lease_fetched_again(it_topics_for(""))?
+        }
     }
 }
 
-fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { Network, std.sys.Clock } fails { ClientError } {
+fn scenario_unfinished_lease_fetched_again(t: ItTopics) needs { Kafka, std.sys.Clock } fails { ClientError } {
     let group = "it-lease-${std.sys.Clock.now()}"
     let marker = "lease-${std.sys.Clock.now()}"
     let topics: Vec<str> = [t.produce.clone()]
     let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), max_poll_records: 1, topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
-    defer g.close(mut c)
-    let joined = g.poll(mut c)?
-    let _ = g.commit(mut c, joined.release())?
+    defer g.close()
+    let joined = g.poll()?
+    let _ = g.commit(joined.release())?
     let records: Vec<ProducerRecord> = [
         ProducerRecord { topic: t.produce.clone(), partition: .Some(1), key: bytes(marker), value: bytes("a") },
         ProducerRecord { topic: t.produce.clone(), partition: .Some(1), key: bytes(marker), value: bytes("b") },
     ]
-    let meta = send_plain(mut c, records)?
+    let meta = send_plain(records)?
     // max_poll_records 1, so "a" comes alone. Released, it comes back before "b".
     let deliveries: Vec<str> = []
     let sizes_ok = true
     let deadline = deadline_in(30)
     while std.sys.Clock.now() < deadline {
-        let l = g.poll(mut c)?
+        let l = g.poll()?
         pause_if_idle(l.len() == 0)
         let got = if l.len() == 1 && text(l.records[0].key) == marker { text(l.records[0].value) } else { "" }
         sizes_ok = sizes_ok && l.len() <= 1
@@ -332,12 +336,12 @@ fn scenario_unfinished_lease_fetched_again(mut c: Client, t: ItTopics) needs { N
 
     // Progress held past a seek belongs to a superseded lease and is refused.
     g.seek(t.produce, 1, meta[0].offset)
-    let again = g.poll(mut c)?
+    let again = g.poll()?
     let held = again.done()
     g.seek(t.produce, 1, meta[0].offset)
     check(g.accept(held) == .Stale, "progress from before the seek refused")?
-    check(g.commit_accepted(mut c)? == .Committed, "the accepted progress committed")?
-    check(c.committed_offset(group, t.produce, 1)? == meta[1].offset + 1, "the commit past both records")?
+    check(g.commit_accepted()? == .Committed, "the accepted progress committed")?
+    check(committed_offset(group, t.produce, 1)? == meta[1].offset + 1, "the commit past both records")?
 }
 
 // Mixed group with a Java member (tools/java-reference/group-member.scala) in the group named by
@@ -349,44 +353,46 @@ test "broker: shares a group with a Java consumer" {
     provide { std.sys.Host, Network.Live } {
         let group = it_env("KAFKA_IT_MIXED_GROUP")?
         let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
-        let c = it_client()?
-        defer c.close()
-        let t = it_names()
-        let topics: Vec<str> = [t.produce.clone()]
-        let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
-        defer g.close(mut c)
-        let start = std.sys.Clock.now()
-        let last: str = ""
-        let shared = false
-        while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
-            let l = g.poll(mut c)?
-            let _ = g.commit(mut c, l.done())?
-            let now: Vec<str> = []
-            for p in g.assignment() {
-                now.push("${p.partition}")
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let t = it_names()
+            let topics: Vec<str> = [t.produce.clone()]
+            let g = GroupConsumer.new(GroupConfig { group_id: group, heartbeat_interval: std.time.seconds(1), topics, consumer: ConsumerConfig { max_wait: std.time.millis(200), reset: .Latest } })?
+            defer g.close()
+            let start = std.sys.Clock.now()
+            let last: str = ""
+            let shared = false
+            while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+                let l = g.poll()?
+                let _ = g.commit(l.done())?
+                let now: Vec<str> = []
+                for p in g.assignment() {
+                    now.push("${p.partition}")
+                }
+                now.sort()
+                let shown = std.text.join(now, ",")
+                if shown != last {
+                    test_log("blood generation ${g.generation_id()} assigned $shown")
+                    last = shown
+                }
+                if now.len() > 0 && now.len() < 3 {
+                    shared = true
+                }
             }
-            now.sort()
-            let shown = std.text.join(now, ",")
-            if shown != last {
-                test_log("blood generation ${g.generation_id()} assigned $shown")
-                last = shown
-            }
-            if now.len() > 0 && now.len() < 3 {
-                shared = true
-            }
+            assert shared
         }
-        assert shared
     }
 }
 
 /// The record batches stored in `topic`/`partition` from `offset`, as the broker returns them.
-fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Network } fails { ClientError } {
-    let node = partition_leader(c, topic, partition)?
+fn raw_batches(topic: str, partition: i32, offset: i64) -> Vec<kafka.records.RecordBatch> needs { Kafka } fails { ClientError } {
+    let node = partition_leader(topic, partition)?
     let req = kafka.protocol.FetchRequest {
         max_wait_ms: 100,
         topics: [kafka.protocol.FetchTopic { topic: topic.clone(), partitions: [kafka.protocol.FetchPartition { partition, fetch_offset: offset }] }],
     }
-    let reply = call(mut c, node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
     let r = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch { e => fail decode_error("fetch", move e) }
     try { kafka.records.decode_batches(r.topics[0].partitions[0].records)? } catch { e => fail ClientError.Records { error: e } }
 }
@@ -394,55 +400,59 @@ fn raw_batches(mut c: Client, topic: str, partition: i32, offset: i64) -> Vec<ka
 @tag("it", "broker")
 test "broker: an idempotent producer numbers its batches per partition" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        let t = it_names()
-        let p = Producer.new(c, ProducerConfig {})?
-        let first = p.send(mut c, [
-            ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i1") },
-            ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i2") },
-            ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i3") },
-        ])?
-        let second = p.send(mut c, [ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i4") }])?
-        let .Some(pid) = p.producer_id() else { fail ClientError.Config { error: ConfigError { reason: "no producer id" } } }
-        let batches = raw_batches(mut c, t.produce, 2, first[0].offset)?
-        let mine: Vec<kafka.records.RecordBatch> = []
-        for b in batches {
-            if b.producer_id == pid {
-                mine.push(b.clone())
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let t = it_names()
+            let p = Producer.new(ProducerConfig {})?
+            let first = p.send([
+                ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i1") },
+                ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i2") },
+                ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i3") },
+            ])?
+            let second = p.send([ProducerRecord { topic: t.produce.clone(), partition: .Some(2), value: bytes("i4") }])?
+            let .Some(pid) = p.producer_id() else { fail ClientError.Config { error: ConfigError { reason: "no producer id" } } }
+            let batches = raw_batches(t.produce, 2, first[0].offset)?
+            let mine: Vec<kafka.records.RecordBatch> = []
+            for b in batches {
+                if b.producer_id == pid {
+                    mine.push(b.clone())
+                }
             }
+            assert mine.len() == 2
+            assert mine[0].base_sequence == 0
+            assert mine[0].records.len() == 3
+            assert mine[1].base_sequence == 3
+            assert mine[1].base_offset == second[0].offset
         }
-        assert mine.len() == 2
-        assert mine[0].base_sequence == 0
-        assert mine[0].records.len() == 3
-        assert mine[1].base_sequence == 3
-        assert mine[1].base_offset == second[0].offset
     }
 }
 
 @tag("it", "broker")
 test "broker: a resent idempotent batch is not written twice" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        let t = it_names()
-        let identity = c.init_producer_id()?
-        let records: Vec<ProducerRecord> = [ProducerRecord { topic: t.produce.clone(), partition: .Some(1), value: bytes("once") }]
-        // Both sends start from the same sequences, as a retry after a lost response does.
-        let sequences: Map<TopicPartition, i32> = Map.new()
-        let again = sequences.clone()
-        let first = c.produce_as(ProduceConfig {}, records, .Some(identity), mut sequences, .None).metadata
-        let second = c.produce_as(ProduceConfig {}, records, .Some(identity), mut again, .None).metadata
-        let resent_ok = second[0].offset == first[0].offset || second[0].offset == -1
-        std.test.assert_msg(resent_ok, "the resend answered with the first offset or -1: first ${first[0].offset}, resent ${second[0].offset}")
-        let batches = raw_batches(mut c, t.produce, 1, first[0].offset)?
-        let mine: Vec<kafka.records.RecordBatch> = []
-        for b in batches {
-            if b.producer_id == identity.producer_id {
-                mine.push(b.clone())
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let t = it_names()
+            let identity = init_idempotent_id()?
+            let records: Vec<ProducerRecord> = [ProducerRecord { topic: t.produce.clone(), partition: .Some(1), value: bytes("once") }]
+            // Both sends start from the same sequences, as a retry after a lost response does.
+            let sequences: Map<TopicPartition, i32> = Map.new()
+            let again = sequences.clone()
+            let first = produce_as(ProduceConfig {}, records, .Some(identity), mut sequences, .None).metadata
+            let second = produce_as(ProduceConfig {}, records, .Some(identity), mut again, .None).metadata
+            let resent_ok = second[0].offset == first[0].offset || second[0].offset == -1
+            std.test.assert_msg(resent_ok, "the resend answered with the first offset or -1: first ${first[0].offset}, resent ${second[0].offset}")
+            let batches = raw_batches(t.produce, 1, first[0].offset)?
+            let mine: Vec<kafka.records.RecordBatch> = []
+            for b in batches {
+                if b.producer_id == identity.producer_id {
+                    mine.push(b.clone())
+                }
             }
+            assert mine.len() == 1
         }
-        assert mine.len() == 1
     }
 }
 
@@ -451,13 +461,13 @@ fn topic_config(name: str, value: str) -> kafka.protocol.TopicConfig {
 }
 
 /// Every record in partition 0 of `topic`, from the start.
-fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Network } fails { ClientError } {
+fn read_partition(topic: str) -> Vec<ConsumerRecord> needs { Kafka } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(100) })
-    cons.assign(mut c, topic, .Some([0]), .Earliest)?
+    cons.assign(topic, .Some([0]), .Earliest)?
     let all: Vec<ConsumerRecord> = []
     let idle: u64 = 0
     while idle < 3 {
-        let got = cons.poll(mut c)?
+        let got = cons.poll()?
         if got.is_empty() {
             idle += 1
         }
@@ -471,65 +481,67 @@ fn read_partition(mut c: Client, topic: str) -> Vec<ConsumerRecord> needs { Netw
 @tag("it", "broker")
 test "broker: a compacted topic: gaps where records were removed, tombstones kept, and a group reads and commits across them" {
     provide { std.sys.Host, Network.Live } {
-        let c = it_client()?
-        defer c.close()
-        let topic = "it-compact-${std.sys.Clock.now()}"
-        let configs: Vec<kafka.protocol.TopicConfig> = [
-            topic_config("cleanup.policy", "compact"),
-            topic_config("segment.ms", "100"),
-            topic_config("min.cleanable.dirty.ratio", "0.001"),
-            topic_config("min.compaction.lag.ms", "0"),
-            topic_config("delete.retention.ms", "3600000"),
-        ]
-        c.create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), configs }], std.time.seconds(10), .CreateIfMissing)?
-        let names: Topic<str, str> = Topic { name: topic.clone() }
-        let w = names.writer()
-        // Separate batches, so compaction empties some of them and thins out another. The first is an
-        // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
-        let idempotent = Producer.new(c, ProducerConfig {})?
-        let _ = idempotent.send(mut c, [w.record("k1", "a")?])?
-        let _ = send_plain(mut c, [w.record("k2", "b")?])?
-        let _ = send_plain(mut c, [w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
-        // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
-        std.sys.Clock.sleep(std.time.millis(300))
-        let _ = send_plain(mut c, [w.record("roll", "r")?])?
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            let topic = "it-compact-${std.sys.Clock.now()}"
+            let configs: Vec<kafka.protocol.TopicConfig> = [
+                topic_config("cleanup.policy", "compact"),
+                topic_config("segment.ms", "100"),
+                topic_config("min.cleanable.dirty.ratio", "0.001"),
+                topic_config("min.compaction.lag.ms", "0"),
+                topic_config("delete.retention.ms", "3600000"),
+            ]
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(1), configs }], std.time.seconds(10), .CreateIfMissing)?
+            let names: Topic<str, str> = Topic { name: topic.clone() }
+            let w = names.writer()
+            // Separate batches, so compaction empties some of them and thins out another. The first is an
+            // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
+            let idempotent = Producer.new(ProducerConfig {})?
+            let _ = idempotent.send([w.record("k1", "a")?])?
+            let _ = send_plain([w.record("k2", "b")?])?
+            let _ = send_plain([w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
+            // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
+            std.sys.Clock.sleep(std.time.millis(300))
+            let _ = send_plain([w.record("roll", "r")?])?
 
-        // The cleaner runs every 15 s by default.
-        let deadline = deadline_in(90)
-        let compacted = loop {
-            let now = read_partition(mut c, topic)?
-            if now.len() == 4 || std.sys.Clock.now() >= deadline {
-                break now
-            }
-            std.sys.Clock.sleep(std.time.seconds(1))
-        }
-        let offsets: Vec<i64> = []
-        for r in compacted {
-            offsets.push(r.offset)
-        }
-        let want_offsets: Vec<i64> = [2, 4, 5, 6]
-        assert offsets == want_offsets
-        // Reading from the start begins at that empty batch, so the consumer above stepped past it.
-        let batches = raw_batches(mut c, topic, 0, 0)?
-        assert batches.len() >= 1 && batches[0].base_offset == 0 && batches[0].records.is_empty()
-
-        // A group reads the same, decodes the tombstone as a key without a value, and commits past the gaps.
-        let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}", topics: [topic.clone()], consumer: ConsumerConfig { max_wait: std.time.millis(100) } })?
-        defer g.close(mut c)
-        let seen: Vec<str> = []
-        let group_deadline = deadline_in(30)
-        while seen.len() < 4 && std.sys.Clock.now() < group_deadline {
-            let l = g.poll(mut c)?
-            for i in 0..l.len() {
-                match names.decode(l.records[i]) {
-                    .Ok(r) => seen.push("${r.key ?? "?"}=${r.value ?? "<tombstone>"}@${r.offset}")
-                    .Err(bad) => seen.push(bad.show())
+            // The cleaner runs every 15 s by default.
+            let deadline = deadline_in(90)
+            let compacted = loop {
+                let now = read_partition(topic)?
+                if now.len() == 4 || std.sys.Clock.now() >= deadline {
+                    break now
                 }
+                std.sys.Clock.sleep(std.time.seconds(1))
             }
-            let _ = g.commit(mut c, l.done())?
+            let offsets: Vec<i64> = []
+            for r in compacted {
+                offsets.push(r.offset)
+            }
+            let want_offsets: Vec<i64> = [2, 4, 5, 6]
+            assert offsets == want_offsets
+            // Reading from the start begins at that empty batch, so the consumer above stepped past it.
+            let batches = raw_batches(topic, 0, 0)?
+            assert batches.len() >= 1 && batches[0].base_offset == 0 && batches[0].records.is_empty()
+
+            // A group reads the same, decodes the tombstone as a key without a value, and commits past the gaps.
+            let g = GroupConsumer.new(GroupConfig { group_id: "it-compact-group-${std.sys.Clock.now()}", topics: [topic.clone()], consumer: ConsumerConfig { max_wait: std.time.millis(100) } })?
+            defer g.close()
+            let seen: Vec<str> = []
+            let group_deadline = deadline_in(30)
+            while seen.len() < 4 && std.sys.Clock.now() < group_deadline {
+                let l = g.poll()?
+                for i in 0..l.len() {
+                    match names.decode(l.records[i]) {
+                        .Ok(r) => seen.push("${r.key ?? "?"}=${r.value ?? "<tombstone>"}@${r.offset}")
+                        .Err(bad) => seen.push(bad.show())
+                    }
+                }
+                let _ = g.commit(l.done())?
+            }
+            let want: Vec<str> = ["k1=c@2", "k2=<tombstone>@4", "k3=d@5", "roll=r@6"]
+            assert seen == want
+            assert committed_offset(g.group.group_id, topic, 0)? == 7
         }
-        let want: Vec<str> = ["k1=c@2", "k2=<tombstone>@4", "k3=d@5", "roll=r@6"]
-        assert seen == want
-        assert c.committed_offset(g.group.group_id, topic, 0)? == 7
     }
 }

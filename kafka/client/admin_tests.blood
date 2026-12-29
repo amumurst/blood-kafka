@@ -12,110 +12,110 @@ fn admin_code(r: Result<(), ClientError>) -> Option<kafka.protocol.ErrorCode> {
 }
 
 /// The number of records in every partition of `topic`, read from the start.
-fn record_count(mut c: Client, topic: str) -> u64 needs { Network } fails { ClientError } {
+fn record_count(topic: str) -> u64 needs { Kafka } fails { ClientError } {
     let cons = Consumer.new(ConsumerConfig {})
-    cons.assign(mut c, topic, .None, .Earliest)?
+    cons.assign(topic, .None, .Earliest)?
     let n: u64 = 0
     for _ in 0..3u64 {
-        n += cons.poll(mut c)?.len()
+        n += cons.poll()?.len()
     }
     n
 }
 
 test "memory admin: a created topic has its partitions and takes records" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        c.create_topics([NewTopic { name: "orders", partitions: .Count(3) }, NewTopic { name: "defaults" }], std.time.seconds(10))?
-        let meta = send_plain(mut c, [ProducerRecord { topic: "orders", partition: .Some(2), value: bytes("a") }])?
-        assert meta[0].partition == 2 && meta[0].offset == 0
-        assert c.topic("orders") is .Some(t) && t.partitions.len() == 3
-        let names: Vec<str> = ["defaults"]
-        c.ensure_topics(names)?
-        // -1 takes the defaults: one partition (and one replica).
-        assert c.topic("defaults") is .Some(t) && t.partitions.len() == 1
-        assert record_count(mut c, "orders")? == 1
+        provide { Kafka.Live(memory_config()) } {
+            create_topics([NewTopic { name: "orders", partitions: .Count(3) }, NewTopic { name: "defaults" }], std.time.seconds(10))?
+            let meta = send_plain([ProducerRecord { topic: "orders", partition: .Some(2), value: bytes("a") }])?
+            assert meta[0].partition == 2 && meta[0].offset == 0
+            assert Kafka.topic("orders") is .Some(t) && t.partitions.len() == 3
+            let names: Vec<str> = ["defaults"]
+            Kafka.ensure_topics(names)?
+            // -1 takes the defaults: one partition (and one replica).
+            assert Kafka.topic("defaults") is .Some(t) && t.partitions.len() == 1
+            assert record_count("orders")? == 1
+        }
     }
 }
 
 test "memory admin: an existing topic fails with TOPIC_ALREADY_EXISTS unless CreateIfMissing" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        c.create_topics([NewTopic { name: "t", partitions: .Count(2) }], std.time.seconds(10))?
-        let again = try c.create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10))
-        assert admin_code(again) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
-        c.create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10), .CreateIfMissing)?
-        let names: Vec<str> = ["t"]
-        c.refresh_metadata(names)?
-        assert c.topic("t") is .Some(t) && t.partitions.len() == 2
+        provide { Kafka.Live(memory_config()) } {
+            create_topics([NewTopic { name: "t", partitions: .Count(2) }], std.time.seconds(10))?
+            let again = try create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10))
+            assert admin_code(again) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
+            create_topics([NewTopic { name: "t", partitions: .Count(5) }], std.time.seconds(10), .CreateIfMissing)?
+            let names: Vec<str> = ["t"]
+            Kafka.refresh_metadata(names)?
+            assert Kafka.topic("t") is .Some(t) && t.partitions.len() == 2
+        }
     }
 }
 
 test "memory admin: bad names and replication factors are refused, and nothing is created" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        // Zero or negative partition counts and replication factors don't compile (`PartitionCount`,
-        // `ReplicaCount`); tools/compile-fail/refined checks that.
-        // One broker can't hold three replicas.
-        assert admin_code(try c.create_topics([NewTopic { name: "r3", replication: .Factor(3) }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
-        assert admin_code(try c.create_topics([NewTopic { name: "no spaces" }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
-        assert admin_code(try c.create_topics([NewTopic { name: ".." }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
-        let refused: Vec<str> = ["r3"]
-        for name in refused {
-            let names: Vec<str> = [name.clone()]
-            assert (try c.ensure_topics(names)) is .Err(ClientError.UnknownTopic { .. })
+        provide { Kafka.Live(memory_config()) } {
+            // Zero or negative partition counts and replication factors don't compile (`PartitionCount`,
+            // `ReplicaCount`); tools/compile-fail/refined checks that.
+            // One broker can't hold three replicas.
+            assert admin_code(try create_topics([NewTopic { name: "r3", replication: .Factor(3) }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
+            assert admin_code(try create_topics([NewTopic { name: "no spaces" }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
+            assert admin_code(try create_topics([NewTopic { name: ".." }], std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.InvalidTopicException)
+            let refused: Vec<str> = ["r3"]
+            for name in refused {
+                let names: Vec<str> = [name.clone()]
+                assert (try Kafka.ensure_topics(names)) is .Err(ClientError.UnknownTopic { .. })
+            }
         }
     }
 }
 
 test "memory admin: CreateMode.Validate checks without creating" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        c.create_topics([NewTopic { name: "maybe", partitions: .Count(4) }], std.time.seconds(10), .Validate)?
-        let names: Vec<str> = ["maybe"]
-        assert (try c.ensure_topics(names)) is .Err(ClientError.UnknownTopic { .. })
-        assert admin_code(try c.create_topics([NewTopic { name: "maybe", replication: .Factor(2) }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
-        c.create_topics([NewTopic { name: "maybe" }], std.time.seconds(10))?
-        assert admin_code(try c.create_topics([NewTopic { name: "maybe" }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
+        provide { Kafka.Live(memory_config()) } {
+            create_topics([NewTopic { name: "maybe", partitions: .Count(4) }], std.time.seconds(10), .Validate)?
+            let names: Vec<str> = ["maybe"]
+            assert (try Kafka.ensure_topics(names)) is .Err(ClientError.UnknownTopic { .. })
+            assert admin_code(try create_topics([NewTopic { name: "maybe", replication: .Factor(2) }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.InvalidReplicationFactor)
+            create_topics([NewTopic { name: "maybe" }], std.time.seconds(10))?
+            assert admin_code(try create_topics([NewTopic { name: "maybe" }], std.time.seconds(10), .Validate)) == .Some(kafka.protocol.ErrorCode.TopicAlreadyExists)
+        }
     }
 }
 
 test "memory admin: deleting a topic drops its records and offsets, and metadata forgets it" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        c.create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?
-        let _ = send_plain(mut c, [memory_record(0, "a"), memory_record(0, "b")])?
-        assert commit_first_and_leave(mut c)?
-        assert MemoryControl.committed("g", "t", 0) == 1
+        provide { Kafka.Live(memory_config()) } {
+            create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            assert commit_first_and_leave()?
+            assert MemoryControl.committed("g", "t", 0) == 1
 
-        let names: Vec<str> = ["t"]
-        c.delete_topics(names, std.time.seconds(10))?
-        assert c.topic("t").is_none()
-        assert MemoryControl.committed("g", "t", 0) == -1
-        let gone = try send_plain(mut c, [memory_record(0, "c")])
-        assert gone is .Err(ClientError.UnknownTopic { .. })
-        assert admin_code(try c.delete_topics(names, std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.UnknownTopicOrPartition)
+            let names: Vec<str> = ["t"]
+            delete_topics(names, std.time.seconds(10))?
+            assert Kafka.topic("t").is_none()
+            assert MemoryControl.committed("g", "t", 0) == -1
+            let gone = try send_plain([memory_record(0, "c")])
+            assert gone is .Err(ClientError.UnknownTopic { .. })
+            assert admin_code(try delete_topics(names, std.time.seconds(10))) == .Some(kafka.protocol.ErrorCode.UnknownTopicOrPartition)
 
-        // A topic of the same name starts empty.
-        c.create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?
-        assert record_count(mut c, "t")? == 0
+            // A topic of the same name starts empty.
+            create_topics([NewTopic { name: "t", partitions: .Count(1) }], std.time.seconds(10))?
+            assert record_count("t")? == 0
+        }
     }
 }
 
 test "memory admin: a request that reached a former controller is sent again" {
     provide { std.sys.Clock.Test, Network.Memory } {
-        let c = memory_client()?
-        defer c.close()
-        MemoryControl.error_next(kafka.protocol.CREATE_TOPICS.key, .NotController)
-        c.create_topics([NewTopic { name: "t" }], std.time.seconds(10))?
-        assert MemoryControl.requests(kafka.protocol.CREATE_TOPICS.key) == 2
-        MemoryControl.error_next(kafka.protocol.DELETE_TOPICS.key, .NotController)
-        let names: Vec<str> = ["t"]
-        c.delete_topics(names, std.time.seconds(10))?
-        assert MemoryControl.requests(kafka.protocol.DELETE_TOPICS.key) == 2
+        provide { Kafka.Live(memory_config()) } {
+            MemoryControl.error_next(kafka.protocol.CREATE_TOPICS.key, .NotController)
+            create_topics([NewTopic { name: "t" }], std.time.seconds(10))?
+            assert MemoryControl.requests(kafka.protocol.CREATE_TOPICS.key) == 2
+            MemoryControl.error_next(kafka.protocol.DELETE_TOPICS.key, .NotController)
+            let names: Vec<str> = ["t"]
+            delete_topics(names, std.time.seconds(10))?
+            assert MemoryControl.requests(kafka.protocol.DELETE_TOPICS.key) == 2
+        }
     }
 }

@@ -117,7 +117,7 @@ pub struct RecordMetadata {
 /// Why a `Producer.send` didn't write every record, and what became of each one.
 ///
 /// `send` takes the records by value, and on failure hands back only those that weren't written, so the
-/// natural retry, `p.send(mut c, e.unsent)`, can't write anything twice. Records that may or may not have
+/// natural retry, `p.send(e.unsent)`, can't write anything twice. Records that may or may not have
 /// been written are kept apart in `in_doubt`, because there resending risks a duplicate and dropping
 /// risks a loss, and only the caller can choose.
 pub struct SendError {
@@ -263,26 +263,26 @@ fn instant_after(start: u64, d: std.time.Duration) -> u64 {
 /// `ensure_topics`, waiting until `deadline` (a `Clock.now` reading) for topics that may still appear,
 /// such as one being created or electing its first leaders. A topic the broker refuses for good fails
 /// at once.
-fn Client.await_topics(mut c: Client, topics: [str], deadline: u64) needs { Network, std.sys.Clock } fails { ClientError } {
+fn await_topics(topics: [str], deadline: u64) needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
-        let loaded = try c.ensure_topics(topics)
+        let loaded = try Kafka.ensure_topics(topics)
         match move loaded {
             .Ok(_) => return
             .Err(e) => {
-                if !e.is_retriable() || std.sys.Clock.now() >= deadline {
+                if !e.is_retriable() || Kafka.now() >= deadline {
                     fail e
                 }
                 attempt += 1
-                c.back_off(attempt, deadline)
+                Kafka.back_off(attempt, deadline)
             }
         }
     }
 }
 
-fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>, transactional_id: Option<str>) -> Produced needs { Network, std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+fn produce_as(config: ProduceConfig, records: [ProducerRecord], identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>, transactional_id: Option<str>) -> Produced needs { Kafka } {
+    let started = Kafka.now()
+    let now_ms = Kafka.wall_ms()
     let out = Produced { metadata: [], fates: Vec.filled(records.len(), Fate.Unsent), cause: .None }
     let timestamps: Vec<i64> = []
     let waiting: Vec<u64> = []
@@ -301,11 +301,11 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
     let attempt: u32 = 0
     loop {
         if !waiting.is_empty() {
-            c.place(records, mut waiting, mut batches, mut a, identity, mut sequences)
+            place(records, mut waiting, mut batches, mut a, identity, mut sequences)
         }
         let nodes: Vec<kafka.protocol.NodeId> = []
         for b in batches {
-            let led = try partition_leader(c, b.topic, b.partition)
+            let led = try partition_leader(b.topic, b.partition)
             match move led {
                 .Ok(node) => {
                     if !nodes.contains(node) {
@@ -317,11 +317,11 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
             }
         }
         for node in nodes {
-            c.produce_to(node, config, identity, transactional_id, records, timestamps, batches, mut out, mut a)
+            produce_to(node, config, identity, transactional_id, records, timestamps, batches, mut out, mut a)
         }
         batches = std.mem.take(mut a.retry)
         attempt += 1
-        let now = std.sys.Clock.now()
+        let now = Kafka.now()
         if now >= deadline {
             for b in move std.mem.take(mut batches) {
                 a.refused.push(b)
@@ -335,7 +335,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
             break
         }
         let until = if batches.is_empty() { blocked } else if waiting.is_empty() { deadline } else { std.num.min(blocked, deadline) }
-        c.back_off(attempt, until)
+        Kafka.back_off(attempt, until)
         if batches.is_empty() {
             continue
         }
@@ -345,7 +345,7 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
                 names.push(b.topic.clone())
             }
         }
-        let refreshed = try c.refresh_metadata(names)
+        let refreshed = try Kafka.refresh_metadata(names)
         if refreshed is .Err(e) && !e.is_retriable() {
             for b in move std.mem.take(mut batches) {
                 a.refuse(b, e.clone())
@@ -358,16 +358,16 @@ fn Client.produce_as(mut c: Client, config: ProduceConfig, records: [ProducerRec
 
 /// Moves the waiting records whose topics are known into batches, loading metadata for those that
 /// aren't. Records of a topic the broker refuses for good (not authorized, invalid name) are given up.
-fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>) needs { Network, std.sys.Clock } {
+fn place(records: [ProducerRecord], mut waiting: Vec<u64>, mut batches: Vec<PartitionBatch>, mut a: Attempts, identity: Option<ProducerIdentity>, mut sequences: Map<TopicPartition, i32>) needs { Kafka } {
     let missing: Vec<str> = []
     for i in waiting {
         let t = records[i].topic
-        if c.topic(t).is_none() && !missing.contains(t) {
+        if Kafka.partition_count(t).is_none() && !missing.contains(t) {
             missing.push(t.clone())
         }
     }
     if !missing.is_empty() {
-        let refreshed = try c.refresh_metadata(missing)
+        let refreshed = try Kafka.refresh_metadata(missing)
         if refreshed is .Err(e) {
             if !e.is_retriable() {
                 waiting.clear()
@@ -381,13 +381,13 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
     let still: Vec<u64> = []
     for i in waiting {
         let t = records[i].topic
-        if c.topic(t).is_some() {
+        if Kafka.partition_count(t).is_some() {
             ready.push(i)
             continue
         }
         // A topic that may still appear (being created, electing leaders) is waited for; one the broker
         // refuses for good fails its records with the broker's error.
-        let error = c.topic_errors.lookup(t) ?? kafka.protocol.ErrorCode.UnknownTopicOrPartition
+        let error = Kafka.topic_error(t) ?? kafka.protocol.ErrorCode.UnknownTopicOrPartition
         if error.is_retriable() {
             still.push(i)
             a.last = .Some(ClientError.UnknownTopic { topic: t.clone() })
@@ -399,7 +399,7 @@ fn Client.place(mut c: Client, records: [ProducerRecord], mut waiting: Vec<u64>,
     if ready.is_empty() {
         return
     }
-    let placed = try c.partition_some(records, ready, std.sys.Clock.now())
+    let placed = try partition_some(records, ready, Kafka.now())
     match move placed {
         .Ok(fresh) => {
             if identity.is_some() {
@@ -451,23 +451,28 @@ fn Produced.settle(mut out: Produced, move a: Attempts, identity: Option<Produce
 }
 
 /// Groups records by target partition, choosing partitions the way the Java client does for keyed records.
-fn Client.partition_records(c: Client, records: [ProducerRecord], seed: u64) -> Vec<PartitionBatch> fails { ClientError } {
+fn partition_records(records: [ProducerRecord], seed: u64) -> Vec<PartitionBatch> needs { Kafka } fails { ClientError } {
     let all: Vec<u64> = []
     for i in 0..records.len() {
         all.push(i)
     }
-    c.partition_some(records, all, seed)?
+    partition_some(records, all, seed)?
 }
 
 /// `partition_records` for the records at positions `which`.
-fn Client.partition_some(c: Client, records: [ProducerRecord], which: [u64], seed: u64) -> Vec<PartitionBatch> fails { ClientError } {
+fn partition_some(records: [ProducerRecord], which: [u64], seed: u64) -> Vec<PartitionBatch> needs { Kafka } fails { ClientError } {
     let batches: Vec<PartitionBatch> = []
     // Keyless records without a partition share one partition per topic per call (sticky), as in the Java client.
     let sticky: Map<str, i32> = Map.new()
+    let counts: Map<str, u64> = Map.new()
     for i in which {
         let r = records[i]
-        let .Some(info) = c.topic(r.topic) else { fail ClientError.UnknownTopic { topic: r.topic.clone() } }
-        let count = info.partitions.len().to_u32()
+        if !counts.contains(r.topic) {
+            let .Some(n) = Kafka.partition_count(r.topic) else { fail ClientError.UnknownTopic { topic: r.topic.clone() } }
+            counts.insert(r.topic.clone(), n)
+        }
+        let partitions = counts.get(r.topic) ?? 0
+        let count = partitions.to_u32()
         let partition: i32 = match r.partition {
             .Some(p) => p
             .None => match r.key {
@@ -480,7 +485,7 @@ fn Client.partition_some(c: Client, records: [ProducerRecord], which: [u64], see
                 }
             }
         }
-        if partition < 0 || partition.to_u64() >= info.partitions.len() {
+        if partition < 0 || partition.to_u64() >= partitions {
             fail ClientError.UnknownTopic { topic: "${r.topic} partition $partition" }
         }
         let found = for b in mut batches {
@@ -517,8 +522,7 @@ fn resequence_after(code: kafka.protocol.ErrorCode) -> Resequence {
 
 /// Sends every batch led by `node` in one Produce request, and sorts each into written, to retry, or
 /// refused. A request that may have reached the broker without an answer leaves its batches in doubt.
-fn Client.produce_to(
-    mut c: Client,
+fn produce_to(
     node: kafka.protocol.NodeId,
     config: ProduceConfig,
     identity: Option<ProducerIdentity>,
@@ -528,13 +532,13 @@ fn Client.produce_to(
     batches: [PartitionBatch],
     mut out: Produced,
     mut a: Attempts,
-) needs { Network } {
+) needs { Kafka } {
     let mine: Vec<u64> = []
     let names: Vec<str> = []
     let parts: Vec<kafka.protocol.PartitionProduceData> = []
     for bi in 0..batches.len() {
         let b = batches[bi]
-        if c.leader_of(b.topic, b.partition) != .Some(node) {
+        if Kafka.leader_of(b.topic, b.partition) != .Some(node) {
             continue
         }
         let rs: Vec<kafka.records.NewRecord> = []
@@ -560,7 +564,7 @@ fn Client.produce_to(
     let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.TopicProduceData { topic, partitions } }
     let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: acks_code(config.acks), timeout_ms: wire_ms(config.ack_timeout), topics }
     if config.acks == .FireAndForget {
-        let sent = try send_only(mut c, node) { h => kafka.protocol.encode_produce_request(h, req) }
+        let sent = try send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }
         match move sent {
             .Ok(_) => {
                 for bi in mine {
@@ -574,7 +578,7 @@ fn Client.produce_to(
         }
         return
     }
-    let called = try call(mut c, node, default_options()) { h => kafka.protocol.encode_produce_request(h, req) }
+    let called = try call(node, default_options()) { h => kafka.protocol.encode_produce_request(h, req) }
     let reply = match move called {
         .Ok(r) => r
         .Err(e) => {
@@ -697,10 +701,10 @@ pub struct Producer {
     priv sequences: Map<TopicPartition, i32>
 }
 
-/// A producer for the cluster `c` talks to. Fails if `config.ack_timeout` isn't shorter than the
+/// A producer for the cluster `Kafka` talks to. Fails if `config.ack_timeout` isn't shorter than the
 /// client's `request_timeout`: the client would give up on replies the broker may still send.
-pub fn Producer.new(c: Client, config: ProducerConfig) -> Producer fails { ClientError } {
-    check_ack_timeout(c, config.ack_timeout)?
+pub fn Producer.new(config: ProducerConfig) -> Producer needs { Kafka } fails { ClientError } {
+    check_ack_timeout(config.ack_timeout)?
     Producer { config, identity: .None, sequences: Map.new() }
 }
 
@@ -731,14 +735,14 @@ pub fn Producer.epoch(p: Producer) -> Option<i16> {
 /// were. Sending `unsent` again never duplicates. The producer keeps its id and sequences across a
 /// failure unless a batch may have been written without an answer; then it starts its sequences over
 /// at the next epoch, as the Java client does.
-pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Network, std.sys.Clock } fails { SendError } {
+pub fn Producer.send(mut p: Producer, move records: Vec<ProducerRecord>) -> Vec<RecordMetadata> needs { Kafka } fails { SendError } {
     if p.config.delivery != .Idempotent {
         let none: Map<TopicPartition, i32> = Map.new()
-        let done = c.produce_as(p.config.request(), records, .None, mut none, .None)
+        let done = produce_as(p.config.request(), records, .None, mut none, .None)
         return sent_or_handed_back(records, done)?
     }
     if p.identity.is_none() {
-        let got = try c.init_producer_id()
+        let got = try init_idempotent_id()
         match move got {
             .Ok(identity) => {
                 p.identity = .Some(identity)
@@ -750,7 +754,7 @@ pub fn Producer.send(mut p: Producer, mut c: Client, move records: Vec<ProducerR
             }
         }
     }
-    let done = c.produce_as(p.config.request(), records, p.identity, mut p.sequences, .None)
+    let done = produce_as(p.config.request(), records, p.identity, mut p.sequences, .None)
     p.resequence(done.resequence)
     sent_or_handed_back(records, done)?
 }
@@ -802,27 +806,28 @@ fn sent_or_handed_back(move records: Vec<ProducerRecord>, move done: Produced) -
 }
 
 /// Asks any broker for a new idempotent producer id, retrying while the broker isn't ready.
-fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, std.sys.Clock } fails { ClientError } {
+fn init_idempotent_id() -> ProducerIdentity needs { Kafka } fails { ClientError } {
     let attempt: u32 = 0
     loop {
-        let reply = call_any(mut c) { h => kafka.protocol.encode_init_producer_id_request(h, .None, std.i32.MAX, -1, -1) }?
+        let reply = call_any { h => kafka.protocol.encode_init_producer_id_request(h, .None, std.i32.MAX, -1, -1) }?
         let r = try { kafka.protocol.decode_init_producer_id_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("init producer id response", move e)
         }
         let .Some(error) = r.error else {
             return ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch }
         }
-        if !error.is_retriable() || attempt >= c.config.retries {
+        if !error.is_retriable() || attempt >= Kafka.settings().retries {
             fail ClientError.Broker { context: "init producer id", error, message: .None }
         }
         attempt += 1
-        c.retry_wait(attempt)
+        retry_wait(attempt)
     }
 }
 
 /// Fails unless `ack_timeout` is shorter than the client's `request_timeout`.
-priv fn check_ack_timeout(c: Client, ack_timeout: std.time.Duration) fails { ClientError } {
-    if !shorter(ack_timeout, c.config.request_timeout) {
-        fail config_error("The producer's ack_timeout (${show_duration(ack_timeout)}) must be shorter than the client's request_timeout (${show_duration(c.config.request_timeout)}), or the client gives up on replies the broker may still send.")
+priv fn check_ack_timeout(ack_timeout: std.time.Duration) needs { Kafka } fails { ClientError } {
+    let request_timeout = Kafka.settings().request_timeout
+    if !shorter(ack_timeout, request_timeout) {
+        fail config_error("The producer's ack_timeout (${show_duration(ack_timeout)}) must be shorter than the client's request_timeout (${show_duration(request_timeout)}), or the client gives up on replies the broker may still send.")
     }
 }
