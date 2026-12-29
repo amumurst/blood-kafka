@@ -138,6 +138,18 @@ def out(name: String, a: Array[Byte]) = println(s"$name ${hex(a)}")
   out("java_subscription_v0", bytes(ConsumerProtocol.serializeSubscription(new ConsumerPartitionAssignor.Subscription(List("orders").asJava), 0.toShort)))
   out("java_assignment_v0", bytes(ConsumerProtocol.serializeAssignment(new ConsumerPartitionAssignor.Assignment(
     List(new TopicPartition("orders", 0), new TopicPartition("orders", 2)).asJava), 0.toShort)))
+  // The assignors' user data after an assignment of orders 0 and 2 in generation 5.
+  val handed = new ConsumerPartitionAssignor.Assignment(List(new TopicPartition("orders", 0), new TopicPartition("orders", 2)).asJava)
+  val groupMeta = new org.apache.kafka.clients.consumer.ConsumerGroupMetadata("g", 5, "m-1", java.util.Optional.empty[String]())
+  val sticky = new org.apache.kafka.clients.consumer.StickyAssignor()
+  sticky.onAssignment(handed, groupMeta)
+  out("java_sticky_user_data", bytes(sticky.subscriptionUserData(Set("orders").asJava)))
+  val coop = new org.apache.kafka.clients.consumer.CooperativeStickyAssignor()
+  coop.onAssignment(handed, groupMeta)
+  out("java_cooperative_user_data", bytes(coop.subscriptionUserData(Set("orders").asJava)))
+  // What a cooperative-sticky member owning orders 0 and 2 in generation 5 sends (version 3, no rack).
+  out("java_cooperative_subscription", bytes(ConsumerProtocol.serializeSubscription(new ConsumerPartitionAssignor.Subscription(
+    List("orders").asJava, coop.subscriptionUserData(Set("orders").asJava), handed.partitions(), 5, java.util.Optional.empty[String]()))))
 
 @main def admin(): Unit =
   val topics = new CreateTopicsRequestData.CreatableTopicCollection()

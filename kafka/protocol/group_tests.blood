@@ -13,7 +13,7 @@ test "FindCoordinator v3 round trip" {
 }
 
 test "JoinGroup v6 round trip" {
-    let sub = encode_subscription(Subscription { topics: ["orders"] })
+    let sub = encode_subscription(Subscription { topics: ["orders"], version: 0 })
     assert sub == hex("00000000000100066f7264657273ffffffff")
     let protocols: Vec<GroupProtocol> = [GroupProtocol { name: "range", metadata: sub }]
     let req = JoinGroupRequest { group_id: "my-group", session_timeout_ms: 45000, rebalance_timeout_ms: 300000, member_id: "", protocols }
@@ -87,13 +87,45 @@ test "reads subscriptions and assignments the Java client writes, v0 and v3" {
     assert s3.topics.len() == 2
     assert s3.topics[1] == "users"
     assert s3.user_data.is_none()
+    let owned: Vec<i32> = [1]
+    assert s3.owned_partitions[0].topic == "orders"
+    assert s3.owned_partitions[0].partitions == owned
+    assert s3.generation_id == 4
+    assert s3.rack_id == .Some("rack-a")
+    assert s3.version == 3
+    let again = Subscription { topics: ["orders", "users"], owned_partitions: [TopicPartitions { topic: "orders", partitions: owned }], generation_id: 4, rack_id: .Some("rack-a") }
+    assert encode_subscription(again) == hex("00030000000200066f726465727300057573657273ffffffff0000000100066f726465727300000001000000010000000400067261636b2d61")
+    let s0 = decode_subscription(hex("00000000000100066f7264657273ffffffff"))?
+    assert s0.version == 0
+    assert s0.owned_partitions.is_empty()
+    assert s0.generation_id == -1
+    assert s0.rack_id.is_none()
     let a3 = decode_assignment(hex("00030000000100066f7264657273000000020000000000000002ffffffff"))?
     assert a3.partitions[0].topic == "orders"
     let want: Vec<i32> = [0, 2]
     assert a3.partitions[0].partitions == want
-    let ours = encode_assignment(Assignment { partitions: [TopicPartitions { topic: "orders", partitions: want }] })
-    assert ours == hex("00000000000100066f7264657273000000020000000000000002ffffffff")
+    let ours = encode_assignment(Assignment { partitions: [TopicPartitions { topic: "orders", partitions: want.clone() }] })
+    assert ours == hex("00030000000100066f7264657273000000020000000000000002ffffffff")
+    assert decode_assignment(hex("00000000000100066f7264657273000000020000000000000002ffffffff"))?.partitions[0].partitions == want
     assert decode_assignment([])?.partitions.is_empty()
+}
+
+test "writes the sticky and cooperative-sticky user data the Java assignors write" {
+    let want: Vec<i32> = [0, 2]
+    let tps: Vec<TopicPartitions> = [TopicPartitions { topic: "orders", partitions: want.clone() }]
+    let sticky = encode_sticky_user_data(tps, 5)
+    assert sticky == hex("0000000100066f726465727300000002000000000000000200000005")
+    let .Some((back, generation)) = decode_sticky_user_data(sticky) else { assert false; return }
+    assert back[0].partitions == want
+    assert generation == 5
+    // Version 0 had no generation.
+    let .Some((_, none)) = decode_sticky_user_data(hex("0000000100066f7264657273000000020000000000000002")) else { assert false; return }
+    assert none == -1
+    assert decode_sticky_user_data(hex("ff")).is_none()
+    assert encode_cooperative_user_data(5) == hex("00000005")
+    assert decode_cooperative_user_data(hex("00000005")) == .Some(5)
+    let sub = Subscription { topics: ["orders"], user_data: .Some(encode_cooperative_user_data(5)), owned_partitions: tps, generation_id: 5 }
+    assert encode_subscription(sub) == hex("00030000000100066f726465727300000004000000050000000100066f726465727300000002000000000000000200000005ffff")
 }
 
 test "static membership floors follow the API" {

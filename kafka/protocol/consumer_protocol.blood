@@ -1,16 +1,30 @@
 /// The "consumer" group protocol's member metadata and assignments, carried as opaque bytes in
-/// JoinGroup and SyncGroup. Versioned (an i16 prefix) but never flexible. We write v0 and read any
-/// version, ignoring fields we don't use, so we can share a group with Java consumers.
+/// JoinGroup and SyncGroup. Versioned (an i16 prefix) but never flexible. We write version 3, as the
+/// Java client does, and read any version: a newer one is read as version 3, since each version only
+/// adds fields at the end.
 namespace kafka.protocol
+
+/// The newest version of `ConsumerProtocolSubscription` and `ConsumerProtocolAssignment`.
+pub const CONSUMER_PROTOCOL_VERSION: i16 = 3
 
 pub struct TopicPartitions {
     pub topic: str
     pub partitions: Vec<i32>
 }
 
+/// What a member sends in JoinGroup for one assignor.
 pub struct Subscription {
     pub topics: Vec<str>
+    /// The assignor's own data (Java's `subscriptionUserData`).
     pub user_data: Option<Vec<u8>> = .None
+    /// Version 1+: the partitions the member owns now (KIP-429); empty for an eager member.
+    pub owned_partitions: Vec<TopicPartitions> = []
+    /// Version 2+: the generation the member last joined, -1 for none.
+    pub generation_id: i32 = -1
+    /// Version 3+: the member's rack (`client.rack`).
+    pub rack_id: Option<str> = .None
+    /// The version written, or read.
+    pub version: i16 = CONSUMER_PROTOCOL_VERSION
 }
 
 pub struct Assignment {
@@ -18,39 +32,71 @@ pub struct Assignment {
     pub user_data: Option<Vec<u8>> = .None
 }
 
-pub fn encode_subscription(s: Subscription) -> Vec<u8> {
-    let e = kafka.wire.Encoder.new()
-    e.i16(0)
-    e.array_len(s.topics.len())
-    for t in s.topics {
-        e.string(t)
-    }
-    e.nullable_bytes(s.user_data)
-    e.into_vec()
-}
-
-pub fn decode_subscription(bytes: [u8]) -> Subscription fails { kafka.wire.Error } {
-    let d = kafka.wire.Decoder.new(bytes)
-    let _version = d.i16()?
-    let topics: Vec<str> = []
-    for _ in 0..(d.array_len()? ?? 0) {
-        topics.push(d.string()?)
-    }
-    let user_data: Option<Vec<u8>> = if d.is_empty() { .None } else { d.nullable_bytes()? }
-    Subscription { topics, user_data }
-}
-
-pub fn encode_assignment(a: Assignment) -> Vec<u8> {
-    let e = kafka.wire.Encoder.new()
-    e.i16(0)
-    e.array_len(a.partitions.len())
-    for tp in a.partitions {
+priv fn encode_topic_partitions(mut e: kafka.wire.Encoder, tps: [TopicPartitions]) {
+    e.array_len(tps.len())
+    for tp in tps {
         e.string(tp.topic)
         e.array_len(tp.partitions.len())
         for p in tp.partitions {
             e.i32(p)
         }
     }
+}
+
+priv fn decode_topic_partitions(mut d: kafka.wire.Decoder) -> Vec<TopicPartitions> fails { kafka.wire.Error } {
+    let out: Vec<TopicPartitions> = []
+    for _ in 0..(d.array_len()? ?? 0) {
+        let topic = d.string()?
+        let ps: Vec<i32> = []
+        for _ in 0..(d.array_len()? ?? 0) {
+            ps.push(d.i32()?)
+        }
+        out.push(TopicPartitions { topic, partitions: ps })
+    }
+    out
+}
+
+/// `s` in `s.version` (0 to 3), as Java's `ConsumerProtocol.serializeSubscription`.
+pub fn encode_subscription(s: Subscription) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    e.i16(s.version)
+    e.array_len(s.topics.len())
+    for t in s.topics {
+        e.string(t)
+    }
+    e.nullable_bytes(s.user_data)
+    if s.version >= 1 {
+        encode_topic_partitions(mut e, s.owned_partitions)
+    }
+    if s.version >= 2 {
+        e.i32(s.generation_id)
+    }
+    if s.version >= 3 {
+        e.nullable_string(s.rack_id)
+    }
+    e.into_vec()
+}
+
+pub fn decode_subscription(bytes: [u8]) -> Subscription fails { kafka.wire.Error } {
+    let d = kafka.wire.Decoder.new(bytes)
+    let read = d.i16()?
+    let version = if read > CONSUMER_PROTOCOL_VERSION { CONSUMER_PROTOCOL_VERSION } else { read }
+    let topics: Vec<str> = []
+    for _ in 0..(d.array_len()? ?? 0) {
+        topics.push(d.string()?)
+    }
+    let user_data: Option<Vec<u8>> = if d.is_empty() { .None } else { d.nullable_bytes()? }
+    let owned_partitions = if version >= 1 && !d.is_empty() { decode_topic_partitions(mut d)? } else { Vec.new() }
+    let generation_id = if version >= 2 && !d.is_empty() { d.i32()? } else { -1 }
+    let rack_id: Option<str> = if version >= 3 && !d.is_empty() { d.nullable_string()? } else { .None }
+    Subscription { topics, user_data, owned_partitions, generation_id, rack_id, version }
+}
+
+/// `a` in version 3 (whose fields are those of version 0), as the Java client writes it.
+pub fn encode_assignment(a: Assignment) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    e.i16(CONSUMER_PROTOCOL_VERSION)
+    encode_topic_partitions(mut e, a.partitions)
     e.nullable_bytes(a.user_data)
     e.into_vec()
 }
@@ -62,15 +108,44 @@ pub fn decode_assignment(bytes: [u8]) -> Assignment fails { kafka.wire.Error } {
     }
     let d = kafka.wire.Decoder.new(bytes)
     let _version = d.i16()?
-    let partitions: Vec<TopicPartitions> = []
-    for _ in 0..(d.array_len()? ?? 0) {
-        let topic = d.string()?
-        let ps: Vec<i32> = []
-        for _ in 0..(d.array_len()? ?? 0) {
-            ps.push(d.i32()?)
-        }
-        partitions.push(TopicPartitions { topic, partitions: ps })
-    }
+    let partitions = decode_topic_partitions(mut d)?
     let user_data: Option<Vec<u8>> = if d.is_empty() { .None } else { d.nullable_bytes()? }
     Assignment { partitions, user_data }
+}
+
+/// The `sticky` assignor's user data (Java's `StickyAssignor`, schema V1, no version prefix): the
+/// member's last assignment and its generation. The eager sticky assignor carries what it owned here,
+/// since an eager member gives up its partitions before it joins.
+pub fn encode_sticky_user_data(partitions: [TopicPartitions], generation: i32) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    encode_topic_partitions(mut e, partitions)
+    e.i32(generation)
+    e.into_vec()
+}
+
+/// What `encode_sticky_user_data` wrote, or Java's V0 (no generation: -1). `.None` if it is neither,
+/// which Java reads as nothing owned.
+pub fn decode_sticky_user_data(bytes: [u8]) -> Option<(Vec<TopicPartitions>, i32)> {
+    let d = kafka.wire.Decoder.new(bytes)
+    let read = try {
+        let tps = decode_topic_partitions(mut d)?
+        let generation = if d.is_empty() { -1 } else { d.i32()? }
+        (tps, generation)
+    }
+    read.ok()
+}
+
+/// The `cooperative-sticky` assignor's user data (Java's `CooperativeStickyAssignor`): the generation
+/// of its last assignment, for members that read subscriptions older than version 2.
+pub fn encode_cooperative_user_data(generation: i32) -> Vec<u8> {
+    let e = kafka.wire.Encoder.new()
+    e.i32(generation)
+    e.into_vec()
+}
+
+/// What `encode_cooperative_user_data` wrote; `.None` without one.
+pub fn decode_cooperative_user_data(bytes: [u8]) -> Option<i32> {
+    let d = kafka.wire.Decoder.new(bytes)
+    let read = try d.i32()
+    read.ok()
 }
