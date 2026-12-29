@@ -222,11 +222,22 @@ priv fn open_txn(mut p: TransactionalProducer) -> Txn needs { Kafka } fails { Cl
 }
 
 /// The outcome of a transaction that couldn't start.
-priv fn TransactionalProducer.not_started(p: TransactionalProducer, move e: ClientError) -> TxnOutcome {
+priv fn TransactionalProducer.not_started(p: TransactionalProducer, move e: ClientError) -> TxnOutcome needs { Kafka } {
     if p.state is .Fenced { .. } {
-        return .Fenced { error: e }
+        return noted(p, .Fenced { error: e })
     }
-    .Aborted { reason: e }
+    noted(p, .Aborted { reason: e })
+}
+
+/// `outcome`, reported to `Kafka.Observed` as `Event.TransactionEnded`.
+priv fn noted(p: TransactionalProducer, move outcome: TxnOutcome) -> TxnOutcome needs { Kafka } {
+    let end: TxnEnd = match outcome {
+        .Committed => .Committed
+        .Aborted { .. } => .Aborted
+        .Fenced { .. } => .Fenced
+    }
+    Kafka.event(.TransactionEnded { transactional_id: p.transactional_id.clone(), end })
+    outcome
 }
 
 /// Sends `g`'s offsets with `done` as part of `t`. A stale `done` (a later poll superseded its lease)
@@ -252,7 +263,7 @@ priv fn finish_txn(mut p: TransactionalProducer, move t: Txn, move ran: Result<(
         .Ok(_) => {
             let committed = try p.commit_txn()
             match move committed {
-                .Ok(_) => return .Committed
+                .Ok(_) => return noted(p, .Committed)
                 .Err(e) => e
             }
         }
@@ -260,7 +271,8 @@ priv fn finish_txn(mut p: TransactionalProducer, move t: Txn, move ran: Result<(
         // own leaves it open, for a plain EndTxn abort.
         .Err(e) => e
     }
-    p.abort_with(reason)
+    let outcome = p.abort_with(reason)
+    noted(p, outcome)
 }
 
 /// Aborts after `reason`, and says how the transaction ended.
@@ -354,6 +366,9 @@ priv fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer) nee
             .None => kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error: .Some(.NetworkException), producer_id: -1, producer_epoch: -1 }
         }
         let .Some(error) = r.error else {
+            if p.identity.is_some() {
+                Kafka.event(.EpochBumped { producer_id: r.producer_id, epoch: r.producer_epoch })
+            }
             p.identity = .Some(ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch })
             p.sequences = Map.new()
             return

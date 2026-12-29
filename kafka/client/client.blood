@@ -128,6 +128,14 @@ pub service Kafka {
     /// Sleeps the backoff before retry number `attempt` (from 1), but not past `deadline` (a `now`
     /// reading). Every retry in the client waits this way.
     priv fn back_off(attempt: u32, deadline: u64);
+    /// Starts (or stops) keeping the events the cluster makes, for `Kafka.Observed`. Off by default, so
+    /// `Kafka.Live` alone keeps none.
+    priv fn observe(on: bool);
+    /// The events kept since the last call, oldest first.
+    priv fn take_events() -> Vec<Event>;
+    /// An event of the library code above the cluster (a rebalance, a transaction): `Kafka.Live` drops
+    /// it, `Kafka.Observed` emits it.
+    priv fn event(e: Event);
 }
 
 /// Where a request goes: a broker by node id, or one of the bootstrap servers (by position), which
@@ -188,6 +196,9 @@ priv linear struct Cluster {
     /// Servers whose last connection failed or broke, by `host:port`: how often in a row, and when the next
     /// attempt may start.
     reconnects: Map<str, Reconnect>
+    /// Whether `Kafka.Observed` is on top, so events are kept in `events` until it takes them.
+    observed: bool
+    events: Vec<Event>
 }
 
 /// A server's failed connections in a row, and the `Clock.now` reading before which it isn't dialled again.
@@ -300,6 +311,18 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
         let wait = cell.with_mutex { c => c.retry_backoff_ns(attempt) }
         sleep_until(wait, deadline)
     }
+    fn observe(on: bool) {
+        cell.with_mutex { c =>
+            c.observed = on
+            c.events.clear()
+        }
+    }
+    fn take_events() -> Vec<Event> {
+        cell.with_mutex { c => std.mem.take(mut c.events) }
+    }
+    fn event(e: Event) {
+        let _ = e
+    }
 }
 
 /// Connects (see `Cluster.connect`) and puts the cluster behind a lock.
@@ -327,7 +350,7 @@ priv fn Cluster.connect(move config: ClientConfig) -> Cluster needs { Network, s
     let bootstrap = try { parse_bootstrap(config.bootstrap)? } catch { e => fail ClientError.Config { error: e } }
     let seed = try { Network.entropy(8)? } catch { e => fail conn_error(move e) }
     let rng = std.rand.seeded(if seed.len() >= 8 { std.bytes.load_u64_le(seed, 0) } else { 0 })
-    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new(), refreshed_at: 0, reconnects: Map.new() }
+    let c = Cluster { config, bootstrap, conns: Vec.new_linear(), brokers: Map.new(), topics: Map.new(), topic_errors: Map.new(), next_id: 1, controller: .None, rng, throttled: Map.new(), refreshed_at: 0, reconnects: Map.new(), observed: false, events: [] }
     errdefer c.close()
     let empty: Vec<str> = []
     c.refresh_metadata(empty)?
@@ -534,7 +557,10 @@ priv fn Cluster.check_speaks(mut c: Cluster, move conn: Link, sent: Sent) -> Lin
 priv fn Cluster.release(mut c: Cluster, target: Target, move conn: Link) needs { Network } {
     match target {
         .Node(_) => c.conns.push_linear(move conn)
-        .Bootstrap(_) => Network.close(conn)
+        .Bootstrap(_) => {
+            c.note_closed(conn, false)
+            Network.close(conn)
+        }
     }
 }
 
@@ -542,17 +568,24 @@ priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]
     c.wait_out_throttle(target)
     let taken = c.take_connection(target)?
     let conn = c.check_speaks(move taken, sent)?
+    let started = c.started()
     let result = try conn.round_trip(sent.header, sent.correlation_id, frame, sent.timeout_ms)
     match move result {
         .Ok(body) => {
+            c.note_request(target, sent.key, started, .None)
             c.note_throttle(target, sent, body)
             c.release(target, move conn)
             body
         }
         .Err(e) => {
+            let failure = conn_error(move e)
+            if c.observed {
+                c.note_request(target, sent.key, started, .Some(failure.show()))
+            }
             c.note_failure(conn.host, conn.port)
+            c.note_closed(conn, true)
             Network.close(conn)
-            fail conn_error(move e)
+            fail failure
         }
     }
 }
@@ -561,13 +594,22 @@ priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8
     c.wait_out_throttle(target)
     let taken = c.take_connection(target)?
     let conn = c.check_speaks(move taken, sent)?
+    let started = c.started()
     let result = try Network.send(mut conn, frame)
     match move result {
-        .Ok(_) => c.release(target, move conn)
+        .Ok(_) => {
+            c.note_request(target, sent.key, started, .None)
+            c.release(target, move conn)
+        }
         .Err(e) => {
+            let failure = conn_error(move e)
+            if c.observed {
+                c.note_request(target, sent.key, started, .Some(failure.show()))
+            }
             c.note_failure(conn.host, conn.port)
+            c.note_closed(conn, true)
             Network.close(conn)
-            fail conn_error(move e)
+            fail failure
         }
     }
 }
@@ -713,6 +755,7 @@ priv fn Cluster.drop_connections_to_removed_brokers(mut c: Cluster) needs { Netw
             i += 1
         } else {
             let gone = c.conns.swap_remove(i) catch { std.NotFound {} => return }
+            c.note_closed(gone, false)
             Network.close(gone)
         }
     }
@@ -771,6 +814,7 @@ priv fn Cluster.open(mut c: Cluster, host: str, port: u16, node: Option<kafka.pr
     match move shook {
         .Ok(_) => {
             let _ = c.reconnects.remove("$host:$port")
+            c.note(.ConnectionOpened { broker: node, address: "$host:$port" })
             conn
         }
         .Err(e) => {
@@ -929,6 +973,7 @@ priv fn Cluster.note_throttle(mut c: Cluster, target: Target, sent: Sent, body: 
     let ms = kafka.protocol.throttle_time_ms(sent.key, sent.version, body)
     if ms > 0 {
         c.throttled.insert(node, std.sys.Clock.now() + ms * 1_000_000)
+        c.note(.Throttled { broker: node, wait: std.time.millis(ms.to_i64()) })
     }
 }
 
@@ -982,5 +1027,31 @@ priv fn Cluster.refresh_if_stale(mut c: Cluster) needs { Network, std.sys.Clock 
     if refreshed.is_err() {
         let retry = std.num.min(duration_ns(c.config.retry_backoff), age)
         c.refreshed_at = now - age + retry
+    }
+}
+
+/// Keeps `e` for `Kafka.Observed`, if it is on top.
+priv fn Cluster.note(mut c: Cluster, move e: Event) {
+    if c.observed {
+        c.events.push(e)
+    }
+}
+
+/// Notes that `conn` is being closed, `broken` if it failed.
+priv fn Cluster.note_closed(mut c: Cluster, conn: Link, broken: bool) {
+    if c.observed {
+        c.events.push(.ConnectionClosed { broker: conn.node, address: "${conn.host}:${conn.port}", broken })
+    }
+}
+
+/// When a request starts, for its latency: a `Clock.now` reading if `Kafka.Observed` is on top, else 0.
+priv fn Cluster.started(c: Cluster) -> u64 needs { std.sys.Clock } {
+    if c.observed { std.sys.Clock.now() } else { 0 }
+}
+
+/// Keeps the `Event.Request` of a request to `target` that `started` (see `Cluster.started`).
+priv fn Cluster.note_request(mut c: Cluster, target: Target, api: i16, started: u64, move error: Option<str>) needs { std.sys.Clock } {
+    if c.observed {
+        c.events.push(request_event(target, api, std.sys.Clock.now() - started, error))
     }
 }

@@ -903,6 +903,9 @@ pub fn Producer.send(mut p: Producer, move records: Vec<ProducerRecord>) -> Vec<
     }
     let done = produce_as(produce_config(p.config), records, p.identity, mut p.sequences, .None)
     p.resequence(done.resequence)
+    if done.resequence == .BumpEpoch && p.identity is .Some(id) {
+        Kafka.event(.EpochBumped { producer_id: id.producer_id, epoch: id.epoch })
+    }
     sent_or_handed_back(records, done)?
 }
 

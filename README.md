@@ -32,6 +32,8 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - The connection to a cluster is a service, `kafka.Kafka`, provided by a layer that owns the connections, so
   no connection handle is passed around or left open (see "Connecting").
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
+- Typed client events (requests, retries, throttles, connections, rebalances, epochs, transactions) for metrics
+  and logs, through the `kafka.Events` service, at no cost when nothing observes them (see "Events and metrics").
 
 Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
 
@@ -970,6 +972,78 @@ Requests to other brokers don't wait. In every version this client speaks, every
 the SASL ones carries the field, so a throttle from any of them holds the broker (a `Produce` with acks=0 gets no
 response, so it can't be throttled this way).
 
+## Events and metrics
+
+What the client does is reported as typed events, `kafka.Event`, to a service, `kafka.Events`: every request
+(API key, broker, latency, connection error), each retry and how long it waited, broker throttles, connections
+opened and closed (and whether they broke), partitions a group consumer was assigned or gave up, producer epoch
+bumps, and how each transaction ended. A layer on top of `Kafka.Live`, `kafka.Kafka.Observed`, sends them there;
+the layer chosen for `Events` decides what happens to them:
+
+| Layer | What it does |
+|-------|--------------|
+| `Events.Silent` | Drops them (the default of a `main` that names `kafka.Events` without providing it) |
+| `Events.Counting` | Adds them up in `kafka.EventCounts`, read with `kafka.EventMetrics.counts()` |
+| `Events.Logging` | Writes each one to `std.Log` under the target `kafka`: requests and retries at debug, failures, throttles and broken connections at warn, the rest at info |
+
+```blood
+fn main() needs { std.Log } fails { kafka.ClientError } {
+    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }), kafka.Events.Logging, kafka.Kafka.Observed } {
+        let p = kafka.Producer.new(kafka.ProducerConfig {})?
+        let sent = try p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])
+        if sent is .Err(e) { fail e.cause }
+    }
+}
+```
+
+Code that uses the client doesn't change: it still says `needs { kafka.Kafka }`, and `Kafka.Observed` provides
+`kafka.Kafka` itself, wrapping the `Kafka.Live` below it. Without it, `Kafka.Live` makes no events at all, so
+a client that isn't observed pays nothing for them: no event is built, kept or sent. `Kafka.Observed` reports
+what happens from when it starts, so the bootstrap connection `Kafka.Live` opened before isn't among them.
+To feed metrics elsewhere, write a layer of your own, with a service of your own to read it:
+
+```blood
+service SlowCount {
+    fn slow_requests() -> u64;
+}
+
+/// Counts the requests that took a second or more.
+layer kafka.Events.SlowRequests: kafka.Events, SlowCount {
+    let slow: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn emit(e: kafka.Event) {
+        if e is .Request { latency, .. } && latency >= std.time.seconds(1) {
+            slow.with_mutex { n => n += 1 }
+        }
+    }
+    fn slow_requests() -> u64 {
+        slow.with_mutex { n => n }
+    }
+}
+```
+
+In tests, `Events.Counting` checks what the client did against the memory broker:
+
+```blood
+test "a throttled send is counted" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }), kafka.Events.Counting, kafka.Kafka.Observed } {
+            kafka.MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(1))
+            let p = kafka.Producer.new(kafka.ProducerConfig {})?
+            let sent = try p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])
+            assert sent.is_ok()
+            let counts = kafka.EventMetrics.counts()
+            assert counts.throttles == 1 && counts.failed_requests == 0
+        }
+    }
+}
+```
+
+The Java client's counterparts are its metrics (`request-latency-avg`, `record-retry-total`,
+`produce-throttle-time-avg`, `connection-creation-total`, ...), its `ConsumerRebalanceListener` and its interceptors.
+Here they are one typed stream, provided like any other service rather than registered at runtime.
+
 ## Protocol versions
 
 Each connection starts with ApiVersions. Then, for every API, the client uses the newest version that both it and
@@ -1179,7 +1253,7 @@ the `defer` that closes the producer.
 | `kafka/records/` | Record batches (message format v2), CRC32C, compression |
 | `kafka/protocol/` | Request/response messages in every supported version, version negotiation (`Version<A>`, `Versions`), error codes |
 | `kafka/conn/` | A connection to one broker: plain TCP or TLS, size-prefixed frames, timeouts; the `Network` service (`Network.Live`) |
-| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>` |
+| `kafka/client/` | The `Kafka` service and `Kafka.Live` (metadata, connection pool, SASL), producers (plain, idempotent, transactional), `Consumer`, `GroupConsumer`, range assignor, admin, typed `Topic<K, V>`, client events (`Events`, `Kafka.Observed`) |
 | `kafka/format/` | `Format`: how keys and values become bytes (string, integers, float, bytes, JSON) |
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |

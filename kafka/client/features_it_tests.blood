@@ -1,6 +1,6 @@
 namespace kafka
 
-// Integration checks for batch splitting, offsets by time, end offsets and lag, and listing topics,
+// Integration checks for batch splitting, offsets by time, end offsets and lag, listing topics and client events,
 // against a real broker: KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag broker.
 
 /// `base` suffixed with the run, as `it_names` does.
@@ -106,5 +106,34 @@ test "broker: list_topics lists a new topic with its partitions, and no internal
             sorted.sort()
             assert names == sorted
         }
+    }
+}
+
+@tag("it", "broker")
+test "broker: Kafka.Observed counts requests, connections and a group consumer's partitions" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config), Events.Counting, Kafka.Observed } {
+            let topic = it_topic("it-events")
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(2) }], std.time.seconds(10), .CreateIfMissing)?
+            let _ = send_records(ProducerConfig {}, [ProducerRecord { topic: topic.clone(), partition: .Some(0), value: bytes("e") }])?
+            let group = "it-events-${std.sys.Env.var("KAFKA_IT_RUN") ?? "0"}"
+            join_until_assigned(group, topic)?
+            let counts = EventMetrics.counts()
+            std.test.assert_msg(counts.requests > 0 && counts.failed_requests == 0, "requests counted, none failed: ${counts.requests}, ${counts.failed_requests}")
+            std.test.assert_msg(counts.connections_opened > 0, "connections to the brokers were opened")
+            std.test.assert_msg(counts.assigned == 2 && counts.revoked == 2, "both partitions assigned, then revoked on close")
+        }
+    }
+}
+
+/// Joins `group` on `topic` and polls until `Events.Counting` has seen partitions assigned, then closes.
+fn join_until_assigned(group: str, topic: str) needs { Kafka, EventMetrics, std.sys.Clock } fails { ClientError } {
+    let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics: [topic.clone()] })?
+    defer g.close()
+    let until = deadline_in(30)
+    while EventMetrics.counts().assigned == 0 && std.sys.Clock.now() < until {
+        let lease = g.poll()?
+        let _ = g.accept(lease.done())
     }
 }

@@ -93,6 +93,7 @@ pub fn OwnedTxn.abort(move t: OwnedTxn) -> Ended needs { Kafka } {
     let OwnedTxn { producer, txn } = t
     let p = producer
     let failed = abort_open_txn(mut p, txn)
+    Kafka.event(.TransactionEnded { transactional_id: p.transactional_id.clone(), end: if p.state is .Fenced { .. } { .Fenced } else { .Aborted } })
     if p.state is .Fenced { .. } {
         let error = fenced_error_of(p)
         discard_producer(move p)

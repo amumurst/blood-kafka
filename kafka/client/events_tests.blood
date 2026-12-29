@@ -1,0 +1,253 @@
+namespace kafka
+
+// Client events against the memory broker: `Kafka.Live` alone keeps none, and `Kafka.Observed` on top
+// reports requests, retries, throttles, connections, rebalances, epochs and transactions to `Events`.
+
+/// Reads what `Events.Recording` kept.
+service Recorded {
+    fn events() -> Vec<Event>;
+}
+
+/// Keeps every event, in order.
+layer Events.Recording: Events, Recorded {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Event>>> = std.sync.Shared.new_mutex(no_events())
+
+    fn emit(e: Event) {
+        kept.with_mutex { k => k.push(e.clone()) }
+    }
+    fn events() -> Vec<Event> {
+        kept.with_mutex { k => k.clone() }
+    }
+}
+
+fn no_events() -> Vec<Event> {
+    []
+}
+
+/// The Request events for `api` kept so far.
+fn requests_for(api: i16) -> Vec<Event> needs { Recorded } {
+    let out: Vec<Event> = []
+    for e in Recorded.events() {
+        if e is .Request { api: a, .. } && a == api {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Reads what `std.Log.Lines` wrote.
+service LogLines {
+    fn lines() -> Vec<str>;
+}
+
+/// Writes every log call as a line of text: level, target, message and fields.
+layer std.Log.Lines: std.Log, LogLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(no_lines())
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        let _ = level
+        let _ = target
+        true
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let _ = ctx
+        let line = "${level_name(level)} $target $msg${fields_text(fields)}"
+        kept.with_mutex { k => k.push(line) }
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let _ = level
+        let _ = target
+        let _ = parent
+        let _ = name
+        let _ = fields
+        .None
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = status
+        let _ = fields
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn lines() -> Vec<str> {
+        kept.with_mutex { k => k.clone() }
+    }
+}
+
+fn no_lines() -> Vec<str> {
+    []
+}
+
+fn level_name(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+fn fields_text(fields: [std.log.Field]) -> str {
+    let out = ""
+    for f in fields {
+        let text = match f {
+            .Str(k, v) => "$k=$v"
+            .Int(k, v) => "$k=$v"
+            .Uint(k, v) => "$k=$v"
+            .Float(k, v) => "$k=$v"
+            .Bool(k, v) => "$k=$v"
+        }
+        out = "$out $text"
+    }
+    out
+}
+
+test "memory: Kafka.Live alone keeps no events" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(1))
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            let _ = send_plain([memory_record(0, "c")])?
+            assert Kafka.take_events().is_empty()
+        }
+    }
+}
+
+test "memory: Observed reports each request with its API, broker and latency" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Recording, Kafka.Observed } {
+            let metadata = MemoryControl.requests(kafka.protocol.METADATA.key)
+            MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.millis(30))
+            let _ = send_plain([memory_record(0, "a")])?
+            let produced = requests_for(kafka.protocol.PRODUCE.key)
+            assert produced.len() == 1
+            assert produced[0] is .Request { broker, latency, error, .. } && broker == .Some(MEMORY_NODE) && duration_ns(latency) >= 30_000_000 && error.is_none()
+            assert requests_for(kafka.protocol.METADATA.key).len() == MemoryControl.requests(kafka.protocol.METADATA.key) - metadata
+        }
+    }
+}
+
+test "memory: Observed reports a retry, and a connection that broke and was opened again" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Recording, Kafka.Observed } {
+            let _ = send_plain([memory_record(0, "warm-up")])?
+            MemoryControl.drop_next(kafka.protocol.PRODUCE.key)
+            let _ = send_plain([memory_record(0, "a")])?
+            let produced = requests_for(kafka.protocol.PRODUCE.key)
+            assert produced.len() == 3
+            assert produced[1] is .Request { error, .. } && error.is_some()
+            let closed = false
+            let reopened = false
+            let retried = false
+            for e in Recorded.events() {
+                match e {
+                    .ConnectionClosed { broker, broken, .. } => closed = closed || (broken && broker == .Some(MEMORY_NODE))
+                    .ConnectionOpened { broker, .. } => reopened = reopened || (closed && broker == .Some(MEMORY_NODE))
+                    .Retry { attempt, .. } => retried = retried || attempt == 1
+                    _ => {}
+                }
+            }
+            assert closed && reopened && retried
+        }
+    }
+}
+
+test "memory: Events.Counting counts throttles, retries and requests" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Counting, Kafka.Observed } {
+            let before = EventMetrics.counts()
+            assert before.requests == 0 && before.throttles == 0
+            MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(2))
+            let _ = send_plain([memory_record(0, "a")])?
+            let _ = send_plain([memory_record(0, "b")])?
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
+            let _ = send_plain([memory_record(0, "c")])?
+            let counts = EventMetrics.counts()
+            assert counts.throttles == 1 && counts.throttled_ns == 2_000_000_000
+            assert counts.retries >= 1
+            assert counts.requests >= 4 && counts.failed_requests == 0
+        }
+    }
+}
+
+test "memory: Observed reports a group consumer's assigned and revoked partitions" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()), Events.Recording, Kafka.Observed } {
+            let g = joined_consumer("watched")?
+            let _ = g.close()
+            let assigned: Vec<TopicPartition> = []
+            let revoked: Vec<TopicPartition> = []
+            for e in Recorded.events() {
+                match e {
+                    .Assigned { group, partitions } => {
+                        assert group == "watched"
+                        assigned = partitions.clone()
+                    }
+                    .Revoked { partitions, lost, .. } => {
+                        assert !lost
+                        revoked = partitions.clone()
+                    }
+                    _ => {}
+                }
+            }
+            assert assigned.len() == 2 && assigned.contains(TopicPartition { topic: "t", partition: 1 })
+            assert revoked.len() == 2
+        }
+    }
+}
+
+test "memory: Observed reports how transactions end, and an idempotent producer's epoch bump" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Counting, Kafka.Observed } {
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "watched" })?
+            defer p.close()
+            let committed = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "kept")])?
+            } }
+            let aborted = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "dropped")])?
+                fail ClientError.Config { error: ConfigError { reason: "changed my mind" } }
+            } }
+            assert committed is .Committed && aborted is .Aborted { .. }
+            let counts = EventMetrics.counts()
+            assert counts.commits == 1 && counts.aborts == 1 && counts.fenced == 0
+            let q = quick_producer(5)?
+            let _ = q.send([memory_record(0, "warm-up")])?
+            for _ in 0..200u64 {
+                MemoryControl.drop_next(kafka.protocol.PRODUCE.key)
+            }
+            let r = try q.send([memory_record(0, "lost")])
+            assert r.is_err()
+            assert EventMetrics.counts().epoch_bumps == counts.epoch_bumps + 1
+        }
+    }
+}
+
+test "memory: Events.Logging writes events to std.Log, failures as warnings" {
+    provide { std.sys.Clock.Test, Network.Memory, std.Log.Lines } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Logging, Kafka.Observed } {
+            MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(1))
+            let _ = send_plain([memory_record(0, "a")])?
+            let lines = LogLines.lines()
+            let produce = "DEBUG kafka request api=${kafka.protocol.PRODUCE.key} broker=${MEMORY_NODE.to_i32()} latency_ns="
+            assert lines.any { l => l.starts_with(produce) }
+            assert lines.any { l => l == "WARN kafka throttled broker=${MEMORY_NODE.to_i32()} wait_ns=1000000000" }
+        }
+    }
+}
+
+test "memory: Events.Silent drops what Observed emits" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()), Events.Silent, Kafka.Observed } {
+            let _ = send_plain([memory_record(0, "a")])?
+            assert Kafka.take_events().is_empty()
+        }
+    }
+}

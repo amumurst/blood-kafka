@@ -469,6 +469,10 @@ pub fn GroupConsumer.seek_to(mut g: GroupConsumer, topic: str, partition: i32, s
 /// `close` directly to see it.
 pub fn GroupConsumer.close(move g: GroupConsumer) -> Option<ClientError> needs { Kafka } {
     let committed = try g.commit_accepted()
+    let owned = g.owned()
+    if !owned.is_empty() {
+        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: owned, lost: false })
+    }
     let left = try g.leave()
     let GroupConsumer { .. } = g
     match move committed {
@@ -574,8 +578,13 @@ priv fn GroupConsumer.ensure_member(mut g: GroupConsumer) -> Option<Rebalance> n
     }
     let revoked = g.owned()
     let lost = g.live.member is .Lost
+    if !revoked.is_empty() {
+        Kafka.event(.Revoked { group: g.group.group_id.clone(), partitions: revoked.clone(), lost })
+    }
     g.join()?
-    .Some(Rebalance { revoked, assigned: g.owned(), lost })
+    let assigned = g.owned()
+    Kafka.event(.Assigned { group: g.group.group_id.clone(), partitions: assigned.clone() })
+    .Some(Rebalance { revoked, assigned, lost })
 }
 
 priv fn GroupConsumer.owned(g: GroupConsumer) -> Vec<TopicPartition> {

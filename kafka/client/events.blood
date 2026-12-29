@@ -1,0 +1,324 @@
+/// What the client does, as typed events for metrics and logs: requests and their latency, retries,
+/// throttles, connections, rebalances, producer epochs and transactions. They go to the `Events`
+/// service, and only when the cluster is provided with the `Kafka.Observed` wrapper on top:
+///
+/// ```blood
+/// provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }), kafka.Events.Logging, kafka.Kafka.Observed } {
+///     let p = kafka.Producer.new(kafka.ProducerConfig {})?
+///     let _ = p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])?
+/// }
+/// ```
+///
+/// Without `Kafka.Observed`, `Kafka.Live` makes no events at all.
+namespace kafka
+
+/// Something the client did.
+pub enum Event {
+    /// A request got its response after `latency`, or failed on the connection with `error`. `api` is
+    /// the request's API key (`kafka.protocol.PRODUCE.key` and so on); `broker` is `.None` for a
+    /// bootstrap server. A Produce with acks=0 completes when it is sent. An error code in the response
+    /// is not a failed request: the caller handles it, and a retry shows as `Retry`. The handshake of a
+    /// new connection (ApiVersions, SASL) is part of `ConnectionOpened`, not a request of its own.
+    Request { api: i16, broker: Option<kafka.protocol.NodeId>, latency: std.time.Duration, error: Option<str> }
+    /// The client waited `waited` before retry number `attempt` (from 1) of a request.
+    Retry { attempt: u32, waited: std.time.Duration }
+    /// `broker` asked the client to hold its next request for `wait` (a quota, KIP-219).
+    Throttled { broker: kafka.protocol.NodeId, wait: std.time.Duration }
+    /// A connection was opened and its handshake (ApiVersions, SASL) went through.
+    ConnectionOpened { broker: Option<kafka.protocol.NodeId>, address: str }
+    /// A connection was closed: `broken` if it failed, otherwise because the client was done with it
+    /// (a bootstrap server after its request, or a broker that left the cluster).
+    ConnectionClosed { broker: Option<kafka.protocol.NodeId>, address: str, broken: bool }
+    /// A group consumer joined `group` and was given `partitions`.
+    Assigned { group: str, partitions: Vec<TopicPartition> }
+    /// A group consumer gave up `partitions` of `group` to rejoin it: `lost` if they were taken away
+    /// (session timeout, fencing) rather than handed back.
+    Revoked { group: str, partitions: Vec<TopicPartition>, lost: bool }
+    /// A producer moved to `epoch` of `producer_id`, so its sequences start over (idempotent producers
+    /// after a batch in doubt, transactional ones after an abort or when they start).
+    EpochBumped { producer_id: i64, epoch: i16 }
+    /// A transaction of `transactional_id` ended.
+    TransactionEnded { transactional_id: str, end: TxnEnd }
+}
+
+/// How a transaction ended, for `Event.TransactionEnded`.
+@derive(Copy, Eq, Show)
+pub enum TxnEnd {
+    Committed
+    Aborted
+    Fenced
+}
+
+/// Where the client's events go. `Kafka.Observed` emits them; pick a layer for what to do with them:
+/// `Events.Silent` drops them, `Events.Counting` counts them (read with `EventMetrics.counts`), and
+/// `Events.Logging` writes each one to `std.Log`. Write a layer of your own to feed metrics elsewhere.
+pub service Events default Events.Silent {
+    fn emit(e: Event);
+}
+
+/// Drops every event.
+pub layer Events.Silent: Events {
+    fn emit(e: Event) {
+        let _ = e
+    }
+}
+
+/// Totals of the client's events, from `EventMetrics.counts`.
+@derive(Eq, Show)
+pub struct EventCounts {
+    /// Requests that completed, with or without an error.
+    pub requests: u64 = 0
+    /// Of `requests`, those that failed on the connection.
+    pub failed_requests: u64 = 0
+    /// The latency of every request, added up, in nanoseconds.
+    pub request_ns: u64 = 0
+    pub retries: u64 = 0
+    pub throttles: u64 = 0
+    /// Every throttle's wait, added up, in nanoseconds.
+    pub throttled_ns: u64 = 0
+    pub connections_opened: u64 = 0
+    pub connections_closed: u64 = 0
+    /// Of `connections_closed`, those that broke.
+    pub connections_broken: u64 = 0
+    /// Partitions assigned and revoked, added up over every rebalance.
+    pub assigned: u64 = 0
+    pub revoked: u64 = 0
+    pub epoch_bumps: u64 = 0
+    pub commits: u64 = 0
+    pub aborts: u64 = 0
+    pub fenced: u64 = 0
+}
+
+/// Reads what `Events.Counting` counted.
+pub service EventMetrics {
+    /// The totals so far.
+    fn counts() -> EventCounts;
+}
+
+/// Counts every event into `EventCounts`, which `EventMetrics.counts` reads.
+pub layer Events.Counting: Events, EventMetrics {
+    let totals: std.sync.Shared<std.sync.Mutex<EventCounts>> = std.sync.Shared.new_mutex(EventCounts {})
+
+    fn emit(e: Event) {
+        totals.with_mutex { t => count_event(mut t, e) }
+    }
+    fn counts() -> EventCounts {
+        totals.with_mutex { t => t.clone() }
+    }
+}
+
+priv fn count_event(mut t: EventCounts, e: Event) {
+    match e {
+        .Request { latency, error, .. } => {
+            t.requests += 1
+            t.request_ns += duration_ns(latency)
+            if error.is_some() {
+                t.failed_requests += 1
+            }
+        }
+        .Retry { .. } => t.retries += 1
+        .Throttled { wait, .. } => {
+            t.throttles += 1
+            t.throttled_ns += duration_ns(wait)
+        }
+        .ConnectionOpened { .. } => t.connections_opened += 1
+        .ConnectionClosed { broken, .. } => {
+            t.connections_closed += 1
+            if broken {
+                t.connections_broken += 1
+            }
+        }
+        .Assigned { partitions, .. } => t.assigned += partitions.len()
+        .Revoked { partitions, .. } => t.revoked += partitions.len()
+        .EpochBumped { .. } => t.epoch_bumps += 1
+        .TransactionEnded { end, .. } => match end {
+            .Committed => t.commits += 1
+            .Aborted => t.aborts += 1
+            .Fenced => t.fenced += 1
+        }
+    }
+}
+
+/// Writes every event to `std.Log` under the target `kafka`: requests and retries at debug, failed
+/// requests, throttles and broken connections at warn, the rest at info.
+pub layer Events.Logging: Events needs { std.Log } {
+    fn emit(e: Event) {
+        log_event(e)
+    }
+}
+
+priv fn log_event(e: Event) needs { std.Log } {
+    match e {
+        .Request { api, broker, latency, error } => {
+            let node = node_field(broker)
+            match error {
+                .Some(reason) => std.Log.log(.Warn, "kafka", "request failed", [.Int("api", api.to_i64()), .Int("broker", node), .Uint("latency_ns", duration_ns(latency)), .Str("error", reason)])
+                .None => std.Log.log(.Debug, "kafka", "request", [.Int("api", api.to_i64()), .Int("broker", node), .Uint("latency_ns", duration_ns(latency))])
+            }
+        }
+        .Retry { attempt, waited } => std.Log.log(.Debug, "kafka", "retry", [.Uint("attempt", attempt.to_u64()), .Uint("waited_ns", duration_ns(waited))])
+        .Throttled { broker, wait } => std.Log.log(.Warn, "kafka", "throttled", [.Int("broker", broker.to_i32().to_i64()), .Uint("wait_ns", duration_ns(wait))])
+        .ConnectionOpened { broker, address } => std.Log.log(.Info, "kafka", "connection opened", [.Int("broker", node_field(broker)), .Str("address", address)])
+        .ConnectionClosed { broker, address, broken } => {
+            let level: std.log.Level = if broken { .Warn } else { .Info }
+            std.Log.log(level, "kafka", "connection closed", [.Int("broker", node_field(broker)), .Str("address", address), .Bool("broken", broken)])
+        }
+        .Assigned { group, partitions } => std.Log.log(.Info, "kafka", "partitions assigned", [.Str("group", group), .Str("partitions", show_partitions(partitions))])
+        .Revoked { group, partitions, lost } => std.Log.log(.Info, "kafka", "partitions revoked", [.Str("group", group), .Str("partitions", show_partitions(partitions)), .Bool("lost", lost)])
+        .EpochBumped { producer_id, epoch } => std.Log.log(.Info, "kafka", "producer epoch bumped", [.Int("producer_id", producer_id), .Int("epoch", epoch.to_i64())])
+        .TransactionEnded { transactional_id, end } => std.Log.log(.Info, "kafka", "transaction ended", [.Str("transactional_id", transactional_id), .Str("end", txn_end_name(end))])
+    }
+}
+
+/// A broker id for a log field, -1 for a bootstrap server.
+priv fn node_field(broker: Option<kafka.protocol.NodeId>) -> i64 {
+    match broker {
+        .Some(n) => n.to_i32().to_i64()
+        .None => -1
+    }
+}
+
+/// `topic-partition` for each, separated by commas.
+priv fn show_partitions(partitions: [TopicPartition]) -> str {
+    let out = ""
+    for p in partitions {
+        if out != "" {
+            out = "$out,"
+        }
+        out = "$out${p.topic}-${p.partition}"
+    }
+    out
+}
+
+/// A cluster whose client events go to `Events`: provide it on top of `Kafka.Live`, as
+/// `provide { kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed }`. It sees what
+/// the cluster does from when it starts, so the bootstrap connection `Kafka.Live` opened before it
+/// isn't reported.
+pub layer Kafka.Observed: Kafka needs { Kafka, Events } {
+    let _on: bool = start_observing()
+    defer stop_observing()
+
+    fn refresh_metadata(topics: [str]) fails { ClientError } {
+        let r = try Kafka.refresh_metadata(topics)
+        flush_events()
+        r?
+    }
+    fn ensure_topics(topics: [str]) fails { ClientError } {
+        let r = try Kafka.ensure_topics(topics)
+        flush_events()
+        r?
+    }
+    fn topic(topic: str) -> Option<TopicInfo> {
+        let r = Kafka.topic(topic)
+        flush_events()
+        r
+    }
+    fn prepare(target: Target) -> Prepared fails { ClientError } {
+        let r = try Kafka.prepare(target)
+        flush_events()
+        r?
+    }
+    fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError } {
+        let r = try Kafka.exchange(target, sent, frame)
+        flush_events()
+        r?
+    }
+    fn send_only(target: Target, sent: Sent, frame: [u8]) fails { ClientError } {
+        let r = try Kafka.send_only(target, sent, frame)
+        flush_events()
+        r?
+    }
+    fn targets() -> Vec<Target> {
+        Kafka.targets()
+    }
+    fn topic_error(topic: str) -> Option<kafka.protocol.ErrorCode> {
+        Kafka.topic_error(topic)
+    }
+    fn partition_count(topic: str) -> Option<u64> {
+        let r = Kafka.partition_count(topic)
+        flush_events()
+        r
+    }
+    fn leader_of(topic: str, partition: i32) -> Option<kafka.protocol.NodeId> {
+        let r = Kafka.leader_of(topic, partition)
+        flush_events()
+        r
+    }
+    fn controller() -> Option<kafka.protocol.NodeId> {
+        Kafka.controller()
+    }
+    fn forget_controller() {
+        Kafka.forget_controller()
+    }
+    fn forget_topics(topics: [str]) {
+        Kafka.forget_topics(topics)
+    }
+    fn remember_broker(node: kafka.protocol.NodeId, host: str, port: u16) {
+        Kafka.remember_broker(node, host, port)
+    }
+    fn all_topics() -> Vec<TopicInfo> fails { ClientError } {
+        let r = try Kafka.all_topics()
+        flush_events()
+        r?
+    }
+    fn settings() -> Settings {
+        Kafka.settings()
+    }
+    fn now() -> u64 {
+        Kafka.now()
+    }
+    fn wall_ms() -> i64 {
+        Kafka.wall_ms()
+    }
+    fn sleep(ns: u64) {
+        Kafka.sleep(ns)
+    }
+    fn back_off(attempt: u32, deadline: u64) {
+        let started = Kafka.now()
+        Kafka.back_off(attempt, deadline)
+        Events.emit(.Retry { attempt, waited: std.time.nanos(Kafka.now() - started) })
+    }
+    fn observe(on: bool) {
+        Kafka.observe(on)
+    }
+    fn take_events() -> Vec<Event> {
+        Kafka.take_events()
+    }
+    fn event(e: Event) {
+        Events.emit(e)
+    }
+    ..
+}
+
+/// Has the cluster under `Kafka.Observed` keep the events it makes, for `flush_events`.
+priv fn start_observing() -> bool needs { Kafka } {
+    Kafka.observe(true)
+    true
+}
+
+priv fn stop_observing() needs { Kafka } {
+    Kafka.observe(false)
+}
+
+/// Emits the events the cluster kept during the last call.
+priv fn flush_events() needs { Kafka, Events } {
+    for e in Kafka.take_events() {
+        Events.emit(e)
+    }
+}
+
+priv fn request_event(target: Target, api: i16, ns: u64, move error: Option<str>) -> Event {
+    let broker: Option<kafka.protocol.NodeId> = match target {
+        .Node(n) => .Some(n)
+        .Bootstrap(_) => .None
+    }
+    Event.Request { api, broker, latency: std.time.nanos(ns), error }
+}
+
+priv fn txn_end_name(end: TxnEnd) -> str {
+    match end {
+        .Committed => "committed"
+        .Aborted => "aborted"
+        .Fenced => "fenced"
+    }
+}

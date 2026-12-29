@@ -48,3 +48,14 @@ pub fn raw_exchange() needs { kafka.Kafka } {
 pub fn forget_controller() needs { kafka.Kafka } {
     kafka.Kafka.forget_controller()
 }
+
+/// Events come from the client: forging one would put a rebalance or a transaction that never happened
+/// into the application's metrics.
+pub fn forge_event() needs { kafka.Kafka } {
+    kafka.Kafka.event(.EpochBumped { producer_id: 1, epoch: 2 })
+}
+
+/// Taking the events `Kafka.Observed` reports would hide them from `Events`.
+pub fn take_observed_events() -> Vec<kafka.Event> needs { kafka.Kafka } {
+    kafka.Kafka.take_events()
+}
