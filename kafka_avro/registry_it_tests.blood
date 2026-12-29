@@ -125,3 +125,154 @@ test "registry: Avro keys and logical types through a real registry and broker" 
         }
     }
 }
+
+fn read_topic(mut c: kafka.Client, topic: str, want: u64) -> Vec<kafka.ConsumerRecord> needs { kafka.Network, std.sys.Clock, std.sys.Random } fails { kafka.ClientError } {
+    let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+    consumer.assign(mut c, topic, .Some([0]), .Earliest)?
+    let out: Vec<kafka.ConsumerRecord> = []
+    let tries: u64 = 0
+    while out.len() < want && tries < 20 {
+        for r in consumer.poll(mut c)? { out.push(r.clone()) }
+        tries += 1
+    }
+    out
+}
+
+fn order_text(v: Option<Order>) -> str {
+    match v {
+        .Some(o) => "${o.id}:${o.item}:${o.status == .Some(.Shipped)}"
+        .None => "<tombstone>"
+    }
+}
+
+fn plain_lines<K: kafka.format.Format>(t: AvroTopic<K, Order>, records: Vec<kafka.ConsumerRecord>, key: |K| -> str) -> Vec<str> needs { Registry } fails { RegistryError } {
+    let out: Vec<str> = []
+    for r in records {
+        match t.decode(r)? {
+            .Ok(x) => {
+                let k = match x.key {
+                    .Some(k) => key(k)
+                    .None => "-"
+                }
+                out.push("$k=${order_text(x.value)}")
+            }
+            .Err(bad) => out.push("${bad.part.name()}: ${bad.error.reason}")
+        }
+    }
+    out
+}
+
+fn keyed_lines<K: avro.Avro>(t: AvroKeyTopic<K, Order>, records: Vec<kafka.ConsumerRecord>, key: |K| -> str) -> Vec<str> needs { Registry } fails { RegistryError } {
+    let out: Vec<str> = []
+    for r in records {
+        match t.decode(r)? {
+            .Ok(x) => {
+                let k = match x.key {
+                    .Some(k) => key(k)
+                    .None => "-"
+                }
+                out.push("$k=${order_text(x.value)}")
+            }
+            .Err(bad) => out.push("${bad.part.name()}: ${bad.error.reason}")
+        }
+    }
+    out
+}
+
+fn subject_exists(url: str, subject: str) -> bool needs { http.Client } fails { RegistryError } {
+    let resp = try { http.Client.get("$url/subjects/$subject/versions")? } catch { e => fail RegistryError.Unreachable { reason: e.describe() } }
+    resp.status == 200
+}
+
+fn java_lines() -> Vec<str> {
+    ["1=1:lamp:true", "2=2:desk:false", "1=<tombstone>", "-=3:rug:true"]
+}
+
+@tag("it", "registry")
+test "registry: every key layout, with and without keys and values, through a real broker" {
+    provide { std.sys.Host, kafka.Network.Live } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let servers = it_var("KAFKA_IT_BOOTSTRAP")?
+        let run = "it-layouts-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            defer c.close()
+            let names: Vec<str> = ["$run-plain-int", "$run-plain-str", "$run-avro-int", "$run-avro-record"]
+            let topics: Vec<kafka.NewTopic> = []
+            for n in names { topics.push(kafka.NewTopic { name: n.clone(), partitions: 1 }) }
+            c.create_topics(topics, 10_000, true)?
+
+            let plain_int: AvroTopic<i32, Order> = AvroTopic { name: names[0].clone() }
+            let plain_str: AvroTopic<str, Order> = AvroTopic { name: names[1].clone() }
+            let avro_int: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: names[2].clone() }
+            let avro_record: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: names[3].clone() }
+            let lamp = Order { id: 1, item: "lamp", status: .Some(.Shipped) }
+            let desk = Order { id: 2, item: "desk", status: .None }
+            let rug = Order { id: 3, item: "rug", status: .Some(.Shipped) }
+
+            let w1 = plain_int.writer()?
+            let w2 = plain_str.writer()?
+            let w3 = avro_int.writer()?
+            let w4 = avro_record.writer()?
+            let k1 = InvoiceKey { country: "no", number: 1 }
+            let k2 = InvoiceKey { country: "no", number: 2 }
+            let _ = c.produce(kafka.ProduceConfig {}, [
+                w1.record(1, lamp.clone())?, w1.record(2, desk.clone())?, w1.tombstone(1), w1.unkeyed(rug.clone())?,
+                w2.record("1", lamp.clone())?, w2.record("2", desk.clone())?, w2.tombstone("1"), w2.unkeyed(rug.clone())?,
+                w3.record(1, lamp.clone())?, w3.record(2, desk.clone())?, w3.tombstone(1)?, w3.unkeyed(rug.clone())?,
+                w4.record(k1.clone(), lamp.clone())?, w4.record(k2, desk.clone())?, w4.tombstone(k1)?, w4.unkeyed(rug.clone())?,
+            ])?
+
+            assert plain_lines(plain_int, read_topic(mut c, names[0], 4)?, |k| "$k")? == java_lines()
+            assert plain_lines(plain_str, read_topic(mut c, names[1], 4)?, |k| k.clone())? == java_lines()
+            assert keyed_lines(avro_int, read_topic(mut c, names[2], 4)?, |k| "$k")? == java_lines()
+            let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
+            assert keyed_lines(avro_record, read_topic(mut c, names[3], 4)?, |k| "${k.country}-${k.number}")? == record_lines
+
+            // Plain keys register nothing for the key; registry keys do.
+            assert !subject_exists(url, "${names[0]}-key")? && subject_exists(url, "${names[0]}-value")?
+            assert !subject_exists(url, "${names[1]}-key")?
+            assert subject_exists(url, "${names[2]}-key")? && subject_exists(url, "${names[3]}-key")?
+        }
+    }
+}
+
+// Topics written by Confluent's Java serializers: run tools/java-reference/avro-write-java.scala first,
+// then KAFKA_IT_JAVA_AVRO=<its prefix> blood test --tag java-avro (with KAFKA_IT_REGISTRY and
+// KAFKA_IT_BOOTSTRAP as for `registry`).
+@tag("it", "java-avro")
+test "java avro: topics written by Confluent's serializers, with plain int, Avro int and Avro record keys" {
+    provide { std.sys.Host, kafka.Network.Live } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let servers = it_var("KAFKA_IT_BOOTSTRAP")?
+        let prefix = it_var("KAFKA_IT_JAVA_AVRO")?
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            defer c.close()
+            let plain = read_topic(mut c, "$prefix-plain-int", 4)?
+            let avro_int = read_topic(mut c, "$prefix-avro-int", 4)?
+            let avro_record = read_topic(mut c, "$prefix-avro-record", 4)?
+
+            // The Java value schema has a `source` field Order doesn't: it's skipped.
+            let plain_int: AvroTopic<i32, Order> = AvroTopic { name: "$prefix-plain-int" }
+            assert plain_lines(plain_int, plain.clone(), |k| "$k")? == java_lines()
+            let int_keys: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "$prefix-avro-int" }
+            assert keyed_lines(int_keys, avro_int.clone(), |k| "$k")? == java_lines()
+            let long_keys: AvroKeyTopic<i64, Order> = AvroKeyTopic { name: "$prefix-avro-int" }
+            assert keyed_lines(long_keys, avro_int.clone(), |k| "$k")? == java_lines()
+            let record_keys: AvroKeyTopic<InvoiceKey, Order> = AvroKeyTopic { name: "$prefix-avro-record" }
+            let record_lines: Vec<str> = ["no-1=1:lamp:true", "no-2=2:desk:false", "no-1=<tombstone>", "-=3:rug:true"]
+            assert keyed_lines(record_keys, avro_record, |k| "${k.country}-${k.number}")? == record_lines
+
+            // Read with the wrong key layout, keyed records are undecodable, not misread.
+            let wrong: AvroKeyTopic<i32, Order> = AvroKeyTopic { name: "$prefix-plain-int" }
+            let wrong_lines = keyed_lines(wrong, plain, |k| "$k")?
+            assert wrong_lines[0] == "key: 4 bytes are too short for a schema registry frame"
+            assert wrong_lines[3] == "-=3:rug:true"
+            let wrong_plain: AvroTopic<i32, Order> = AvroTopic { name: "$prefix-avro-int" }
+            assert plain_lines(wrong_plain, avro_int, |k| "$k")?[0] == "key: an i32 is 4 bytes, not 6"
+        }
+    }
+}

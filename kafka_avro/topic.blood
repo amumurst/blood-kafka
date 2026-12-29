@@ -179,6 +179,11 @@ pub fn AvroKeyWriter.record<K: avro.Avro, V: avro.Avro>(w: AvroKeyWriter<K, V>, 
     kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(frame(w.value_id, avro.write(w.value_schema, V.to_avro(value))?)) }
 }
 
+/// A record without a key.
+pub fn AvroKeyWriter.unkeyed<K, V: avro.Avro>(w: AvroKeyWriter<K, V>, value: V) -> kafka.ProducerRecord fails { avro.AvroError } {
+    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(frame(w.value_id, avro.write(w.value_schema, V.to_avro(value))?)) }
+}
+
 /// A record with `key` and no value: on a compacted topic, it deletes the key.
 pub fn AvroKeyWriter.tombstone<K: avro.Avro, V>(w: AvroKeyWriter<K, V>, key: K) -> kafka.ProducerRecord fails { avro.AvroError } {
     kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(w.key(key)?) }

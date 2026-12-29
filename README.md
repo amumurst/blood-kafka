@@ -182,6 +182,24 @@ schema sends the same key to another partition, and compaction no longer sees ol
 Change a key schema only together with a new topic. Plain keys (`str` and the other `kafka.format` types) stay
 with `AvroTopic<K, V>`.
 
+### Which topic type
+
+The key's bytes decide it. A registry-framed key starts with a zero byte and a 4-byte schema id.
+
+| Producer (Java terms) | Blood |
+|---|---|
+| `StringSerializer` key, Avro value | `AvroTopic<str, V>` |
+| `IntegerSerializer` / `LongSerializer` / `DoubleSerializer` key (no key schema) | `AvroTopic<i32, V>` / `<i64, V>` / `<f64, V>` |
+| `ByteArraySerializer` or JSON key | `AvroTopic<Vec<u8>, V>`, `AvroTopic<kafka.format.Json<T>, V>` |
+| `KafkaAvroSerializer` key of schema `"int"`, `"long"`, `"string"` | `AvroKeyTopic<i32, V>`, `<i64, V>`, `<str, V>` |
+| `KafkaAvroSerializer` record key | `AvroKeyTopic<K, V>` with `K` deriving `avro.Avro` |
+
+The value can be any Avro type: a record, an enum, a primitive (`AvroTopic<str, i64>`) or an array. With an
+`Option<V>` value, a framed null and a tombstone are different things: the first decodes as `.Some(.None)`, the
+second as `.None`. Picking the wrong layout doesn't misread keys: the record comes back `Undecodable` with part
+`key` (`an i32 is 4 bytes, not 6`, `4 bytes are too short for a schema registry frame`). Avro keys widen like
+values, so `AvroKeyTopic<i64, V>` reads `"int"` keys too. `kafka_avro/permutations_tests.blood` covers each row.
+
 ### On its own
 
 `avro` also works without Kafka: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
@@ -321,7 +339,7 @@ blood test --skip-tag it
 
 This includes the client tests against the memory broker (`memory:`).
 
-Integration tests are tagged `it` plus `broker`, `java`, `sasl` or `tls`, and need a broker you point them at.
+Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry` or `java-avro`, and need a broker you point them at.
 Without one they fail (naming the missing variable) instead of passing without checking anything:
 
 ```sh
@@ -364,6 +382,14 @@ test made (`curl localhost:8081/subjects` lists it as `it-avro-<n>-value`):
 tools/registry-broker.sh
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 blood test --tag registry
 scala tools/java-reference/avro-read-ours.scala -- it-avro-<n> localhost:9092 http://localhost:8081
+```
+
+Topics written by Confluent's own Java serializers (plain int keys, Avro int keys, Avro record keys, a value schema
+with a field the Blood type lacks), read by Blood. Use the same prefix in both commands:
+
+```sh
+scala tools/java-reference/avro-write-java.scala -- java-1 localhost:9092 http://localhost:8081
+KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO=java-1 blood test --tag java-avro
 ```
 
 The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.

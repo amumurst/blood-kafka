@@ -43,7 +43,7 @@ priv struct Known {
 
 priv struct Registered {
     subject: str
-    canonical: str
+    text: str
     id: i32
 }
 
@@ -99,17 +99,18 @@ priv fn call(req: http.ClientRequest, what: str) -> Vec<u8> needs { http.Client 
 }
 
 /// A registry at `url` (`http://registry:8081`). Schemas are cached by id and registrations by
-/// subject and canonical form, so each is asked for once.
+/// subject and schema text, so each is asked for once. (Not by canonical form: that drops logical types,
+/// and a registry tells `"string"` and a `uuid` string apart.)
 pub layer Registry.Live(move url: str): Registry needs { http.Client } {
     let base: str = trim_slash(url)
     let cache: std.sync.Shared<std.sync.Mutex<LiveCache>> = std.sync.Shared.new_mutex(LiveCache {})
 
     fn register(subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
-        let canonical = schema.canonical()
+        let text = schema.json()
         let cached = cache.with_mutex { c =>
             let found: Option<i32> = .None
             for r in c.registered {
-                if r.subject == subject && r.canonical == canonical { found = .Some(r.id) }
+                if r.subject == subject && r.text == text { found = .Some(r.id) }
             }
             found
         }
@@ -129,7 +130,7 @@ pub layer Registry.Live(move url: str): Registry needs { http.Client } {
         }
         let id32 = id.to_i32()
         cache.with_mutex { c =>
-            c.registered.push(Registered { subject: subject.clone(), canonical: canonical.clone(), id: id32 })
+            c.registered.push(Registered { subject: subject.clone(), text: text.clone(), id: id32 })
             c.by_id.push(Known { id: id32, schema: schema.clone() })
         }
         id32
@@ -170,19 +171,20 @@ priv struct MemVersion {
 }
 
 priv struct MemRegistry {
-    /// Every distinct schema, by canonical form; its id is its index plus one.
+    /// Every distinct schema, by its JSON (logical types and defaults included, as in a real
+    /// registry; canonical form would drop them); its id is its index plus one.
     schemas: Vec<avro.Schema> = []
-    canonicals: Vec<str> = []
+    texts: Vec<str> = []
     /// Subject versions in registration order.
     versions: Vec<MemVersion> = []
 }
 
 priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
-    let canonical = schema.canonical()
+    let text = schema.json()
     let latest: Option<i32> = .None
     for v in r.versions {
         if v.subject == subject {
-            if r.canonicals[(v.id - 1).to_u64()] == canonical { return v.id }
+            if r.texts[(v.id - 1).to_u64()] == text { return v.id }
             latest = .Some(v.id)
         }
     }
@@ -195,12 +197,12 @@ priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Sche
         }
     }
     let id: i32 = 0
-    for i in 0u64..r.canonicals.len() {
-        if r.canonicals[i] == canonical { id = (i + 1).to_i32() }
+    for i in 0u64..r.texts.len() {
+        if r.texts[i] == text { id = (i + 1).to_i32() }
     }
     if id == 0 {
         r.schemas.push(schema.clone())
-        r.canonicals.push(canonical)
+        r.texts.push(text)
         id = r.schemas.len().to_i32()
     }
     r.versions.push(MemVersion { subject: subject.clone(), id })
