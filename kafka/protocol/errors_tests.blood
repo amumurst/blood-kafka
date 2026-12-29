@@ -48,19 +48,19 @@ test "each code lands in one reaction, as in the Java client" {
     // 81 codes, plus 0 and 99, which are unknown.
     assert counts.lookup("Reaction.Fail") == .Some(83)
 
-    assert KafkaError { code: COORDINATOR_LOAD_IN_PROGRESS }.reaction() == .Retry
-    assert KafkaError { code: NETWORK_EXCEPTION }.reaction() == .RefreshMetadata
-    assert KafkaError { code: NOT_CONTROLLER }.reaction() == .RefreshMetadata
-    assert KafkaError { code: UNKNOWN_LEADER_EPOCH }.reaction() == .Retry
-    assert KafkaError { code: NOT_COORDINATOR }.reaction() == .RefreshCoordinator
-    assert KafkaError { code: REBALANCE_IN_PROGRESS }.reaction() == .Rejoin
-    assert KafkaError { code: UNKNOWN_MEMBER_ID }.reaction() == .Rejoin
+    assert KafkaError.of(.CoordinatorLoadInProgress).reaction() == .Retry
+    assert KafkaError.of(.NetworkException).reaction() == .RefreshMetadata
+    assert KafkaError.of(.NotController).reaction() == .RefreshMetadata
+    assert KafkaError.of(.UnknownLeaderEpoch).reaction() == .Retry
+    assert KafkaError.of(.NotCoordinator).reaction() == .RefreshCoordinator
+    assert KafkaError.of(.RebalanceInProgress).reaction() == .Rejoin
+    assert KafkaError.of(.UnknownMemberId).reaction() == .Rejoin
     // A static member whose instance id another member took: fatal, as in Java.
-    assert KafkaError { code: FENCED_INSTANCE_ID }.reaction() == .Fail
-    assert KafkaError { code: PRODUCER_FENCED }.reaction() == .Fence
-    assert KafkaError { code: INVALID_PRODUCER_EPOCH }.reaction() == .Fence
-    assert KafkaError { code: TRANSACTION_ABORTABLE }.reaction() == .Abort
-    assert KafkaError { code: INVALID_TXN_STATE }.reaction() == .Abort
-    assert KafkaError { code: TOPIC_AUTHORIZATION_FAILED }.reaction() == .Fail
-    assert KafkaError { code: UNKNOWN_SERVER_ERROR }.reaction() == .Fail
+    assert KafkaError.of(.FencedInstanceId).reaction() == .Fail
+    assert KafkaError.of(.ProducerFenced).reaction() == .Fence
+    assert KafkaError.of(.InvalidProducerEpoch).reaction() == .Fence
+    assert KafkaError.of(.TransactionAbortable).reaction() == .Abort
+    assert KafkaError.of(.InvalidTxnState).reaction() == .Abort
+    assert KafkaError.of(.TopicAuthorizationFailed).reaction() == .Fail
+    assert KafkaError.of(.UnknownServerError).reaction() == .Fail
 }

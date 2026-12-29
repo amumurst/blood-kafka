@@ -112,10 +112,10 @@ test "memory admin: a request that reached a former controller is sent again" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, Network.Memory } {
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.CREATE_TOPICS.key, kafka.protocol.NOT_CONTROLLER)
+        MemoryControl.error_next(kafka.protocol.CREATE_TOPICS.key, .NotController)
         c.create_topics([NewTopic { name: "t" }], 10_000)?
         assert MemoryControl.requests(kafka.protocol.CREATE_TOPICS.key) == 2
-        MemoryControl.error_next(kafka.protocol.DELETE_TOPICS.key, kafka.protocol.NOT_CONTROLLER)
+        MemoryControl.error_next(kafka.protocol.DELETE_TOPICS.key, .NotController)
         let names: Vec<str> = ["t"]
         c.delete_topics(names, 10_000)?
         assert MemoryControl.requests(kafka.protocol.DELETE_TOPICS.key) == 2

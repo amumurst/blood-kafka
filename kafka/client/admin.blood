@@ -58,17 +58,17 @@ fn Client.send_create_topics(mut c: Client, topics: [NewTopic], timeout_ms: u64,
         let results = try { kafka.protocol.decode_create_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("create topics response", move e)
         }
-        let moved = results.any { r => r.error_code == kafka.protocol.NOT_CONTROLLER }
+        let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
         if moved && attempt < c.config.retries {
             attempt += 1
             c.controller = -1
             continue
         }
         for r in results {
-            if r.error_code == kafka.protocol.NONE || (exists_ok && r.error_code == kafka.protocol.TOPIC_ALREADY_EXISTS) {
+            if r.error.is_none() || (exists_ok && kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.TOPIC_ALREADY_EXISTS) {
                 continue
             }
-            fail ClientError.Broker { context: "creating topic ${r.name}", error: kafka.protocol.KafkaError { code: r.error_code }, message: r.error_message.clone() }
+            fail ClientError.Broker { context: "creating topic ${r.name}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }, message: r.error_message.clone() }
         }
         return
     }
@@ -84,15 +84,15 @@ pub fn Client.delete_topics(mut c: Client, names: [str], timeout_ms: u64) needs 
         let results = try { kafka.protocol.decode_delete_topics_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("delete topics response", move e)
         }
-        let moved = results.any { r => r.error_code == kafka.protocol.NOT_CONTROLLER }
+        let moved = results.any { r => kafka.protocol.ErrorCode.encode(r.error) == kafka.protocol.NOT_CONTROLLER }
         if moved && attempt < c.config.retries {
             attempt += 1
             c.controller = -1
             continue
         }
         for r in results {
-            if r.error_code != kafka.protocol.NONE {
-                fail ClientError.Broker { context: "deleting topic ${r.name ?? "?"}", error: kafka.protocol.KafkaError { code: r.error_code }, message: r.error_message.clone() }
+            if r.error.is_some() {
+                fail ClientError.Broker { context: "deleting topic ${r.name ?? "?"}", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }, message: r.error_message.clone() }
             }
         }
         for n in names {

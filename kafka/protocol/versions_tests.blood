@@ -90,9 +90,9 @@ test "an UNSUPPORTED_VERSION answer gives the ApiVersions version to ask again i
     let d = kafka.wire.Decoder.new(hex("002300000002000000000007001200000002"))
     let r = decode_api_versions_response(mut d, first_api_versions())?
     assert d.is_empty()
-    assert r.error_code == UNSUPPORTED_VERSION
+    assert r.error == .Some(.UnsupportedVersion)
     assert r.retry_version() == .Some(ver<ApiVersionsApi>(2))
-    let fine = ApiVersionsResponse { error_code: NONE, apis: [], throttle_time_ms: 0 }
+    let fine = ApiVersionsResponse { error: .None, apis: [], throttle_time_ms: 0 }
     assert fine.retry_version().is_none()
     // The memory broker writes the same answer.
     let ranges: Vec<ApiVersionRange> = [ApiVersionRange { key: 0, min: 0, max: 7 }, ApiVersionRange { key: 18, min: 0, max: 2 }]
@@ -162,7 +162,7 @@ test "Produce v7 to v9 match the Java client" {
         let ps = r.topics[0].partitions
         assert r.throttle_time_ms == 5
         assert ps[0].base_offset == 42
-        assert ps[1].error_code == NOT_LEADER_OR_FOLLOWER
+        assert ps[1].error == .Some(.NotLeaderOrFollower)
         if n >= 8 {
             assert ps[1].error_message == .Some("not leader")
             assert ps[1].record_errors[0].message == .Some("bad")
@@ -245,7 +245,7 @@ test "OffsetCommit v6 to v8 match the Java client" {
         assert rd.is_empty()
         assert r.len() == 2
         assert r[1].partition == 1
-        assert r[1].error_code == ILLEGAL_GENERATION
+        assert r[1].error == .Some(.IllegalGeneration)
         assert response_body(encode_offset_commit_response(ver(n), 7, r), ver<OffsetCommitApi>(n))? == body
     }
 }
@@ -288,7 +288,7 @@ test "FindCoordinator v2 to v3 match the Java client" {
         let rd = kafka.wire.Decoder.new(body)
         let r = decode_find_coordinator_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert r.error_code == COORDINATOR_NOT_AVAILABLE
+        assert r.error == .Some(.CoordinatorNotAvailable)
         assert r.error_message == .Some("loading")
         assert r.port == 9092
         assert response_body(encode_find_coordinator_response(ver(n), 7, r), ver<FindCoordinatorApi>(n))? == body
@@ -363,9 +363,9 @@ test "Heartbeat v2 to v4 match the Java client" {
 
         let body = java_at(java_heartbeat_resp(), HEARTBEAT, n)
         let rd = kafka.wire.Decoder.new(body)
-        assert decode_heartbeat_response(mut rd, ver(n))? == REBALANCE_IN_PROGRESS
+        assert decode_heartbeat_response(mut rd, ver(n))? == .Some(.RebalanceInProgress)
         assert rd.is_empty()
-        assert response_body(encode_heartbeat_response(ver(n), 7, REBALANCE_IN_PROGRESS), ver<HeartbeatApi>(n))? == body
+        assert response_body(encode_heartbeat_response(ver(n), 7, .Some(.RebalanceInProgress)), ver<HeartbeatApi>(n))? == body
     }
 }
 
@@ -382,10 +382,10 @@ test "LeaveGroup v2 to v5 match the Java client" {
 
         // From v3 on, the member's own error is the answer.
         let rd = kafka.wire.Decoder.new(java_at(java_leave_group_resp(), LEAVE_GROUP, n))
-        assert decode_leave_group_response(mut rd, ver(n))? == (if n >= 3 { UNKNOWN_MEMBER_ID } else { NONE })
+        assert decode_leave_group_response(mut rd, ver(n))? == (if n >= 3 { .Some(.UnknownMemberId) } else { .None })
         assert rd.is_empty()
         let plain = java_at(java_leave_group_resp_plain(), LEAVE_GROUP, n)
-        assert response_body(encode_leave_group_response(ver(n), 7, NONE), ver<LeaveGroupApi>(n))? == plain
+        assert response_body(encode_leave_group_response(ver(n), 7, .None), ver<LeaveGroupApi>(n))? == plain
     }
 }
 
@@ -400,7 +400,7 @@ test "SASL v1 handshake and v0 to v2 authenticate match the Java client" {
         let rd = kafka.wire.Decoder.new(java_at(java_sasl_authenticate_resp(), SASL_AUTHENTICATE, n))
         let a = decode_sasl_authenticate_response(mut rd, ver(n))?
         assert rd.is_empty()
-        assert a.error_code == SASL_AUTHENTICATION_FAILED
+        assert a.error == .Some(.SaslAuthenticationFailed)
         assert a.error_message == .Some("bad password")
         assert a.auth_bytes == [1]
         assert a.session_lifetime_ms == (if n >= 1 { 3600000 } else { 0 })
@@ -434,10 +434,10 @@ test "CreateTopics v3 to v7 match the Java client" {
         let r = decode_create_topics_response(mut rd, ver(n))?
         assert rd.is_empty()
         assert r[0].name == "orders"
-        assert r[0].error_code == NONE
+        assert r[0].error.is_none()
         assert r[0].partitions == (if n >= 5 { 3 } else { -1 })
         assert r[0].topic_id[15] == (if n >= 7 { 16 } else { 0 })
-        assert r[1].error_code == TOPIC_ALREADY_EXISTS
+        assert r[1].error == .Some(.TopicAlreadyExists)
         assert r[1].error_message == .Some("Topic 'users' already exists.")
 
         // The memory broker reports no configs back, otherwise it writes what Java writes.
@@ -465,7 +465,7 @@ test "DeleteTopics v3 to v6 match the Java client" {
         let r = decode_delete_topics_response(mut rd, ver(n))?
         assert rd.is_empty()
         assert r[0].name == .Some("orders")
-        assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+        assert r[1].error == .Some(.UnknownTopicOrPartition)
         assert r[1].error_message == (if n >= 5 { Option<str>.Some("unknown") } else { .None })
         assert response_body(encode_delete_topics_response(ver(n), 7, r), ver<DeleteTopicsApi>(n))? == body
     }
@@ -517,7 +517,7 @@ test "AddPartitionsToTxn, AddOffsetsToTxn and EndTxn v1 to v3 match the Java cli
         let r = decode_add_partitions_to_txn_response(mut rd, ver(n))?
         assert rd.is_empty()
         assert r[1].partition == 2
-        assert r[1].error_code == CONCURRENT_TRANSACTIONS
+        assert r[1].error == .Some(.ConcurrentTransactions)
         assert response_body(encode_add_partitions_to_txn_response(ver(n), 7, r), ver<AddPartitionsToTxnApi>(n))? == body
     }
     for n in ADD_OFFSETS_TO_TXN.min..=ADD_OFFSETS_TO_TXN.max {
@@ -526,8 +526,8 @@ test "AddPartitionsToTxn, AddOffsetsToTxn and EndTxn v1 to v3 match the Java cli
         let d = request_body(frame, ADD_OFFSETS_TO_TXN, n)?
         assert decode_add_offsets_to_txn_request(mut d, ver(n))?.group_id == "g"
         let body = java_at(java_add_offsets_to_txn_resp(), ADD_OFFSETS_TO_TXN, n)
-        assert decode_txn_error_response(mut kafka.wire.Decoder.new(body), ver<AddOffsetsToTxnApi>(n))? == CONCURRENT_TRANSACTIONS
-        assert response_body(encode_txn_error_response(ver<AddOffsetsToTxnApi>(n), 7, CONCURRENT_TRANSACTIONS), ver<AddOffsetsToTxnApi>(n))? == body
+        assert decode_txn_error_response(mut kafka.wire.Decoder.new(body), ver<AddOffsetsToTxnApi>(n))? == .Some(.ConcurrentTransactions)
+        assert response_body(encode_txn_error_response(ver<AddOffsetsToTxnApi>(n), 7, .Some(.ConcurrentTransactions)), ver<AddOffsetsToTxnApi>(n))? == body
     }
     for n in END_TXN.min..=END_TXN.max {
         let frame = encode_end_txn_request(hdr(n, 7), "tx", 4242, 3, true)
@@ -535,8 +535,8 @@ test "AddPartitionsToTxn, AddOffsetsToTxn and EndTxn v1 to v3 match the Java cli
         let d = request_body(frame, END_TXN, n)?
         assert decode_end_txn_request(mut d, ver(n))?.committed
         let body = java_at(java_end_txn_resp(), END_TXN, n)
-        assert decode_txn_error_response(mut kafka.wire.Decoder.new(body), ver<EndTxnApi>(n))? == INVALID_PRODUCER_EPOCH
-        assert response_body(encode_txn_error_response(ver<EndTxnApi>(n), 7, INVALID_PRODUCER_EPOCH), ver<EndTxnApi>(n))? == body
+        assert decode_txn_error_response(mut kafka.wire.Decoder.new(body), ver<EndTxnApi>(n))? == .Some(.InvalidProducerEpoch)
+        assert response_body(encode_txn_error_response(ver<EndTxnApi>(n), 7, .Some(.InvalidProducerEpoch)), ver<EndTxnApi>(n))? == body
     }
 }
 
@@ -556,7 +556,7 @@ test "TxnOffsetCommit v2 to v3 match the Java client" {
         let r = decode_txn_offset_commit_response(mut rd, ver(n))?
         assert rd.is_empty()
         assert r[0].partition == 1
-        assert r[0].error_code == NONE
+        assert r[0].error.is_none()
         assert response_body(encode_txn_offset_commit_response(ver(n), 7, r), ver<TxnOffsetCommitApi>(n))? == body
     }
 }

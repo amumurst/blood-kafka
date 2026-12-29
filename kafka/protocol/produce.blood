@@ -27,7 +27,7 @@ pub struct RecordError {
 
 pub struct PartitionProduceResponse {
     pub partition: i32
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub base_offset: i64
     pub log_append_time_ms: i64
     pub log_start_offset: i64
@@ -74,7 +74,7 @@ pub fn decode_produce_response(mut d: kafka.wire.Decoder, v: Version<ProduceApi>
         let partitions: Vec<PartitionProduceResponse> = []
         for _ in 0..(d.count()? ?? 0) {
             let partition = d.i32()?
-            let error_code = d.i16()?
+            let error = read_error(mut d)?
             let base_offset = d.i64()?
             let log_append_time_ms = d.i64()?
             let log_start_offset = d.i64()?
@@ -90,7 +90,7 @@ pub fn decode_produce_response(mut d: kafka.wire.Decoder, v: Version<ProduceApi>
                 error_message = d.opt_str()?
             }
             d.tags()?
-            partitions.push(PartitionProduceResponse { partition, error_code, base_offset, log_append_time_ms, log_start_offset, record_errors, error_message })
+            partitions.push(PartitionProduceResponse { partition, error, base_offset, log_append_time_ms, log_start_offset, record_errors, error_message })
         }
         d.tags()?
         topics.push(TopicProduceResponse { topic, partitions })

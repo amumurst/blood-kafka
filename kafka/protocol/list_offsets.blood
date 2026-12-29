@@ -23,7 +23,7 @@ pub struct ListOffsetsTopic {
 @derive(Copy)
 pub struct ListOffsetsPartitionResponse {
     pub partition: i32
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub timestamp: i64
     pub offset: i64
     pub leader_epoch: i32
@@ -68,12 +68,12 @@ pub fn decode_list_offsets_response(mut d: kafka.wire.Decoder, v: Version<ListOf
         let partitions: Vec<ListOffsetsPartitionResponse> = []
         for _ in 0..(d.count()? ?? 0) {
             let partition = d.i32()?
-            let error_code = d.i16()?
+            let error = read_error(mut d)?
             let timestamp = d.i64()?
             let offset = d.i64()?
             let leader_epoch = d.i32()?
             d.tags()?
-            partitions.push(ListOffsetsPartitionResponse { partition, error_code, timestamp, offset, leader_epoch })
+            partitions.push(ListOffsetsPartitionResponse { partition, error, timestamp, offset, leader_epoch })
         }
         d.tags()?
         topics.push(ListOffsetsTopicResponse { topic, partitions })

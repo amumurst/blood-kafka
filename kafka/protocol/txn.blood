@@ -26,7 +26,7 @@ pub fn encode_add_partitions_to_txn_request(h: Header<AddPartitionsToTxnApi>, tr
     finish_request(move e)
 }
 
-/// Every partition's result; check each `error_code`.
+/// Every partition's result; check each `error`.
 pub fn decode_add_partitions_to_txn_response(mut d: kafka.wire.Decoder, v: Version<AddPartitionsToTxnApi>) -> Vec<PartitionError> fails { kafka.wire.WireError } {
     reading(mut d, v)
     read_partition_errors(mut d)?
@@ -44,12 +44,12 @@ pub fn encode_add_offsets_to_txn_request(h: Header<AddOffsetsToTxnApi>, transact
 }
 
 /// The error code of an AddOffsetsToTxn or EndTxn response, which carry nothing else.
-pub fn decode_txn_error_response<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) -> i16 fails { kafka.wire.WireError } {
+pub fn decode_txn_error_response<A: ApiKind>(mut d: kafka.wire.Decoder, v: Version<A>) -> Option<ErrorCode> fails { kafka.wire.WireError } {
     reading(mut d, v)
     let _throttle_time_ms = d.i32()?
-    let error_code = d.i16()?
+    let error = read_error(mut d)?
     d.tags()?
-    error_code
+    error
 }
 
 /// Commits (`committed: true`) or aborts the ongoing transaction.
@@ -96,7 +96,7 @@ pub fn encode_txn_offset_commit_request(h: Header<TxnOffsetCommitApi>, r: TxnOff
     finish_request(move e)
 }
 
-/// Every partition's result; check each `error_code`.
+/// Every partition's result; check each `error`.
 pub fn decode_txn_offset_commit_response(mut d: kafka.wire.Decoder, v: Version<TxnOffsetCommitApi>) -> Vec<PartitionError> fails { kafka.wire.WireError } {
     reading(mut d, v)
     read_partition_errors(mut d)?

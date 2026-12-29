@@ -211,17 +211,17 @@ fn Consumer.fetch_from(mut cons: Consumer, mut c: Client, node: i32, max_wait_ms
     let resp = try { kafka.protocol.decode_fetch_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
-    if resp.error_code != kafka.protocol.NONE {
-        fail ClientError.Broker { context: "fetch from broker $node", error: kafka.protocol.KafkaError { code: resp.error_code }, message: .None }
+    if resp.error.is_some() {
+        fail ClientError.Broker { context: "fetch from broker $node", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(resp.error) }, message: .None }
     }
     for t in resp.topics {
         for p in t.partitions {
-            let err = kafka.protocol.KafkaError { code: p.error_code }
-            if p.error_code == kafka.protocol.NONE {
+            let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(p.error) }
+            if p.error.is_none() {
                 cons.take_records(t.topic, p, mut out)?
-            } else if p.error_code == kafka.protocol.OFFSET_OUT_OF_RANGE {
+            } else if kafka.protocol.ErrorCode.encode(p.error) == kafka.protocol.OFFSET_OUT_OF_RANGE {
                 cons.reset_position(t.topic, p.partition)?
-            } else if p.error_code == kafka.protocol.CORRUPT_MESSAGE {
+            } else if kafka.protocol.ErrorCode.encode(p.error) == kafka.protocol.CORRUPT_MESSAGE {
                 // Retriable for a producer, but fetching again returns the same bytes: fail as for a
                 // batch that doesn't pass its CRC here.
                 let at = cons.position(t.topic, p.partition) ?? -1
@@ -352,11 +352,11 @@ fn Consumer.resolve_positions(mut cons: Consumer, mut c: Client) -> Vec<str> nee
         }
         for t in resp.topics {
             for lp in t.partitions {
-                if lp.error_code == kafka.protocol.NONE {
+                if lp.error.is_none() {
                     cons.seek(t.topic, lp.partition, lp.offset)
                     continue
                 }
-                let err = kafka.protocol.KafkaError { code: lp.error_code }
+                let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(lp.error) }
                 if !err.is_retriable() {
                     fail ClientError.Broker { context: "list offsets ${t.topic}-${lp.partition}", error: err, message: .None }
                 }

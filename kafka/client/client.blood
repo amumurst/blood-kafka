@@ -281,9 +281,9 @@ pub fn Client.refresh_metadata(mut c: Client, topics: [str]) needs { Network, st
     c.controller = r.controller_id
     c.drop_connections_to_removed_brokers()
     for t in r.topics {
-        if t.error_code != kafka.protocol.NONE {
+        if t.error.is_some() {
             let _ = c.topics.remove(t.name)
-            c.topic_errors.insert(t.name.clone(), t.error_code)
+            c.topic_errors.insert(t.name.clone(), kafka.protocol.ErrorCode.encode(t.error))
             continue
         }
         let _ = c.topic_errors.remove(t.name)
@@ -399,8 +399,8 @@ fn Client.handshake(mut c: Client, mut conn: Link) needs { Network, std.sys.Rand
         .Some(v) => c.ask_versions(mut conn, v)?
         .None => first
     }
-    if versions.error_code != kafka.protocol.NONE {
-        fail ClientError.Broker { context: "api versions", error: kafka.protocol.KafkaError { code: versions.error_code }, message: .None }
+    if versions.error.is_some() {
+        fail ClientError.Broker { context: "api versions", error: kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(versions.error) }, message: .None }
     }
     conn.versions = versions.negotiate()
     required_apis(mut conn)?
@@ -431,7 +431,7 @@ fn Client.authenticate(mut c: Client, mut conn: Link, sasl: Sasl) needs { Networ
     let hs = try { kafka.protocol.decode_sasl_handshake_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("sasl handshake response", move e)
     }
-    if hs.error_code != kafka.protocol.NONE {
+    if hs.error.is_some() {
         fail ClientError.Auth { reason: "broker refused SASL/$mechanism; it offers ${std.text.join(hs.mechanisms, ", ")}" }
     }
     match sasl {
@@ -464,8 +464,8 @@ fn Client.sasl_step(mut c: Client, mut conn: Link, auth_bytes: [u8]) -> Vec<u8> 
     let r = try { kafka.protocol.decode_sasl_authenticate_response(mut reply.decoder(), reply.version)? } catch {
         e => fail decode_error("sasl authenticate response", move e)
     }
-    if r.error_code != kafka.protocol.NONE {
-        fail ClientError.Auth { reason: r.error_message ?? kafka.protocol.KafkaError { code: r.error_code }.name() }
+    if r.error.is_some() {
+        fail ClientError.Auth { reason: r.error_message ?? kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }.name() }
     }
     r.auth_bytes
 }

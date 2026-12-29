@@ -14,22 +14,22 @@ test "AddPartitionsToTxn v3 response decodes Java's" {
     assert r.len() == 2
     assert r[0].topic == "orders"
     assert r[0].partition == 0
-    assert r[0].error_code == NONE
+    assert r[0].error.is_none()
     assert r[1].partition == 2
-    assert r[1].error_code == CONCURRENT_TRANSACTIONS
+    assert r[1].error == .Some(.ConcurrentTransactions)
 }
 
 test "AddOffsetsToTxn v3 matches Java" {
     assert encode_add_offsets_to_txn_request(hdr(3, 15), "tx", 4242, 3, "g") == hex("0000001e001900030000000f00036170700003747800000000000010920003026700")
     let d = kafka.wire.Decoder.new(hex("00000000003300"))
-    assert decode_txn_error_response(mut d, ver<AddOffsetsToTxnApi>(3))? == CONCURRENT_TRANSACTIONS
+    assert decode_txn_error_response(mut d, ver<AddOffsetsToTxnApi>(3))? == .Some(.ConcurrentTransactions)
     assert decoder_done(d)
 }
 
 test "EndTxn v3 matches Java" {
     assert encode_end_txn_request(hdr(3, 16), "tx", 4242, 3, true) == hex("0000001d001a000300000010000361707000037478000000000000109200030100")
     let d = kafka.wire.Decoder.new(hex("00000000000000"))
-    assert decode_txn_error_response(mut d, ver<EndTxnApi>(3))? == NONE
+    assert decode_txn_error_response(mut d, ver<EndTxnApi>(3))?.is_none()
     assert decoder_done(d)
 }
 

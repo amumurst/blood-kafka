@@ -36,7 +36,7 @@ test "paths: a produce refused with NOT_LEADER_OR_FOLLOWER refreshes metadata an
         defer c.close()
         let p = Producer.new(ProducerConfig {})
         let lookups = MemoryControl.requests(kafka.protocol.METADATA.key)
-        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == 0
         assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
@@ -52,7 +52,7 @@ test "paths: REQUEST_TIMED_OUT on produce is retried, and the idempotent retry k
         let c = memory_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
-        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.REQUEST_TIMED_OUT)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, .RequestTimedOut)
         let first = p.send(mut c, [memory_record(0, "a")])?
         // A later send carries on from the retried batch's sequence: a gap would be refused.
         let second = p.send(mut c, [memory_record(0, "b")])?
@@ -69,7 +69,7 @@ test "paths: DUPLICATE_SEQUENCE_NUMBER on produce counts as written, with the of
         let c = memory_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
-        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.DUPLICATE_SEQUENCE_NUMBER)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, .DuplicateSequenceNumber)
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == -1
         assert meta[0].partition == 0
@@ -83,8 +83,8 @@ test "paths: CONCURRENT_TRANSACTIONS on InitProducerId is retried until the coor
         let c = memory_client()?
         defer c.close()
         let init = kafka.protocol.INIT_PRODUCER_ID.key
-        MemoryControl.error_next(init, kafka.protocol.CONCURRENT_TRANSACTIONS)
-        MemoryControl.error_next(init, kafka.protocol.CONCURRENT_TRANSACTIONS)
+        MemoryControl.error_next(init, .ConcurrentTransactions)
+        MemoryControl.error_next(init, .ConcurrentTransactions)
         let p = TransactionalProducer.init(mut c, TxnConfig { transactional_id: "concurrent" })?
         defer p.close(mut c)
         assert MemoryControl.requests(init) == 3
@@ -99,7 +99,7 @@ test "paths: CONCURRENT_TRANSACTIONS on the idempotent InitProducerId is retried
         let c = memory_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
-        MemoryControl.error_next(kafka.protocol.INIT_PRODUCER_ID.key, kafka.protocol.CONCURRENT_TRANSACTIONS)
+        MemoryControl.error_next(kafka.protocol.INIT_PRODUCER_ID.key, .ConcurrentTransactions)
         let meta = p.send(mut c, [memory_record(0, "a")])?
         assert meta[0].offset == 0
         assert MemoryControl.requests(kafka.protocol.INIT_PRODUCER_ID.key) == 2
@@ -112,7 +112,7 @@ test "paths: REBALANCE_IN_PROGRESS on SyncGroup rejoins with the same member id"
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.REBALANCE_IN_PROGRESS)
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, .RebalanceInProgress)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
@@ -128,7 +128,7 @@ test "paths: UNKNOWN_MEMBER_ID on SyncGroup rejoins as a new member" {
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.UNKNOWN_MEMBER_ID)
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, .UnknownMemberId)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
@@ -142,7 +142,7 @@ test "paths: ILLEGAL_GENERATION on SyncGroup rejoins as a new member" {
         MemoryControl.create_topic("t", 2)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, kafka.protocol.ILLEGAL_GENERATION)
+        MemoryControl.error_next(kafka.protocol.SYNC_GROUP.key, .IllegalGeneration)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2
@@ -158,7 +158,7 @@ test "paths: REBALANCE_IN_PROGRESS on a heartbeat keeps the member id and the ne
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.REBALANCE_IN_PROGRESS)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .RebalanceInProgress)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         assert g.tick(mut c)? == .Rebalancing
         let next = g.poll(mut c)?
@@ -177,7 +177,7 @@ test "paths: UNKNOWN_MEMBER_ID on a heartbeat loses the partitions and rejoins a
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.UNKNOWN_MEMBER_ID)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .UnknownMemberId)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         assert g.tick(mut c)? == .Rebalancing
         let next = g.poll(mut c)?
@@ -195,7 +195,7 @@ test "paths: ILLEGAL_GENERATION on a heartbeat loses the partitions and rejoins 
         defer c.close()
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.ILLEGAL_GENERATION)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .IllegalGeneration)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         assert g.tick(mut c)? == .Rebalancing
         let next = g.poll(mut c)?
@@ -211,7 +211,7 @@ test "paths: MEMBER_ID_REQUIRED hands out a member id and the client joins again
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, kafka.protocol.MEMBER_ID_REQUIRED)
+        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, .MemberIdRequired)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.JOIN_GROUP.key) == 2

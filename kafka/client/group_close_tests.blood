@@ -47,7 +47,7 @@ test "memory: a commit that fails during close is reported, and the member still
         errdefer { let _ = g.close(mut c) }
         let l = g.poll(mut c)?
         let _ = g.accept(l.done())
-        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, kafka.protocol.GROUP_AUTHORIZATION_FAILED)
+        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .GroupAuthorizationFailed)
         let left = g.close(mut c)
         assert left is .Some(ClientError.Broker { error: kafka.protocol.KafkaError { code: 30 }, .. })
         assert MemoryControl.requests(kafka.protocol.LEAVE_GROUP.key) == 1

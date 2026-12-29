@@ -26,7 +26,7 @@ pub struct CreateTopicsRequest {
 pub struct CreatedTopic {
     pub name: str
     pub topic_id: [u8; 16]
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub error_message: Option<str>
     pub partitions: i32
     pub replication_factor: i16
@@ -78,7 +78,7 @@ pub fn decode_create_topics_response(mut d: kafka.wire.Decoder, v: Version<Creat
     for _ in 0..(d.count()? ?? 0) {
         let name = d.str()?
         let topic_id: [u8; 16] = if v.number >= 7 { d.uuid()? } else { [0; 16] }
-        let error_code = d.i16()?
+        let error = read_error(mut d)?
         let error_message = d.opt_str()?
         let partitions: i32 = -1
         let replication_factor: i16 = -1
@@ -95,7 +95,7 @@ pub fn decode_create_topics_response(mut d: kafka.wire.Decoder, v: Version<Creat
             }
         }
         d.tags()?
-        out.push(CreatedTopic { name, topic_id, error_code, error_message, partitions, replication_factor })
+        out.push(CreatedTopic { name, topic_id, error, error_message, partitions, replication_factor })
     }
     d.tags()?
     out
@@ -105,7 +105,7 @@ pub struct DeletedTopic {
     pub name: Option<str>
     /// Zeros before v6.
     pub topic_id: [u8; 16]
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     /// `.None` before v5.
     pub error_message: Option<str>
 }
@@ -136,10 +136,10 @@ pub fn decode_delete_topics_response(mut d: kafka.wire.Decoder, v: Version<Delet
     for _ in 0..(d.count()? ?? 0) {
         let name: Option<str> = if v.number >= 6 { d.opt_str()? } else { .Some(d.str()?) }
         let topic_id: [u8; 16] = if v.number >= 6 { d.uuid()? } else { [0; 16] }
-        let error_code = d.i16()?
+        let error = read_error(mut d)?
         let error_message: Option<str> = if v.number >= 5 { d.opt_str()? } else { .None }
         d.tags()?
-        out.push(DeletedTopic { name, topic_id, error_code, error_message })
+        out.push(DeletedTopic { name, topic_id, error, error_message })
     }
     d.tags()?
     out

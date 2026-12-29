@@ -269,14 +269,14 @@ fn TransactionalProducer.init_producer_id(mut p: TransactionalProducer, mut c: C
             .Some(reply) => try { kafka.protocol.decode_init_producer_id_response(mut reply.decoder(), reply.version)? } catch {
                 e => fail decode_error("init producer id response", move e)
             }
-            .None => kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error_code: kafka.protocol.NETWORK_EXCEPTION, producer_id: -1, producer_epoch: -1 }
+            .None => kafka.protocol.InitProducerIdResponse { throttle_time_ms: 0, error: .Some(.NetworkException), producer_id: -1, producer_epoch: -1 }
         }
-        if r.error_code == kafka.protocol.NONE {
+        if r.error.is_none() {
             p.identity = ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch }
             p.sequences = Map.new()
             return
         }
-        p.check(c, r.error_code, attempt, "init producer id")?
+        p.check(c, kafka.protocol.ErrorCode.encode(r.error), attempt, "init producer id")?
         attempt += 1
     }
 }
@@ -419,13 +419,13 @@ fn first_error(results: [kafka.protocol.PartitionError]) -> i16 {
     let not_attempted = kafka.protocol.OPERATION_NOT_ATTEMPTED
     let fallback = kafka.protocol.NONE
     for r in results {
-        if r.error_code == kafka.protocol.NONE {
+        if r.error.is_none() {
             continue
         }
-        if r.error_code != not_attempted {
-            return r.error_code
+        if kafka.protocol.ErrorCode.encode(r.error) != not_attempted {
+            return kafka.protocol.ErrorCode.encode(r.error)
         }
-        fallback = r.error_code
+        fallback = kafka.protocol.ErrorCode.encode(r.error)
     }
     fallback
 }
@@ -441,7 +441,7 @@ fn TransactionalProducer.commit_offsets(mut p: TransactionalProducer, mut c: Cli
         let identity = p.identity
         let got = p.request(mut c) { h => kafka.protocol.encode_add_offsets_to_txn_request(h, tid, identity.producer_id, identity.epoch, group_id) }?
         let code = match move got {
-            .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut reply.decoder(), reply.version)? } catch {
+            .Some(reply) => try { kafka.protocol.ErrorCode.encode(kafka.protocol.decode_txn_error_response(mut reply.decoder(), reply.version)?) } catch {
                 e => fail decode_error("add offsets to txn response", move e)
             }
             .None => kafka.protocol.NETWORK_EXCEPTION
@@ -521,7 +521,7 @@ fn TransactionalProducer.end_txn(mut p: TransactionalProducer, mut c: Client, co
         let identity = p.identity
         let got = p.request(mut c) { h => kafka.protocol.encode_end_txn_request(h, tid, identity.producer_id, identity.epoch, committed) }?
         let code = match move got {
-            .Some(reply) => try { kafka.protocol.decode_txn_error_response(mut reply.decoder(), reply.version)? } catch {
+            .Some(reply) => try { kafka.protocol.ErrorCode.encode(kafka.protocol.decode_txn_error_response(mut reply.decoder(), reply.version)?) } catch {
                 e => fail decode_error("end txn response", move e)
             }
             .None => kafka.protocol.NETWORK_EXCEPTION

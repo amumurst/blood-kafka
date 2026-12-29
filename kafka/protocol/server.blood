@@ -86,7 +86,7 @@ pub fn decode_api_versions_request(mut d: kafka.wire.Decoder, v: Version<ApiVers
 
 pub fn encode_api_versions_response(v: Version<ApiVersionsApi>, correlation_id: i32, r: ApiVersionsResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.count(r.apis.len())
     for a in r.apis {
         e.i16(a.key)
@@ -107,7 +107,7 @@ pub fn encode_api_versions_unsupported(correlation_id: i32, offered: [ApiVersion
     let e = kafka.wire.Encoder.new()
     e.i32(0)
     e.i32(correlation_id)
-    e.i16(UNSUPPORTED_VERSION)
+    write_error(mut e, .Some(.UnsupportedVersion))
     e.array_len(offered.len())
     for a in offered {
         e.i16(a.key)
@@ -169,12 +169,12 @@ pub fn encode_metadata_response(v: Version<MetadataApi>, correlation_id: i32, r:
     e.i32(r.controller_id)
     e.count(r.topics.len())
     for t in r.topics {
-        e.i16(t.error_code)
+        write_error(mut e, t.error)
         e.str(t.name)
         e.bool(t.is_internal)
         e.count(t.partitions.len())
         for p in t.partitions {
-            e.i16(p.error_code)
+            write_error(mut e, p.error)
             e.i32(p.partition)
             e.i32(p.leader_id)
             e.i32(p.leader_epoch)
@@ -213,7 +213,7 @@ pub fn decode_find_coordinator_request(mut d: kafka.wire.Decoder, v: Version<Fin
 pub fn encode_find_coordinator_response(v: Version<FindCoordinatorApi>, correlation_id: i32, r: FindCoordinatorResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(r.throttle_time_ms)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.opt_str(r.error_message)
     e.i32(r.node_id)
     e.str(r.host)
@@ -244,7 +244,7 @@ pub fn decode_join_group_request(mut d: kafka.wire.Decoder, v: Version<JoinGroup
 pub fn encode_join_group_response(v: Version<JoinGroupApi>, correlation_id: i32, r: JoinGroupResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(r.throttle_time_ms)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.i32(r.generation_id)
     e.str(r.protocol_name)
     e.str(r.leader)
@@ -288,7 +288,7 @@ pub fn decode_sync_group_request(mut d: kafka.wire.Decoder, v: Version<SyncGroup
 pub fn encode_sync_group_response(v: Version<SyncGroupApi>, correlation_id: i32, r: SyncGroupResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(r.throttle_time_ms)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     if v.number >= 5 {
         e.opt_str(r.protocol_type)
         e.opt_str(r.protocol_name)
@@ -315,10 +315,10 @@ pub fn decode_heartbeat_request(mut d: kafka.wire.Decoder, v: Version<HeartbeatA
     HeartbeatRequest { group_id, generation_id, member_id, group_instance_id }
 }
 
-pub fn encode_heartbeat_response(v: Version<HeartbeatApi>, correlation_id: i32, error_code: i16) -> Vec<u8> {
+pub fn encode_heartbeat_response(v: Version<HeartbeatApi>, correlation_id: i32, error: Option<ErrorCode>) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(0)
-    e.i16(error_code)
+    write_error(mut e, error)
     e.tags()
     finish_response(move e)
 }
@@ -356,10 +356,10 @@ pub fn decode_leave_group_request(mut d: kafka.wire.Decoder, v: Version<LeaveGro
 }
 
 /// Answers with the top-level error only and no per-member results.
-pub fn encode_leave_group_response(v: Version<LeaveGroupApi>, correlation_id: i32, error_code: i16) -> Vec<u8> {
+pub fn encode_leave_group_response(v: Version<LeaveGroupApi>, correlation_id: i32, error: Option<ErrorCode>) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(0)
-    e.i16(error_code)
+    write_error(mut e, error)
     if v.number >= 3 {
         e.count(0)
     }
@@ -437,7 +437,7 @@ fn encode_partition_errors(move e: kafka.wire.Encoder, results: [PartitionError]
         for r in results {
             if r.topic == t {
                 e.i32(r.partition)
-                e.i16(r.error_code)
+                write_error(mut e, r.error)
                 e.tags()
             }
         }
@@ -500,13 +500,13 @@ pub fn encode_offset_fetch_response(v: Version<OffsetFetchApi>, correlation_id: 
                 e.i64(o.offset)
                 e.i32(o.leader_epoch)
                 e.opt_str(o.metadata)
-                e.i16(o.error_code)
+                write_error(mut e, o.error)
                 e.tags()
             }
         }
         e.tags()
     }
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.tags()
     finish_response(move e)
 }
@@ -548,7 +548,7 @@ pub fn encode_list_offsets_response(v: Version<ListOffsetsApi>, correlation_id: 
         e.count(t.partitions.len())
         for p in t.partitions {
             e.i32(p.partition)
-            e.i16(p.error_code)
+            write_error(mut e, p.error)
             e.i64(p.timestamp)
             e.i64(p.offset)
             e.i32(p.leader_epoch)
@@ -606,7 +606,7 @@ pub fn decode_fetch_request(mut d: kafka.wire.Decoder, v: Version<FetchApi>) -> 
 pub fn encode_fetch_response(v: Version<FetchApi>, correlation_id: i32, r: FetchResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(r.throttle_time_ms)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.i32(r.session_id)
     e.count(r.topics.len())
     for t in r.topics {
@@ -614,7 +614,7 @@ pub fn encode_fetch_response(v: Version<FetchApi>, correlation_id: i32, r: Fetch
         e.count(t.partitions.len())
         for p in t.partitions {
             e.i32(p.partition)
-            e.i16(p.error_code)
+            write_error(mut e, p.error)
             e.i64(p.high_watermark)
             e.i64(p.last_stable_offset)
             e.i64(p.log_start_offset)
@@ -666,7 +666,7 @@ pub fn encode_produce_response(v: Version<ProduceApi>, correlation_id: i32, r: P
         e.count(t.partitions.len())
         for p in t.partitions {
             e.i32(p.partition)
-            e.i16(p.error_code)
+            write_error(mut e, p.error)
             e.i64(p.base_offset)
             e.i64(p.log_append_time_ms)
             e.i64(p.log_start_offset)
@@ -715,7 +715,7 @@ pub fn decode_init_producer_id_request(mut d: kafka.wire.Decoder, v: Version<Ini
 pub fn encode_init_producer_id_response(v: Version<InitProducerIdApi>, correlation_id: i32, r: InitProducerIdResponse) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(r.throttle_time_ms)
-    e.i16(r.error_code)
+    write_error(mut e, r.error)
     e.i64(r.producer_id)
     e.i16(r.producer_epoch)
     e.tags()
@@ -789,10 +789,10 @@ pub fn decode_end_txn_request(mut d: kafka.wire.Decoder, v: Version<EndTxnApi>) 
 }
 
 /// An AddOffsetsToTxn or EndTxn response: throttle time and an error code.
-pub fn encode_txn_error_response<A: ApiKind>(v: Version<A>, correlation_id: i32, error_code: i16) -> Vec<u8> {
+pub fn encode_txn_error_response<A: ApiKind>(v: Version<A>, correlation_id: i32, error: Option<ErrorCode>) -> Vec<u8> {
     let e = begin_response(v, correlation_id)
     e.i32(0)
-    e.i16(error_code)
+    write_error(mut e, error)
     e.tags()
     finish_response(move e)
 }
@@ -864,7 +864,7 @@ pub fn encode_create_topics_response(v: Version<CreateTopicsApi>, correlation_id
         if v.number >= 7 {
             e.uuid(t.topic_id)
         }
-        e.i16(t.error_code)
+        write_error(mut e, t.error)
         e.opt_str(t.error_message)
         if v.number >= 5 {
             e.i32(t.partitions)
@@ -920,7 +920,7 @@ pub fn encode_delete_topics_response(v: Version<DeleteTopicsApi>, correlation_id
         } else {
             e.str(t.name ?? "")
         }
-        e.i16(t.error_code)
+        write_error(mut e, t.error)
         if v.number >= 5 {
             e.opt_str(t.error_message)
         }

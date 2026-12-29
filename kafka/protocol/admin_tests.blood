@@ -20,13 +20,13 @@ test "CreateTopics v7 response decodes Java's" {
     assert decoder_done(d)
     assert r.len() == 2
     assert r[0].name == "orders"
-    assert r[0].error_code == NONE
+    assert r[0].error.is_none()
     assert r[0].topic_id[0] == 1
     assert r[0].topic_id[15] == 16
     assert r[0].partitions == 3
     assert r[0].replication_factor == 1
     assert r[1].name == "users"
-    assert r[1].error_code == TOPIC_ALREADY_EXISTS
+    assert r[1].error == .Some(.TopicAlreadyExists)
     assert r[1].error_message == .Some("Topic 'users' already exists.")
     assert r[1].partitions == -1
 }
@@ -39,9 +39,9 @@ test "DeleteTopics v6 matches Java" {
     assert decoder_done(d)
     assert r.len() == 2
     assert r[0].name == .Some("orders")
-    assert r[0].error_code == NONE
+    assert r[0].error.is_none()
     assert r[1].name == .Some("gone")
-    assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+    assert r[1].error == .Some(.UnknownTopicOrPartition)
     assert r[1].error_message == .Some("unknown")
 }
 
@@ -50,7 +50,7 @@ test "InitProducerId v4 matches Java" {
     let d = kafka.wire.Decoder.new(hex("0000000000000000000000001092000300"))
     let r = decode_init_producer_id_response(mut d, ver(4))?
     assert decoder_done(d)
-    assert r.error_code == NONE
+    assert r.error.is_none()
     assert r.producer_id == 4242
     assert r.producer_epoch == 3
 }

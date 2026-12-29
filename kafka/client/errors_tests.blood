@@ -20,7 +20,7 @@ test "memory: a commit to a moved coordinator is retried there, not refused as a
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
         let l = g.poll(mut c)?
         let lookups = MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key)
-        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, kafka.protocol.NOT_COORDINATOR)
+        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .NotCoordinator)
         assert g.commit(mut c, l.done())? == .Committed
         assert MemoryControl.committed("g", "t", 0) == 1
         assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == lookups + 1
@@ -38,7 +38,7 @@ test "memory: a commit while the coordinator loads is retried" {
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
         let l = g.poll(mut c)?
         let commits = MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key)
-        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        MemoryControl.error_next(kafka.protocol.OFFSET_COMMIT.key, .CoordinatorLoadInProgress)
         assert g.commit(mut c, l.done())? == .Committed
         assert MemoryControl.requests(kafka.protocol.OFFSET_COMMIT.key) == commits + 2
         assert MemoryControl.committed("g", "t", 0) == 1
@@ -53,10 +53,10 @@ test "memory: a heartbeat the coordinator can't take yet keeps the membership" {
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         let l = g.poll(mut c)?
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .CoordinatorLoadInProgress)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         let loading = try l.keep_alive(mut c)
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.NOT_COORDINATOR)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .NotCoordinator)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         let moved = try l.keep_alive(mut c)
         let _ = g.accept(l.release())
@@ -78,7 +78,7 @@ test "memory: a static member whose instance id was taken fails instead of rejoi
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         let l = g.poll(mut c)?
-        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, kafka.protocol.FENCED_INSTANCE_ID)
+        MemoryControl.error_next(kafka.protocol.HEARTBEAT.key, .FencedInstanceId)
         std.sys.Clock.Test.advance(std.time.millis(3_001))
         let fenced = try l.keep_alive(mut c)
         let _ = g.accept(l.release())
@@ -91,7 +91,7 @@ test "memory: a join sent to a moved coordinator finds it again" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, kafka.protocol.NOT_COORDINATOR)
+        MemoryControl.error_next(kafka.protocol.JOIN_GROUP.key, .NotCoordinator)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == 2
@@ -107,7 +107,7 @@ test "memory: committed offsets are read again while the coordinator loads, not 
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a"), memory_record(0, "b")])?
         assert commit_first_and_leave(mut c)?
 
-        MemoryControl.error_next(kafka.protocol.OFFSET_FETCH.key, kafka.protocol.COORDINATOR_LOAD_IN_PROGRESS)
+        MemoryControl.error_next(kafka.protocol.OFFSET_FETCH.key, .CoordinatorLoadInProgress)
         let next = GroupConsumer.new(GroupConfig { group_id: "g" }, ConsumerConfig {}, ["t"])
         defer next.close(mut c)
         let l = next.poll(mut c)?
@@ -130,7 +130,7 @@ test "memory: a list offsets refused by a moved leader is retried on the next po
         let cons = Consumer.new(ConsumerConfig {})
         cons.assign(mut c, "t", .None, .Earliest)?
         let refreshes = MemoryControl.requests(kafka.protocol.METADATA.key)
-        MemoryControl.error_next(kafka.protocol.LIST_OFFSETS.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+        MemoryControl.error_next(kafka.protocol.LIST_OFFSETS.key, .NotLeaderOrFollower)
         let first = cons.poll(mut c)?
         assert first.is_empty()
         assert MemoryControl.requests(kafka.protocol.METADATA.key) == refreshes + 1
@@ -147,7 +147,7 @@ test "memory: a corrupt fetch fails the poll instead of fetching the same bytes 
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
         let cons = Consumer.new(ConsumerConfig {})
         cons.assign(mut c, "t", .None, .Offset { offset: 0 })?
-        MemoryControl.error_next(kafka.protocol.FETCH.key, kafka.protocol.CORRUPT_MESSAGE)
+        MemoryControl.error_next(kafka.protocol.FETCH.key, .CorruptMessage)
         let r = try cons.poll(mut c)
         assert r is .Err(ClientError.Records { error: kafka.records.RecordsError.Corrupt { base_offset: 0, .. } })
     }
@@ -158,11 +158,11 @@ test "memory: a topic the broker refuses fails with its error instead of looking
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.TOPIC_AUTHORIZATION_FAILED)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, .TopicAuthorizationFailed)
         let r = try c.produce(ProduceConfig {}, [memory_record(0, "a")])
         assert r is .Err(ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. })
         // Leader elections and topics being created are waited out.
-        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
         assert c.produce(ProduceConfig {}, [memory_record(0, "a")])?.len() == 1
     }
 }
@@ -174,7 +174,7 @@ test "memory: a transaction the coordinator says to abort is aborted, and the pr
         defer c.close()
         let p = txn_producer(mut c, "abortable")?
         defer p.close(mut c)
-        MemoryControl.error_next(kafka.protocol.ADD_PARTITIONS_TO_TXN.key, kafka.protocol.TRANSACTION_ABORTABLE)
+        MemoryControl.error_next(kafka.protocol.ADD_PARTITIONS_TO_TXN.key, .TransactionAbortable)
         let failed = try p.transaction(mut c) { p, c, t =>
             let _ = p.send(mut c, t, [txn_record(0, "first")])?
         }
@@ -197,7 +197,7 @@ test "memory: a fenced answer from the coordinator fences the producer" {
         defer c.close()
         let p = txn_producer(mut c, "fenced")?
         defer p.close(mut c)
-        MemoryControl.error_next(kafka.protocol.END_TXN.key, kafka.protocol.PRODUCER_FENCED)
+        MemoryControl.error_next(kafka.protocol.END_TXN.key, .ProducerFenced)
         let r = try p.transaction(mut c) { p, c, t =>
             let _ = p.send(mut c, t, [txn_record(1, "fenced")])?
         }

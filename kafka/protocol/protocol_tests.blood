@@ -10,7 +10,7 @@ test "ApiVersions v3 request matches the Java client" {
 test "ApiVersions v3 response decodes" {
     let bytes = hex("0000030000000000090000030000000c000000000000")
     let r = decode_api_versions_response(mut kafka.wire.Decoder.new(bytes), ver(3))?
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.apis.len() == 2
     assert r.range(3) == .Some(ApiVersionRange { key: 3, min: 0, max: 12 })
     let agreed = r.negotiate()
@@ -67,9 +67,9 @@ test "Produce v9 response decodes, with per-partition errors" {
     let ps = r.topics[0].partitions
     assert r.topics[0].topic == "orders"
     assert ps[0].partition == 2
-    assert ps[0].error_code == 0
+    assert ps[0].error.is_none()
     assert ps[0].base_offset == 42
-    assert ps[1].error_code == NOT_LEADER_OR_FOLLOWER
+    assert ps[1].error == .Some(.NotLeaderOrFollower)
     assert ps[1].error_message == .Some("not leader")
     assert ps[1].record_errors[0].batch_index == 1
     assert ps[1].record_errors[0].message == .Some("bad")

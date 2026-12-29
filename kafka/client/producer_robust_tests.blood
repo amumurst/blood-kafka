@@ -92,7 +92,7 @@ test "memory: a refused batch fails the send at once without waiting for the dea
         let c = memory_client()?
         defer c.close()
         let p = Producer.new(ProducerConfig {})
-        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.TOPIC_AUTHORIZATION_FAILED)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, .TopicAuthorizationFailed)
         let started = std.sys.Clock.now()
         let r = try p.send(mut c, [memory_record(0, "a")])
         assert r is .Err(SendError { cause: ClientError.Broker { error: kafka.protocol.KafkaError { code: 29 }, .. }, .. })
@@ -110,7 +110,7 @@ test "memory: retries back off exponentially up to the cap" {
         defer c.close()
         // 100 ms doubling to 1 s, each within a fifth: about 0.1 + 0.2 + 0.4 + 0.8 + 1 + 1 = 3.5 s for six retries.
         for _ in 0..6u64 {
-            MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
         }
         let started = std.sys.Clock.now()
         let meta = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
@@ -132,9 +132,9 @@ test "memory: a produce during a leader election waits for the new leader" {
         defer c.close()
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
         // The leader steps down, and the next metadata has no leader yet.
-        MemoryControl.error_next(kafka.protocol.PRODUCE.key, kafka.protocol.NOT_LEADER_OR_FOLLOWER)
-        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
-        MemoryControl.error_next(kafka.protocol.METADATA.key, kafka.protocol.LEADER_NOT_AVAILABLE)
+        MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotLeaderOrFollower)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
+        MemoryControl.error_next(kafka.protocol.METADATA.key, .LeaderNotAvailable)
         let r = try c.produce(ProduceConfig {}, [memory_record(0, "b")])
         assert r.is_ok()
         assert record_count(mut c, "t")? == 2

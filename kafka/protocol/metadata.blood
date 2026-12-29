@@ -9,7 +9,7 @@ pub struct Broker {
 }
 
 pub struct PartitionMetadata {
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub partition: i32
     pub leader_id: i32
     pub leader_epoch: i32
@@ -19,7 +19,7 @@ pub struct PartitionMetadata {
 }
 
 pub struct TopicMetadata {
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub name: str
     pub is_internal: bool
     pub partitions: Vec<PartitionMetadata>
@@ -81,12 +81,12 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
     let controller_id = d.i32()?
     let topics: Vec<TopicMetadata> = []
     for _ in 0..(d.count()? ?? 0) {
-        let error_code = d.i16()?
+        let error = read_error(mut d)?
         let name = d.str()?
         let is_internal = d.bool()?
         let partitions: Vec<PartitionMetadata> = []
         for _ in 0..(d.count()? ?? 0) {
-            let p_error = d.i16()?
+            let p_error = read_error(mut d)?
             let partition = d.i32()?
             let leader_id = d.i32()?
             let leader_epoch = d.i32()?
@@ -94,13 +94,13 @@ pub fn decode_metadata_response(mut d: kafka.wire.Decoder, v: Version<MetadataAp
             let isr = read_i32s(mut d)?
             let offline_replicas = read_i32s(mut d)?
             d.tags()?
-            partitions.push(PartitionMetadata { error_code: p_error, partition, leader_id, leader_epoch, replicas, isr, offline_replicas })
+            partitions.push(PartitionMetadata { error: p_error, partition, leader_id, leader_epoch, replicas, isr, offline_replicas })
         }
         if v.number >= 8 {
             let _topic_authorized_operations = d.i32()?
         }
         d.tags()?
-        topics.push(TopicMetadata { error_code, name, is_internal, partitions })
+        topics.push(TopicMetadata { error, name, is_internal, partitions })
     }
     if v.number >= 8 {
         let _cluster_authorized_operations = d.i32()?

@@ -8,63 +8,42 @@ pub struct KafkaError {
     pub code: i16
 }
 
+// The wire codes `kafka/client` still compares as numbers. Everything else reads `ErrorCode`; these go
+// once the client does too.
+
 pub const NONE: i16 = 0
-pub const UNKNOWN_SERVER_ERROR: i16 = -1
-pub const OFFSET_OUT_OF_RANGE: i16 = 1
-pub const CORRUPT_MESSAGE: i16 = 2
-pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
-pub const LEADER_NOT_AVAILABLE: i16 = 5
-pub const NOT_LEADER_OR_FOLLOWER: i16 = 6
-pub const REPLICA_NOT_AVAILABLE: i16 = 9
-pub const REQUEST_TIMED_OUT: i16 = 7
-pub const NETWORK_EXCEPTION: i16 = 13
-pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14
-pub const COORDINATOR_NOT_AVAILABLE: i16 = 15
-pub const NOT_COORDINATOR: i16 = 16
-pub const INVALID_TOPIC_EXCEPTION: i16 = 17
-pub const NOT_ENOUGH_REPLICAS: i16 = 19
-pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20
-pub const ILLEGAL_GENERATION: i16 = 22
-pub const INCONSISTENT_GROUP_PROTOCOL: i16 = 23
-pub const UNKNOWN_MEMBER_ID: i16 = 25
-pub const INVALID_SESSION_TIMEOUT: i16 = 26
-pub const REBALANCE_IN_PROGRESS: i16 = 27
-pub const TOPIC_AUTHORIZATION_FAILED: i16 = 29
-pub const GROUP_AUTHORIZATION_FAILED: i16 = 30
-pub const CLUSTER_AUTHORIZATION_FAILED: i16 = 31
-pub const UNSUPPORTED_SASL_MECHANISM: i16 = 33
-pub const ILLEGAL_SASL_STATE: i16 = 34
-pub const UNSUPPORTED_VERSION: i16 = 35
-pub const TOPIC_ALREADY_EXISTS: i16 = 36
-pub const INVALID_PARTITIONS: i16 = 37
-pub const INVALID_REPLICATION_FACTOR: i16 = 38
-pub const INVALID_CONFIG: i16 = 40
-pub const NOT_CONTROLLER: i16 = 41
-pub const INVALID_REQUEST: i16 = 42
-pub const POLICY_VIOLATION: i16 = 44
-pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45
-pub const DUPLICATE_SEQUENCE_NUMBER: i16 = 46
-pub const INVALID_PRODUCER_EPOCH: i16 = 47
-pub const INVALID_TXN_STATE: i16 = 48
-pub const INVALID_PRODUCER_ID_MAPPING: i16 = 49
-pub const CONCURRENT_TRANSACTIONS: i16 = 51
-pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53
-pub const OPERATION_NOT_ATTEMPTED: i16 = 55
-pub const SASL_AUTHENTICATION_FAILED: i16 = 58
-pub const UNKNOWN_PRODUCER_ID: i16 = 59
-pub const KAFKA_STORAGE_ERROR: i16 = 56
-pub const FENCED_LEADER_EPOCH: i16 = 74
-pub const UNKNOWN_LEADER_EPOCH: i16 = 75
-pub const OFFSET_NOT_AVAILABLE: i16 = 78
-pub const MEMBER_ID_REQUIRED: i16 = 79
-pub const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80
-pub const GROUP_MAX_SIZE_REACHED: i16 = 81
-pub const FENCED_INSTANCE_ID: i16 = 82
-pub const UNSTABLE_OFFSET_COMMIT: i16 = 88
-pub const THROTTLING_QUOTA_EXCEEDED: i16 = 89
-pub const PRODUCER_FENCED: i16 = 90
-pub const UNKNOWN_TOPIC_ID: i16 = 100
-pub const TRANSACTION_ABORTABLE: i16 = 120
+pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = ErrorCode.UnknownTopicOrPartition.code()
+pub const LEADER_NOT_AVAILABLE: i16 = ErrorCode.LeaderNotAvailable.code()
+pub const NOT_LEADER_OR_FOLLOWER: i16 = ErrorCode.NotLeaderOrFollower.code()
+pub const OFFSET_OUT_OF_RANGE: i16 = ErrorCode.OffsetOutOfRange.code()
+pub const CORRUPT_MESSAGE: i16 = ErrorCode.CorruptMessage.code()
+pub const REQUEST_TIMED_OUT: i16 = ErrorCode.RequestTimedOut.code()
+pub const NETWORK_EXCEPTION: i16 = ErrorCode.NetworkException.code()
+pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = ErrorCode.CoordinatorLoadInProgress.code()
+pub const NOT_COORDINATOR: i16 = ErrorCode.NotCoordinator.code()
+pub const INVALID_TOPIC_EXCEPTION: i16 = ErrorCode.InvalidTopicException.code()
+pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = ErrorCode.NotEnoughReplicasAfterAppend.code()
+pub const ILLEGAL_GENERATION: i16 = ErrorCode.IllegalGeneration.code()
+pub const INCONSISTENT_GROUP_PROTOCOL: i16 = ErrorCode.InconsistentGroupProtocol.code()
+pub const UNKNOWN_MEMBER_ID: i16 = ErrorCode.UnknownMemberId.code()
+pub const REBALANCE_IN_PROGRESS: i16 = ErrorCode.RebalanceInProgress.code()
+pub const TOPIC_AUTHORIZATION_FAILED: i16 = ErrorCode.TopicAuthorizationFailed.code()
+pub const GROUP_AUTHORIZATION_FAILED: i16 = ErrorCode.GroupAuthorizationFailed.code()
+pub const TOPIC_ALREADY_EXISTS: i16 = ErrorCode.TopicAlreadyExists.code()
+pub const INVALID_PARTITIONS: i16 = ErrorCode.InvalidPartitions.code()
+pub const INVALID_REPLICATION_FACTOR: i16 = ErrorCode.InvalidReplicationFactor.code()
+pub const NOT_CONTROLLER: i16 = ErrorCode.NotController.code()
+pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = ErrorCode.OutOfOrderSequenceNumber.code()
+pub const DUPLICATE_SEQUENCE_NUMBER: i16 = ErrorCode.DuplicateSequenceNumber.code()
+pub const INVALID_PRODUCER_EPOCH: i16 = ErrorCode.InvalidProducerEpoch.code()
+pub const INVALID_PRODUCER_ID_MAPPING: i16 = ErrorCode.InvalidProducerIdMapping.code()
+pub const CONCURRENT_TRANSACTIONS: i16 = ErrorCode.ConcurrentTransactions.code()
+pub const OPERATION_NOT_ATTEMPTED: i16 = ErrorCode.OperationNotAttempted.code()
+pub const UNKNOWN_PRODUCER_ID: i16 = ErrorCode.UnknownProducerId.code()
+pub const MEMBER_ID_REQUIRED: i16 = ErrorCode.MemberIdRequired.code()
+pub const FENCED_INSTANCE_ID: i16 = ErrorCode.FencedInstanceId.code()
+pub const PRODUCER_FENCED: i16 = ErrorCode.ProducerFenced.code()
+pub const TRANSACTION_ABORTABLE: i16 = ErrorCode.TransactionAbortable.code()
 
 /// What a client does about an error code. Kafka's own classes, as in the Java client's exceptions.
 @derive(Copy, Eq, Show)
@@ -220,408 +199,188 @@ pub enum ErrorCode {
     Unknown { code: i16 }
 }
 
-/// The error code for a response's `code`.
+/// One row of the error table: the code on the wire, its `ErrorCode` and its name in the protocol guide.
+pub struct ErrorRow {
+    pub code: i16
+    pub kind: ErrorCode
+    pub name: str
+}
+
+/// Every error code of Kafka 3.9, in code order. `ErrorCode.of`, `code` and `name` all read it.
+pub const ERRORS: [ErrorRow; 127] = [
+    ErrorRow { code: -1, kind: .UnknownServerError, name: "UNKNOWN_SERVER_ERROR" },
+    ErrorRow { code: 1, kind: .OffsetOutOfRange, name: "OFFSET_OUT_OF_RANGE" },
+    ErrorRow { code: 2, kind: .CorruptMessage, name: "CORRUPT_MESSAGE" },
+    ErrorRow { code: 3, kind: .UnknownTopicOrPartition, name: "UNKNOWN_TOPIC_OR_PARTITION" },
+    ErrorRow { code: 4, kind: .InvalidFetchSize, name: "INVALID_FETCH_SIZE" },
+    ErrorRow { code: 5, kind: .LeaderNotAvailable, name: "LEADER_NOT_AVAILABLE" },
+    ErrorRow { code: 6, kind: .NotLeaderOrFollower, name: "NOT_LEADER_OR_FOLLOWER" },
+    ErrorRow { code: 7, kind: .RequestTimedOut, name: "REQUEST_TIMED_OUT" },
+    ErrorRow { code: 8, kind: .BrokerNotAvailable, name: "BROKER_NOT_AVAILABLE" },
+    ErrorRow { code: 9, kind: .ReplicaNotAvailable, name: "REPLICA_NOT_AVAILABLE" },
+    ErrorRow { code: 10, kind: .MessageTooLarge, name: "MESSAGE_TOO_LARGE" },
+    ErrorRow { code: 11, kind: .StaleControllerEpoch, name: "STALE_CONTROLLER_EPOCH" },
+    ErrorRow { code: 12, kind: .OffsetMetadataTooLarge, name: "OFFSET_METADATA_TOO_LARGE" },
+    ErrorRow { code: 13, kind: .NetworkException, name: "NETWORK_EXCEPTION" },
+    ErrorRow { code: 14, kind: .CoordinatorLoadInProgress, name: "COORDINATOR_LOAD_IN_PROGRESS" },
+    ErrorRow { code: 15, kind: .CoordinatorNotAvailable, name: "COORDINATOR_NOT_AVAILABLE" },
+    ErrorRow { code: 16, kind: .NotCoordinator, name: "NOT_COORDINATOR" },
+    ErrorRow { code: 17, kind: .InvalidTopicException, name: "INVALID_TOPIC_EXCEPTION" },
+    ErrorRow { code: 18, kind: .RecordListTooLarge, name: "RECORD_LIST_TOO_LARGE" },
+    ErrorRow { code: 19, kind: .NotEnoughReplicas, name: "NOT_ENOUGH_REPLICAS" },
+    ErrorRow { code: 20, kind: .NotEnoughReplicasAfterAppend, name: "NOT_ENOUGH_REPLICAS_AFTER_APPEND" },
+    ErrorRow { code: 21, kind: .InvalidRequiredAcks, name: "INVALID_REQUIRED_ACKS" },
+    ErrorRow { code: 22, kind: .IllegalGeneration, name: "ILLEGAL_GENERATION" },
+    ErrorRow { code: 23, kind: .InconsistentGroupProtocol, name: "INCONSISTENT_GROUP_PROTOCOL" },
+    ErrorRow { code: 24, kind: .InvalidGroupId, name: "INVALID_GROUP_ID" },
+    ErrorRow { code: 25, kind: .UnknownMemberId, name: "UNKNOWN_MEMBER_ID" },
+    ErrorRow { code: 26, kind: .InvalidSessionTimeout, name: "INVALID_SESSION_TIMEOUT" },
+    ErrorRow { code: 27, kind: .RebalanceInProgress, name: "REBALANCE_IN_PROGRESS" },
+    ErrorRow { code: 28, kind: .InvalidCommitOffsetSize, name: "INVALID_COMMIT_OFFSET_SIZE" },
+    ErrorRow { code: 29, kind: .TopicAuthorizationFailed, name: "TOPIC_AUTHORIZATION_FAILED" },
+    ErrorRow { code: 30, kind: .GroupAuthorizationFailed, name: "GROUP_AUTHORIZATION_FAILED" },
+    ErrorRow { code: 31, kind: .ClusterAuthorizationFailed, name: "CLUSTER_AUTHORIZATION_FAILED" },
+    ErrorRow { code: 32, kind: .InvalidTimestamp, name: "INVALID_TIMESTAMP" },
+    ErrorRow { code: 33, kind: .UnsupportedSaslMechanism, name: "UNSUPPORTED_SASL_MECHANISM" },
+    ErrorRow { code: 34, kind: .IllegalSaslState, name: "ILLEGAL_SASL_STATE" },
+    ErrorRow { code: 35, kind: .UnsupportedVersion, name: "UNSUPPORTED_VERSION" },
+    ErrorRow { code: 36, kind: .TopicAlreadyExists, name: "TOPIC_ALREADY_EXISTS" },
+    ErrorRow { code: 37, kind: .InvalidPartitions, name: "INVALID_PARTITIONS" },
+    ErrorRow { code: 38, kind: .InvalidReplicationFactor, name: "INVALID_REPLICATION_FACTOR" },
+    ErrorRow { code: 39, kind: .InvalidReplicaAssignment, name: "INVALID_REPLICA_ASSIGNMENT" },
+    ErrorRow { code: 40, kind: .InvalidConfig, name: "INVALID_CONFIG" },
+    ErrorRow { code: 41, kind: .NotController, name: "NOT_CONTROLLER" },
+    ErrorRow { code: 42, kind: .InvalidRequest, name: "INVALID_REQUEST" },
+    ErrorRow { code: 43, kind: .UnsupportedForMessageFormat, name: "UNSUPPORTED_FOR_MESSAGE_FORMAT" },
+    ErrorRow { code: 44, kind: .PolicyViolation, name: "POLICY_VIOLATION" },
+    ErrorRow { code: 45, kind: .OutOfOrderSequenceNumber, name: "OUT_OF_ORDER_SEQUENCE_NUMBER" },
+    ErrorRow { code: 46, kind: .DuplicateSequenceNumber, name: "DUPLICATE_SEQUENCE_NUMBER" },
+    ErrorRow { code: 47, kind: .InvalidProducerEpoch, name: "INVALID_PRODUCER_EPOCH" },
+    ErrorRow { code: 48, kind: .InvalidTxnState, name: "INVALID_TXN_STATE" },
+    ErrorRow { code: 49, kind: .InvalidProducerIdMapping, name: "INVALID_PRODUCER_ID_MAPPING" },
+    ErrorRow { code: 50, kind: .InvalidTransactionTimeout, name: "INVALID_TRANSACTION_TIMEOUT" },
+    ErrorRow { code: 51, kind: .ConcurrentTransactions, name: "CONCURRENT_TRANSACTIONS" },
+    ErrorRow { code: 52, kind: .TransactionCoordinatorFenced, name: "TRANSACTION_COORDINATOR_FENCED" },
+    ErrorRow { code: 53, kind: .TransactionalIdAuthorizationFailed, name: "TRANSACTIONAL_ID_AUTHORIZATION_FAILED" },
+    ErrorRow { code: 54, kind: .SecurityDisabled, name: "SECURITY_DISABLED" },
+    ErrorRow { code: 55, kind: .OperationNotAttempted, name: "OPERATION_NOT_ATTEMPTED" },
+    ErrorRow { code: 56, kind: .KafkaStorageError, name: "KAFKA_STORAGE_ERROR" },
+    ErrorRow { code: 57, kind: .LogDirNotFound, name: "LOG_DIR_NOT_FOUND" },
+    ErrorRow { code: 58, kind: .SaslAuthenticationFailed, name: "SASL_AUTHENTICATION_FAILED" },
+    ErrorRow { code: 59, kind: .UnknownProducerId, name: "UNKNOWN_PRODUCER_ID" },
+    ErrorRow { code: 60, kind: .ReassignmentInProgress, name: "REASSIGNMENT_IN_PROGRESS" },
+    ErrorRow { code: 61, kind: .DelegationTokenAuthDisabled, name: "DELEGATION_TOKEN_AUTH_DISABLED" },
+    ErrorRow { code: 62, kind: .DelegationTokenNotFound, name: "DELEGATION_TOKEN_NOT_FOUND" },
+    ErrorRow { code: 63, kind: .DelegationTokenOwnerMismatch, name: "DELEGATION_TOKEN_OWNER_MISMATCH" },
+    ErrorRow { code: 64, kind: .DelegationTokenRequestNotAllowed, name: "DELEGATION_TOKEN_REQUEST_NOT_ALLOWED" },
+    ErrorRow { code: 65, kind: .DelegationTokenAuthorizationFailed, name: "DELEGATION_TOKEN_AUTHORIZATION_FAILED" },
+    ErrorRow { code: 66, kind: .DelegationTokenExpired, name: "DELEGATION_TOKEN_EXPIRED" },
+    ErrorRow { code: 67, kind: .InvalidPrincipalType, name: "INVALID_PRINCIPAL_TYPE" },
+    ErrorRow { code: 68, kind: .NonEmptyGroup, name: "NON_EMPTY_GROUP" },
+    ErrorRow { code: 69, kind: .GroupIdNotFound, name: "GROUP_ID_NOT_FOUND" },
+    ErrorRow { code: 70, kind: .FetchSessionIdNotFound, name: "FETCH_SESSION_ID_NOT_FOUND" },
+    ErrorRow { code: 71, kind: .InvalidFetchSessionEpoch, name: "INVALID_FETCH_SESSION_EPOCH" },
+    ErrorRow { code: 72, kind: .ListenerNotFound, name: "LISTENER_NOT_FOUND" },
+    ErrorRow { code: 73, kind: .TopicDeletionDisabled, name: "TOPIC_DELETION_DISABLED" },
+    ErrorRow { code: 74, kind: .FencedLeaderEpoch, name: "FENCED_LEADER_EPOCH" },
+    ErrorRow { code: 75, kind: .UnknownLeaderEpoch, name: "UNKNOWN_LEADER_EPOCH" },
+    ErrorRow { code: 76, kind: .UnsupportedCompressionType, name: "UNSUPPORTED_COMPRESSION_TYPE" },
+    ErrorRow { code: 77, kind: .StaleBrokerEpoch, name: "STALE_BROKER_EPOCH" },
+    ErrorRow { code: 78, kind: .OffsetNotAvailable, name: "OFFSET_NOT_AVAILABLE" },
+    ErrorRow { code: 79, kind: .MemberIdRequired, name: "MEMBER_ID_REQUIRED" },
+    ErrorRow { code: 80, kind: .PreferredLeaderNotAvailable, name: "PREFERRED_LEADER_NOT_AVAILABLE" },
+    ErrorRow { code: 81, kind: .GroupMaxSizeReached, name: "GROUP_MAX_SIZE_REACHED" },
+    ErrorRow { code: 82, kind: .FencedInstanceId, name: "FENCED_INSTANCE_ID" },
+    ErrorRow { code: 83, kind: .EligibleLeadersNotAvailable, name: "ELIGIBLE_LEADERS_NOT_AVAILABLE" },
+    ErrorRow { code: 84, kind: .ElectionNotNeeded, name: "ELECTION_NOT_NEEDED" },
+    ErrorRow { code: 85, kind: .NoReassignmentInProgress, name: "NO_REASSIGNMENT_IN_PROGRESS" },
+    ErrorRow { code: 86, kind: .GroupSubscribedToTopic, name: "GROUP_SUBSCRIBED_TO_TOPIC" },
+    ErrorRow { code: 87, kind: .InvalidRecord, name: "INVALID_RECORD" },
+    ErrorRow { code: 88, kind: .UnstableOffsetCommit, name: "UNSTABLE_OFFSET_COMMIT" },
+    ErrorRow { code: 89, kind: .ThrottlingQuotaExceeded, name: "THROTTLING_QUOTA_EXCEEDED" },
+    ErrorRow { code: 90, kind: .ProducerFenced, name: "PRODUCER_FENCED" },
+    ErrorRow { code: 91, kind: .ResourceNotFound, name: "RESOURCE_NOT_FOUND" },
+    ErrorRow { code: 92, kind: .DuplicateResource, name: "DUPLICATE_RESOURCE" },
+    ErrorRow { code: 93, kind: .UnacceptableCredential, name: "UNACCEPTABLE_CREDENTIAL" },
+    ErrorRow { code: 94, kind: .InconsistentVoterSet, name: "INCONSISTENT_VOTER_SET" },
+    ErrorRow { code: 95, kind: .InvalidUpdateVersion, name: "INVALID_UPDATE_VERSION" },
+    ErrorRow { code: 96, kind: .FeatureUpdateFailed, name: "FEATURE_UPDATE_FAILED" },
+    ErrorRow { code: 97, kind: .PrincipalDeserializationFailure, name: "PRINCIPAL_DESERIALIZATION_FAILURE" },
+    ErrorRow { code: 98, kind: .SnapshotNotFound, name: "SNAPSHOT_NOT_FOUND" },
+    ErrorRow { code: 100, kind: .UnknownTopicId, name: "UNKNOWN_TOPIC_ID" },
+    ErrorRow { code: 101, kind: .DuplicateBrokerRegistration, name: "DUPLICATE_BROKER_REGISTRATION" },
+    ErrorRow { code: 102, kind: .BrokerIdNotRegistered, name: "BROKER_ID_NOT_REGISTERED" },
+    ErrorRow { code: 103, kind: .InconsistentTopicId, name: "INCONSISTENT_TOPIC_ID" },
+    ErrorRow { code: 104, kind: .InconsistentClusterId, name: "INCONSISTENT_CLUSTER_ID" },
+    ErrorRow { code: 105, kind: .TransactionalIdNotFound, name: "TRANSACTIONAL_ID_NOT_FOUND" },
+    ErrorRow { code: 106, kind: .FetchSessionTopicIdError, name: "FETCH_SESSION_TOPIC_ID_ERROR" },
+    ErrorRow { code: 107, kind: .IneligibleReplica, name: "INELIGIBLE_REPLICA" },
+    ErrorRow { code: 108, kind: .NewLeaderElected, name: "NEW_LEADER_ELECTED" },
+    ErrorRow { code: 109, kind: .OffsetMovedToTieredStorage, name: "OFFSET_MOVED_TO_TIERED_STORAGE" },
+    ErrorRow { code: 110, kind: .FencedMemberEpoch, name: "FENCED_MEMBER_EPOCH" },
+    ErrorRow { code: 111, kind: .UnreleasedInstanceId, name: "UNRELEASED_INSTANCE_ID" },
+    ErrorRow { code: 112, kind: .UnsupportedAssignor, name: "UNSUPPORTED_ASSIGNOR" },
+    ErrorRow { code: 113, kind: .StaleMemberEpoch, name: "STALE_MEMBER_EPOCH" },
+    ErrorRow { code: 114, kind: .MismatchedEndpointType, name: "MISMATCHED_ENDPOINT_TYPE" },
+    ErrorRow { code: 115, kind: .UnsupportedEndpointType, name: "UNSUPPORTED_ENDPOINT_TYPE" },
+    ErrorRow { code: 116, kind: .UnknownControllerId, name: "UNKNOWN_CONTROLLER_ID" },
+    ErrorRow { code: 117, kind: .UnknownSubscriptionId, name: "UNKNOWN_SUBSCRIPTION_ID" },
+    ErrorRow { code: 118, kind: .TelemetryTooLarge, name: "TELEMETRY_TOO_LARGE" },
+    ErrorRow { code: 119, kind: .InvalidRegistration, name: "INVALID_REGISTRATION" },
+    ErrorRow { code: 120, kind: .TransactionAbortable, name: "TRANSACTION_ABORTABLE" },
+    ErrorRow { code: 121, kind: .InvalidRecordState, name: "INVALID_RECORD_STATE" },
+    ErrorRow { code: 122, kind: .ShareSessionNotFound, name: "SHARE_SESSION_NOT_FOUND" },
+    ErrorRow { code: 123, kind: .InvalidShareSessionEpoch, name: "INVALID_SHARE_SESSION_EPOCH" },
+    ErrorRow { code: 124, kind: .FencedStateEpoch, name: "FENCED_STATE_EPOCH" },
+    ErrorRow { code: 125, kind: .InvalidVoterKey, name: "INVALID_VOTER_KEY" },
+    ErrorRow { code: 126, kind: .DuplicateVoter, name: "DUPLICATE_VOTER" },
+    ErrorRow { code: 127, kind: .VoterNotFound, name: "VOTER_NOT_FOUND" },
+]
+
+/// The error code for a response's `code`; `.Unknown` for 0 and for codes newer than the table.
 pub fn ErrorCode.of(code: i16) -> ErrorCode {
-    if code == -1 {
-        return .UnknownServerError
+    for row in ERRORS {
+        if row.code == code {
+            return row.kind
+        }
     }
-    match code {
-        1 => .OffsetOutOfRange
-        2 => .CorruptMessage
-        3 => .UnknownTopicOrPartition
-        4 => .InvalidFetchSize
-        5 => .LeaderNotAvailable
-        6 => .NotLeaderOrFollower
-        7 => .RequestTimedOut
-        8 => .BrokerNotAvailable
-        9 => .ReplicaNotAvailable
-        10 => .MessageTooLarge
-        11 => .StaleControllerEpoch
-        12 => .OffsetMetadataTooLarge
-        13 => .NetworkException
-        14 => .CoordinatorLoadInProgress
-        15 => .CoordinatorNotAvailable
-        16 => .NotCoordinator
-        17 => .InvalidTopicException
-        18 => .RecordListTooLarge
-        19 => .NotEnoughReplicas
-        20 => .NotEnoughReplicasAfterAppend
-        21 => .InvalidRequiredAcks
-        22 => .IllegalGeneration
-        23 => .InconsistentGroupProtocol
-        24 => .InvalidGroupId
-        25 => .UnknownMemberId
-        26 => .InvalidSessionTimeout
-        27 => .RebalanceInProgress
-        28 => .InvalidCommitOffsetSize
-        29 => .TopicAuthorizationFailed
-        30 => .GroupAuthorizationFailed
-        31 => .ClusterAuthorizationFailed
-        32 => .InvalidTimestamp
-        33 => .UnsupportedSaslMechanism
-        34 => .IllegalSaslState
-        35 => .UnsupportedVersion
-        36 => .TopicAlreadyExists
-        37 => .InvalidPartitions
-        38 => .InvalidReplicationFactor
-        39 => .InvalidReplicaAssignment
-        40 => .InvalidConfig
-        41 => .NotController
-        42 => .InvalidRequest
-        43 => .UnsupportedForMessageFormat
-        44 => .PolicyViolation
-        45 => .OutOfOrderSequenceNumber
-        46 => .DuplicateSequenceNumber
-        47 => .InvalidProducerEpoch
-        48 => .InvalidTxnState
-        49 => .InvalidProducerIdMapping
-        50 => .InvalidTransactionTimeout
-        51 => .ConcurrentTransactions
-        52 => .TransactionCoordinatorFenced
-        53 => .TransactionalIdAuthorizationFailed
-        54 => .SecurityDisabled
-        55 => .OperationNotAttempted
-        56 => .KafkaStorageError
-        57 => .LogDirNotFound
-        58 => .SaslAuthenticationFailed
-        59 => .UnknownProducerId
-        60 => .ReassignmentInProgress
-        61 => .DelegationTokenAuthDisabled
-        62 => .DelegationTokenNotFound
-        63 => .DelegationTokenOwnerMismatch
-        64 => .DelegationTokenRequestNotAllowed
-        65 => .DelegationTokenAuthorizationFailed
-        66 => .DelegationTokenExpired
-        67 => .InvalidPrincipalType
-        68 => .NonEmptyGroup
-        69 => .GroupIdNotFound
-        70 => .FetchSessionIdNotFound
-        71 => .InvalidFetchSessionEpoch
-        72 => .ListenerNotFound
-        73 => .TopicDeletionDisabled
-        74 => .FencedLeaderEpoch
-        75 => .UnknownLeaderEpoch
-        76 => .UnsupportedCompressionType
-        77 => .StaleBrokerEpoch
-        78 => .OffsetNotAvailable
-        79 => .MemberIdRequired
-        80 => .PreferredLeaderNotAvailable
-        81 => .GroupMaxSizeReached
-        82 => .FencedInstanceId
-        83 => .EligibleLeadersNotAvailable
-        84 => .ElectionNotNeeded
-        85 => .NoReassignmentInProgress
-        86 => .GroupSubscribedToTopic
-        87 => .InvalidRecord
-        88 => .UnstableOffsetCommit
-        89 => .ThrottlingQuotaExceeded
-        90 => .ProducerFenced
-        91 => .ResourceNotFound
-        92 => .DuplicateResource
-        93 => .UnacceptableCredential
-        94 => .InconsistentVoterSet
-        95 => .InvalidUpdateVersion
-        96 => .FeatureUpdateFailed
-        97 => .PrincipalDeserializationFailure
-        98 => .SnapshotNotFound
-        100 => .UnknownTopicId
-        101 => .DuplicateBrokerRegistration
-        102 => .BrokerIdNotRegistered
-        103 => .InconsistentTopicId
-        104 => .InconsistentClusterId
-        105 => .TransactionalIdNotFound
-        106 => .FetchSessionTopicIdError
-        107 => .IneligibleReplica
-        108 => .NewLeaderElected
-        109 => .OffsetMovedToTieredStorage
-        110 => .FencedMemberEpoch
-        111 => .UnreleasedInstanceId
-        112 => .UnsupportedAssignor
-        113 => .StaleMemberEpoch
-        114 => .MismatchedEndpointType
-        115 => .UnsupportedEndpointType
-        116 => .UnknownControllerId
-        117 => .UnknownSubscriptionId
-        118 => .TelemetryTooLarge
-        119 => .InvalidRegistration
-        120 => .TransactionAbortable
-        121 => .InvalidRecordState
-        122 => .ShareSessionNotFound
-        123 => .InvalidShareSessionEpoch
-        124 => .FencedStateEpoch
-        125 => .InvalidVoterKey
-        126 => .DuplicateVoter
-        127 => .VoterNotFound
-        _ => .Unknown { code }
+    .Unknown { code }
+}
+
+/// A response's error field: `.None` for 0, which is success, and the error otherwise.
+pub fn ErrorCode.decode(code: i16) -> Option<ErrorCode> {
+    if code == 0 { .None } else { .Some(ErrorCode.of(code)) }
+}
+
+/// The code on the wire for a response's error field: 0 for `.None`.
+pub fn ErrorCode.encode(e: Option<ErrorCode>) -> i16 {
+    match e {
+        .Some(k) => k.code()
+        .None => 0
     }
 }
 
 /// The code on the wire.
 pub fn ErrorCode.code(e: ErrorCode) -> i16 {
-    match e {
-        .UnknownServerError => -1
-        .OffsetOutOfRange => 1
-        .CorruptMessage => 2
-        .UnknownTopicOrPartition => 3
-        .InvalidFetchSize => 4
-        .LeaderNotAvailable => 5
-        .NotLeaderOrFollower => 6
-        .RequestTimedOut => 7
-        .BrokerNotAvailable => 8
-        .ReplicaNotAvailable => 9
-        .MessageTooLarge => 10
-        .StaleControllerEpoch => 11
-        .OffsetMetadataTooLarge => 12
-        .NetworkException => 13
-        .CoordinatorLoadInProgress => 14
-        .CoordinatorNotAvailable => 15
-        .NotCoordinator => 16
-        .InvalidTopicException => 17
-        .RecordListTooLarge => 18
-        .NotEnoughReplicas => 19
-        .NotEnoughReplicasAfterAppend => 20
-        .InvalidRequiredAcks => 21
-        .IllegalGeneration => 22
-        .InconsistentGroupProtocol => 23
-        .InvalidGroupId => 24
-        .UnknownMemberId => 25
-        .InvalidSessionTimeout => 26
-        .RebalanceInProgress => 27
-        .InvalidCommitOffsetSize => 28
-        .TopicAuthorizationFailed => 29
-        .GroupAuthorizationFailed => 30
-        .ClusterAuthorizationFailed => 31
-        .InvalidTimestamp => 32
-        .UnsupportedSaslMechanism => 33
-        .IllegalSaslState => 34
-        .UnsupportedVersion => 35
-        .TopicAlreadyExists => 36
-        .InvalidPartitions => 37
-        .InvalidReplicationFactor => 38
-        .InvalidReplicaAssignment => 39
-        .InvalidConfig => 40
-        .NotController => 41
-        .InvalidRequest => 42
-        .UnsupportedForMessageFormat => 43
-        .PolicyViolation => 44
-        .OutOfOrderSequenceNumber => 45
-        .DuplicateSequenceNumber => 46
-        .InvalidProducerEpoch => 47
-        .InvalidTxnState => 48
-        .InvalidProducerIdMapping => 49
-        .InvalidTransactionTimeout => 50
-        .ConcurrentTransactions => 51
-        .TransactionCoordinatorFenced => 52
-        .TransactionalIdAuthorizationFailed => 53
-        .SecurityDisabled => 54
-        .OperationNotAttempted => 55
-        .KafkaStorageError => 56
-        .LogDirNotFound => 57
-        .SaslAuthenticationFailed => 58
-        .UnknownProducerId => 59
-        .ReassignmentInProgress => 60
-        .DelegationTokenAuthDisabled => 61
-        .DelegationTokenNotFound => 62
-        .DelegationTokenOwnerMismatch => 63
-        .DelegationTokenRequestNotAllowed => 64
-        .DelegationTokenAuthorizationFailed => 65
-        .DelegationTokenExpired => 66
-        .InvalidPrincipalType => 67
-        .NonEmptyGroup => 68
-        .GroupIdNotFound => 69
-        .FetchSessionIdNotFound => 70
-        .InvalidFetchSessionEpoch => 71
-        .ListenerNotFound => 72
-        .TopicDeletionDisabled => 73
-        .FencedLeaderEpoch => 74
-        .UnknownLeaderEpoch => 75
-        .UnsupportedCompressionType => 76
-        .StaleBrokerEpoch => 77
-        .OffsetNotAvailable => 78
-        .MemberIdRequired => 79
-        .PreferredLeaderNotAvailable => 80
-        .GroupMaxSizeReached => 81
-        .FencedInstanceId => 82
-        .EligibleLeadersNotAvailable => 83
-        .ElectionNotNeeded => 84
-        .NoReassignmentInProgress => 85
-        .GroupSubscribedToTopic => 86
-        .InvalidRecord => 87
-        .UnstableOffsetCommit => 88
-        .ThrottlingQuotaExceeded => 89
-        .ProducerFenced => 90
-        .ResourceNotFound => 91
-        .DuplicateResource => 92
-        .UnacceptableCredential => 93
-        .InconsistentVoterSet => 94
-        .InvalidUpdateVersion => 95
-        .FeatureUpdateFailed => 96
-        .PrincipalDeserializationFailure => 97
-        .SnapshotNotFound => 98
-        .UnknownTopicId => 100
-        .DuplicateBrokerRegistration => 101
-        .BrokerIdNotRegistered => 102
-        .InconsistentTopicId => 103
-        .InconsistentClusterId => 104
-        .TransactionalIdNotFound => 105
-        .FetchSessionTopicIdError => 106
-        .IneligibleReplica => 107
-        .NewLeaderElected => 108
-        .OffsetMovedToTieredStorage => 109
-        .FencedMemberEpoch => 110
-        .UnreleasedInstanceId => 111
-        .UnsupportedAssignor => 112
-        .StaleMemberEpoch => 113
-        .MismatchedEndpointType => 114
-        .UnsupportedEndpointType => 115
-        .UnknownControllerId => 116
-        .UnknownSubscriptionId => 117
-        .TelemetryTooLarge => 118
-        .InvalidRegistration => 119
-        .TransactionAbortable => 120
-        .InvalidRecordState => 121
-        .ShareSessionNotFound => 122
-        .InvalidShareSessionEpoch => 123
-        .FencedStateEpoch => 124
-        .InvalidVoterKey => 125
-        .DuplicateVoter => 126
-        .VoterNotFound => 127
-        .Unknown { code } => code
+    if e is .Unknown { code } {
+        return code
     }
+    for row in ERRORS {
+        if row.kind == e {
+            return row.code
+        }
+    }
+    0
 }
 
 /// The name in the protocol guide, such as `NOT_LEADER_OR_FOLLOWER`.
 pub fn ErrorCode.name(e: ErrorCode) -> str {
-    match e {
-        .UnknownServerError => "UNKNOWN_SERVER_ERROR"
-        .OffsetOutOfRange => "OFFSET_OUT_OF_RANGE"
-        .CorruptMessage => "CORRUPT_MESSAGE"
-        .UnknownTopicOrPartition => "UNKNOWN_TOPIC_OR_PARTITION"
-        .InvalidFetchSize => "INVALID_FETCH_SIZE"
-        .LeaderNotAvailable => "LEADER_NOT_AVAILABLE"
-        .NotLeaderOrFollower => "NOT_LEADER_OR_FOLLOWER"
-        .RequestTimedOut => "REQUEST_TIMED_OUT"
-        .BrokerNotAvailable => "BROKER_NOT_AVAILABLE"
-        .ReplicaNotAvailable => "REPLICA_NOT_AVAILABLE"
-        .MessageTooLarge => "MESSAGE_TOO_LARGE"
-        .StaleControllerEpoch => "STALE_CONTROLLER_EPOCH"
-        .OffsetMetadataTooLarge => "OFFSET_METADATA_TOO_LARGE"
-        .NetworkException => "NETWORK_EXCEPTION"
-        .CoordinatorLoadInProgress => "COORDINATOR_LOAD_IN_PROGRESS"
-        .CoordinatorNotAvailable => "COORDINATOR_NOT_AVAILABLE"
-        .NotCoordinator => "NOT_COORDINATOR"
-        .InvalidTopicException => "INVALID_TOPIC_EXCEPTION"
-        .RecordListTooLarge => "RECORD_LIST_TOO_LARGE"
-        .NotEnoughReplicas => "NOT_ENOUGH_REPLICAS"
-        .NotEnoughReplicasAfterAppend => "NOT_ENOUGH_REPLICAS_AFTER_APPEND"
-        .InvalidRequiredAcks => "INVALID_REQUIRED_ACKS"
-        .IllegalGeneration => "ILLEGAL_GENERATION"
-        .InconsistentGroupProtocol => "INCONSISTENT_GROUP_PROTOCOL"
-        .InvalidGroupId => "INVALID_GROUP_ID"
-        .UnknownMemberId => "UNKNOWN_MEMBER_ID"
-        .InvalidSessionTimeout => "INVALID_SESSION_TIMEOUT"
-        .RebalanceInProgress => "REBALANCE_IN_PROGRESS"
-        .InvalidCommitOffsetSize => "INVALID_COMMIT_OFFSET_SIZE"
-        .TopicAuthorizationFailed => "TOPIC_AUTHORIZATION_FAILED"
-        .GroupAuthorizationFailed => "GROUP_AUTHORIZATION_FAILED"
-        .ClusterAuthorizationFailed => "CLUSTER_AUTHORIZATION_FAILED"
-        .InvalidTimestamp => "INVALID_TIMESTAMP"
-        .UnsupportedSaslMechanism => "UNSUPPORTED_SASL_MECHANISM"
-        .IllegalSaslState => "ILLEGAL_SASL_STATE"
-        .UnsupportedVersion => "UNSUPPORTED_VERSION"
-        .TopicAlreadyExists => "TOPIC_ALREADY_EXISTS"
-        .InvalidPartitions => "INVALID_PARTITIONS"
-        .InvalidReplicationFactor => "INVALID_REPLICATION_FACTOR"
-        .InvalidReplicaAssignment => "INVALID_REPLICA_ASSIGNMENT"
-        .InvalidConfig => "INVALID_CONFIG"
-        .NotController => "NOT_CONTROLLER"
-        .InvalidRequest => "INVALID_REQUEST"
-        .UnsupportedForMessageFormat => "UNSUPPORTED_FOR_MESSAGE_FORMAT"
-        .PolicyViolation => "POLICY_VIOLATION"
-        .OutOfOrderSequenceNumber => "OUT_OF_ORDER_SEQUENCE_NUMBER"
-        .DuplicateSequenceNumber => "DUPLICATE_SEQUENCE_NUMBER"
-        .InvalidProducerEpoch => "INVALID_PRODUCER_EPOCH"
-        .InvalidTxnState => "INVALID_TXN_STATE"
-        .InvalidProducerIdMapping => "INVALID_PRODUCER_ID_MAPPING"
-        .InvalidTransactionTimeout => "INVALID_TRANSACTION_TIMEOUT"
-        .ConcurrentTransactions => "CONCURRENT_TRANSACTIONS"
-        .TransactionCoordinatorFenced => "TRANSACTION_COORDINATOR_FENCED"
-        .TransactionalIdAuthorizationFailed => "TRANSACTIONAL_ID_AUTHORIZATION_FAILED"
-        .SecurityDisabled => "SECURITY_DISABLED"
-        .OperationNotAttempted => "OPERATION_NOT_ATTEMPTED"
-        .KafkaStorageError => "KAFKA_STORAGE_ERROR"
-        .LogDirNotFound => "LOG_DIR_NOT_FOUND"
-        .SaslAuthenticationFailed => "SASL_AUTHENTICATION_FAILED"
-        .UnknownProducerId => "UNKNOWN_PRODUCER_ID"
-        .ReassignmentInProgress => "REASSIGNMENT_IN_PROGRESS"
-        .DelegationTokenAuthDisabled => "DELEGATION_TOKEN_AUTH_DISABLED"
-        .DelegationTokenNotFound => "DELEGATION_TOKEN_NOT_FOUND"
-        .DelegationTokenOwnerMismatch => "DELEGATION_TOKEN_OWNER_MISMATCH"
-        .DelegationTokenRequestNotAllowed => "DELEGATION_TOKEN_REQUEST_NOT_ALLOWED"
-        .DelegationTokenAuthorizationFailed => "DELEGATION_TOKEN_AUTHORIZATION_FAILED"
-        .DelegationTokenExpired => "DELEGATION_TOKEN_EXPIRED"
-        .InvalidPrincipalType => "INVALID_PRINCIPAL_TYPE"
-        .NonEmptyGroup => "NON_EMPTY_GROUP"
-        .GroupIdNotFound => "GROUP_ID_NOT_FOUND"
-        .FetchSessionIdNotFound => "FETCH_SESSION_ID_NOT_FOUND"
-        .InvalidFetchSessionEpoch => "INVALID_FETCH_SESSION_EPOCH"
-        .ListenerNotFound => "LISTENER_NOT_FOUND"
-        .TopicDeletionDisabled => "TOPIC_DELETION_DISABLED"
-        .FencedLeaderEpoch => "FENCED_LEADER_EPOCH"
-        .UnknownLeaderEpoch => "UNKNOWN_LEADER_EPOCH"
-        .UnsupportedCompressionType => "UNSUPPORTED_COMPRESSION_TYPE"
-        .StaleBrokerEpoch => "STALE_BROKER_EPOCH"
-        .OffsetNotAvailable => "OFFSET_NOT_AVAILABLE"
-        .MemberIdRequired => "MEMBER_ID_REQUIRED"
-        .PreferredLeaderNotAvailable => "PREFERRED_LEADER_NOT_AVAILABLE"
-        .GroupMaxSizeReached => "GROUP_MAX_SIZE_REACHED"
-        .FencedInstanceId => "FENCED_INSTANCE_ID"
-        .EligibleLeadersNotAvailable => "ELIGIBLE_LEADERS_NOT_AVAILABLE"
-        .ElectionNotNeeded => "ELECTION_NOT_NEEDED"
-        .NoReassignmentInProgress => "NO_REASSIGNMENT_IN_PROGRESS"
-        .GroupSubscribedToTopic => "GROUP_SUBSCRIBED_TO_TOPIC"
-        .InvalidRecord => "INVALID_RECORD"
-        .UnstableOffsetCommit => "UNSTABLE_OFFSET_COMMIT"
-        .ThrottlingQuotaExceeded => "THROTTLING_QUOTA_EXCEEDED"
-        .ProducerFenced => "PRODUCER_FENCED"
-        .ResourceNotFound => "RESOURCE_NOT_FOUND"
-        .DuplicateResource => "DUPLICATE_RESOURCE"
-        .UnacceptableCredential => "UNACCEPTABLE_CREDENTIAL"
-        .InconsistentVoterSet => "INCONSISTENT_VOTER_SET"
-        .InvalidUpdateVersion => "INVALID_UPDATE_VERSION"
-        .FeatureUpdateFailed => "FEATURE_UPDATE_FAILED"
-        .PrincipalDeserializationFailure => "PRINCIPAL_DESERIALIZATION_FAILURE"
-        .SnapshotNotFound => "SNAPSHOT_NOT_FOUND"
-        .UnknownTopicId => "UNKNOWN_TOPIC_ID"
-        .DuplicateBrokerRegistration => "DUPLICATE_BROKER_REGISTRATION"
-        .BrokerIdNotRegistered => "BROKER_ID_NOT_REGISTERED"
-        .InconsistentTopicId => "INCONSISTENT_TOPIC_ID"
-        .InconsistentClusterId => "INCONSISTENT_CLUSTER_ID"
-        .TransactionalIdNotFound => "TRANSACTIONAL_ID_NOT_FOUND"
-        .FetchSessionTopicIdError => "FETCH_SESSION_TOPIC_ID_ERROR"
-        .IneligibleReplica => "INELIGIBLE_REPLICA"
-        .NewLeaderElected => "NEW_LEADER_ELECTED"
-        .OffsetMovedToTieredStorage => "OFFSET_MOVED_TO_TIERED_STORAGE"
-        .FencedMemberEpoch => "FENCED_MEMBER_EPOCH"
-        .UnreleasedInstanceId => "UNRELEASED_INSTANCE_ID"
-        .UnsupportedAssignor => "UNSUPPORTED_ASSIGNOR"
-        .StaleMemberEpoch => "STALE_MEMBER_EPOCH"
-        .MismatchedEndpointType => "MISMATCHED_ENDPOINT_TYPE"
-        .UnsupportedEndpointType => "UNSUPPORTED_ENDPOINT_TYPE"
-        .UnknownControllerId => "UNKNOWN_CONTROLLER_ID"
-        .UnknownSubscriptionId => "UNKNOWN_SUBSCRIPTION_ID"
-        .TelemetryTooLarge => "TELEMETRY_TOO_LARGE"
-        .InvalidRegistration => "INVALID_REGISTRATION"
-        .TransactionAbortable => "TRANSACTION_ABORTABLE"
-        .InvalidRecordState => "INVALID_RECORD_STATE"
-        .ShareSessionNotFound => "SHARE_SESSION_NOT_FOUND"
-        .InvalidShareSessionEpoch => "INVALID_SHARE_SESSION_EPOCH"
-        .FencedStateEpoch => "FENCED_STATE_EPOCH"
-        .InvalidVoterKey => "INVALID_VOTER_KEY"
-        .DuplicateVoter => "DUPLICATE_VOTER"
-        .VoterNotFound => "VOTER_NOT_FOUND"
-        .Unknown { code } => "ERROR_$code"
+    for row in ERRORS {
+        if row.kind == e {
+            return row.name.clone()
+        }
     }
+    "ERROR_${e.code()}"
 }
 
 /// What the client does about the code when the request has no more specific handling. One arm per
@@ -695,4 +454,19 @@ pub fn KafkaError.needs_metadata_refresh(e: KafkaError) -> bool {
 /// Whether the group or transaction coordinator must be looked up again.
 pub fn KafkaError.needs_coordinator_refresh(e: KafkaError) -> bool {
     e.reaction() == .RefreshCoordinator
+}
+
+/// Reads a response's error field.
+pub fn read_error(mut d: kafka.wire.Decoder) -> Option<ErrorCode> fails { kafka.wire.WireError } {
+    ErrorCode.decode(d.i16()?)
+}
+
+/// Writes a response's error field.
+pub fn write_error(mut e: kafka.wire.Encoder, error: Option<ErrorCode>) {
+    e.i16(ErrorCode.encode(error))
+}
+
+/// The error for a code from `ErrorCode`.
+pub fn KafkaError.of(e: ErrorCode) -> KafkaError {
+    KafkaError { code: e.code() }
 }

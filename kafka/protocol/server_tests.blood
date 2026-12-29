@@ -41,7 +41,7 @@ test "server: ApiVersions request decodes" {
 
 test "server: ApiVersions response round trip" {
     let apis: Vec<ApiVersionRange> = [ApiVersionRange { key: 0, min: 3, max: 9 }, ApiVersionRange { key: 3, min: 0, max: 12 }]
-    let frame = encode_api_versions_response(ver(3), 7, ApiVersionsResponse { error_code: 0, apis, throttle_time_ms: 4 })
+    let frame = encode_api_versions_response(ver(3), 7, ApiVersionsResponse { error: .None, apis, throttle_time_ms: 4 })
     let body = frame_body(frame)?
     // ApiVersions responses use header v0: no tagged fields after the correlation id.
     assert body.len() == 4 + 2 + 1 + 2 * 7 + 4 + 1
@@ -49,7 +49,7 @@ test "server: ApiVersions response round trip" {
     assert read_response_header(mut d, .V0)? == 7
     let r = decode_api_versions_response(mut d, ver(3))?
     assert d.is_empty()
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.throttle_time_ms == 4
     assert r.apis.len() == 2
     assert r.range(3) == .Some(ApiVersionRange { key: 3, min: 0, max: 12 })
@@ -82,10 +82,10 @@ test "server: Metadata response round trip" {
     let isr: Vec<i32> = [2]
     let offline: Vec<i32> = [1]
     let partitions: Vec<PartitionMetadata> = [
-        PartitionMetadata { error_code: 0, partition: 0, leader_id: 1, leader_epoch: 0, replicas: replicas.clone(), isr: replicas.clone(), offline_replicas: [] },
-        PartitionMetadata { error_code: 0, partition: 1, leader_id: 2, leader_epoch: 7, replicas, isr, offline_replicas: offline },
+        PartitionMetadata { error: .None, partition: 0, leader_id: 1, leader_epoch: 0, replicas: replicas.clone(), isr: replicas.clone(), offline_replicas: [] },
+        PartitionMetadata { error: .None, partition: 1, leader_id: 2, leader_epoch: 7, replicas, isr, offline_replicas: offline },
     ]
-    let topics: Vec<TopicMetadata> = [TopicMetadata { error_code: 0, name: "orders", is_internal: false, partitions }]
+    let topics: Vec<TopicMetadata> = [TopicMetadata { error: .None, name: "orders", is_internal: false, partitions }]
     let frame = encode_metadata_response(ver(9), 8, MetadataResponse { throttle_time_ms: 0, brokers, cluster_id: .Some("c1"), controller_id: 1, topics })
     let body = frame_body(frame)?
     let d = kafka.wire.Decoder.new(body)
@@ -121,13 +121,13 @@ test "server: FindCoordinator round trip" {
     assert req.key == "my-group"
     assert req.key_type == COORDINATOR_GROUP
 
-    let frame = encode_find_coordinator_response(ver(3), 12, FindCoordinatorResponse { throttle_time_ms: 0, error_code: 0, error_message: .None, node_id: 1, host: "b1", port: 9092 })
+    let frame = encode_find_coordinator_response(ver(3), 12, FindCoordinatorResponse { throttle_time_ms: 0, error: .None, error_message: .None, node_id: 1, host: "b1", port: 9092 })
     let rbody = frame_body(frame)?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 12
     let r = decode_find_coordinator_response(mut rd, ver(3))?
     assert rd.is_empty()
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.error_message.is_none()
     assert r.node_id == 1
     assert r.host == "b1"
@@ -160,7 +160,7 @@ test "server: JoinGroup round trip" {
         JoinGroupMember { member_id: "m-1", group_instance_id: .None, metadata: m1 },
         JoinGroupMember { member_id: "m-2", group_instance_id: .Some("i-2"), metadata: m2 },
     ]
-    let frame = encode_join_group_response(ver(6), 13, JoinGroupResponse { throttle_time_ms: 0, error_code: 0, generation_id: 3, protocol_name: "range", leader: "m-1", member_id: "m-1", members })
+    let frame = encode_join_group_response(ver(6), 13, JoinGroupResponse { throttle_time_ms: 0, error: .None, generation_id: 3, protocol_name: "range", leader: "m-1", member_id: "m-1", members })
     let rbody = frame_body(frame)?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 13
@@ -197,13 +197,13 @@ test "server: SyncGroup round trip" {
     assert req.assignments[1].assignment.is_empty()
 
     let given: Vec<u8> = [9, 8]
-    let frame = encode_sync_group_response(ver(5), 14, SyncGroupResponse { throttle_time_ms: 0, error_code: REBALANCE_IN_PROGRESS, assignment: given })
+    let frame = encode_sync_group_response(ver(5), 14, SyncGroupResponse { throttle_time_ms: 0, error: .Some(.RebalanceInProgress), assignment: given })
     let rbody = frame_body(frame)?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 14
     let r = decode_sync_group_response(mut rd, ver(5))?
     assert rd.is_empty()
-    assert r.error_code == REBALANCE_IN_PROGRESS
+    assert r.error == .Some(.RebalanceInProgress)
     let want: Vec<u8> = [9, 8]
     assert r.assignment == want
 }
@@ -219,10 +219,10 @@ test "server: Heartbeat round trip" {
     assert req.member_id == "m-1"
     assert req.group_instance_id == .Some("i-1")
 
-    let rbody = frame_body(encode_heartbeat_response(ver(4), 15, REBALANCE_IN_PROGRESS))?
+    let rbody = frame_body(encode_heartbeat_response(ver(4), 15, .Some(.RebalanceInProgress)))?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 15
-    assert decode_heartbeat_response(mut rd, ver(4))? == REBALANCE_IN_PROGRESS
+    assert decode_heartbeat_response(mut rd, ver(4))? == .Some(.RebalanceInProgress)
     assert rd.is_empty()
 }
 
@@ -237,10 +237,10 @@ test "server: LeaveGroup round trip" {
     assert req.members[0].member_id == "m-1"
     assert req.members[0].group_instance_id.is_none()
 
-    let rbody = frame_body(encode_leave_group_response(ver(5), 16, UNKNOWN_MEMBER_ID))?
+    let rbody = frame_body(encode_leave_group_response(ver(5), 16, .Some(.UnknownMemberId)))?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 16
-    assert decode_leave_group_response(mut rd, ver(5))? == UNKNOWN_MEMBER_ID
+    assert decode_leave_group_response(mut rd, ver(5))? == .Some(.UnknownMemberId)
     assert rd.is_empty()
 }
 
@@ -273,9 +273,9 @@ test "server: OffsetCommit round trip" {
     assert p1.metadata == .Some("m")
 
     let results: Vec<PartitionError> = [
-        PartitionError { topic: "orders", partition: 0, error_code: 0 },
-        PartitionError { topic: "users", partition: 0, error_code: UNKNOWN_MEMBER_ID },
-        PartitionError { topic: "orders", partition: 1, error_code: 0 },
+        PartitionError { topic: "orders", partition: 0, error: .None },
+        PartitionError { topic: "users", partition: 0, error: .Some(.UnknownMemberId) },
+        PartitionError { topic: "orders", partition: 1, error: .None },
     ]
     let rbody = frame_body(encode_offset_commit_response(ver(8), 17, results))?
     let rd = kafka.wire.Decoder.new(rbody)
@@ -289,7 +289,7 @@ test "server: OffsetCommit round trip" {
     assert r[1].topic == "orders"
     assert r[1].partition == 1
     assert r[2].topic == "users"
-    assert r[2].error_code == UNKNOWN_MEMBER_ID
+    assert r[2].error == .Some(.UnknownMemberId)
 }
 
 test "server: OffsetFetch round trip" {
@@ -315,15 +315,15 @@ test "server: OffsetFetch round trip" {
     assert d2.is_empty()
 
     let offsets: Vec<CommittedOffset> = [
-        CommittedOffset { topic: "orders", partition: 0, offset: 42, leader_epoch: 1, metadata: .Some("m"), error_code: 0 },
-        CommittedOffset { topic: "orders", partition: 2, offset: -1, leader_epoch: -1, metadata: .None, error_code: 0 },
+        CommittedOffset { topic: "orders", partition: 0, offset: 42, leader_epoch: 1, metadata: .Some("m"), error: .None },
+        CommittedOffset { topic: "orders", partition: 2, offset: -1, leader_epoch: -1, metadata: .None, error: .None },
     ]
-    let rbody = frame_body(encode_offset_fetch_response(ver(6), 18, OffsetFetchResponse { throttle_time_ms: 0, offsets, error_code: 0 }))?
+    let rbody = frame_body(encode_offset_fetch_response(ver(6), 18, OffsetFetchResponse { throttle_time_ms: 0, offsets, error: .None }))?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 18
     let r = decode_offset_fetch_response(mut rd, ver(6))?
     assert rd.is_empty()
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.offsets.len() == 2
     assert r.offsets[0].topic == "orders"
     assert r.offsets[0].offset == 42
@@ -358,7 +358,7 @@ test "server: ListOffsets round trip" {
     assert p1.current_leader_epoch == 4
     assert p1.timestamp == LATEST_TIMESTAMP
 
-    let rparts: Vec<ListOffsetsPartitionResponse> = [ListOffsetsPartitionResponse { partition: 0, error_code: 0, timestamp: -1, offset: 5, leader_epoch: 3 }]
+    let rparts: Vec<ListOffsetsPartitionResponse> = [ListOffsetsPartitionResponse { partition: 0, error: .None, timestamp: -1, offset: 5, leader_epoch: 3 }]
     let rtopics: Vec<ListOffsetsTopicResponse> = [ListOffsetsTopicResponse { topic: "orders", partitions: rparts }]
     let rbody = frame_body(encode_list_offsets_response(ver(6), 10, ListOffsetsResponse { throttle_time_ms: 0, topics: rtopics }))?
     let rd = kafka.wire.Decoder.new(rbody)
@@ -368,7 +368,7 @@ test "server: ListOffsets round trip" {
     assert r.topics[0].topic == "orders"
     let rp = r.topics[0].partitions[0]
     assert rp.partition == 0
-    assert rp.error_code == 0
+    assert rp.error.is_none()
     assert rp.timestamp == -1
     assert rp.offset == 5
     assert rp.leader_epoch == 3
@@ -404,16 +404,16 @@ test "server: Fetch round trip" {
     let records: Vec<u8> = [1, 2, 3]
     let aborted: Vec<AbortedTransaction> = [AbortedTransaction { producer_id: 9, first_offset: 4 }]
     let rparts: Vec<FetchPartitionResponse> = [
-        FetchPartitionResponse { partition: 0, error_code: 0, high_watermark: 10, last_stable_offset: 8, log_start_offset: 0, aborted_transactions: aborted, preferred_read_replica: -1, records },
-        FetchPartitionResponse { partition: 3, error_code: OFFSET_OUT_OF_RANGE, high_watermark: 0, last_stable_offset: 0, log_start_offset: 0, aborted_transactions: [], preferred_read_replica: -1, records: [] },
+        FetchPartitionResponse { partition: 0, error: .None, high_watermark: 10, last_stable_offset: 8, log_start_offset: 0, aborted_transactions: aborted, preferred_read_replica: -1, records },
+        FetchPartitionResponse { partition: 3, error: .Some(.OffsetOutOfRange), high_watermark: 0, last_stable_offset: 0, log_start_offset: 0, aborted_transactions: [], preferred_read_replica: -1, records: [] },
     ]
     let rtopics: Vec<FetchTopicResponse> = [FetchTopicResponse { topic: "orders", partitions: rparts }]
-    let rbody = frame_body(encode_fetch_response(ver(12), 11, FetchResponse { throttle_time_ms: 0, error_code: 0, session_id: 0, topics: rtopics }))?
+    let rbody = frame_body(encode_fetch_response(ver(12), 11, FetchResponse { throttle_time_ms: 0, error: .None, session_id: 0, topics: rtopics }))?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 11
     let r = decode_fetch_response(mut rd, ver(12))?
     assert rd.is_empty()
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.session_id == 0
     assert r.topics[0].topic == "orders"
     let rp = r.topics[0].partitions[0]
@@ -427,7 +427,7 @@ test "server: Fetch round trip" {
     assert rp.records == want
     let rp1 = r.topics[0].partitions[1]
     assert rp1.partition == 3
-    assert rp1.error_code == OFFSET_OUT_OF_RANGE
+    assert rp1.error == .Some(.OffsetOutOfRange)
     assert rp1.records.is_empty()
 }
 
@@ -452,8 +452,8 @@ test "server: Produce round trip" {
 
     let record_errors: Vec<RecordError> = [RecordError { batch_index: 1, message: .Some("bad") }]
     let rparts: Vec<PartitionProduceResponse> = [
-        PartitionProduceResponse { partition: 2, error_code: 0, base_offset: 42, log_append_time_ms: -1, log_start_offset: 0, record_errors: [], error_message: .None },
-        PartitionProduceResponse { partition: 3, error_code: NOT_LEADER_OR_FOLLOWER, base_offset: -1, log_append_time_ms: -1, log_start_offset: -1, record_errors, error_message: .Some("not leader") },
+        PartitionProduceResponse { partition: 2, error: .None, base_offset: 42, log_append_time_ms: -1, log_start_offset: 0, record_errors: [], error_message: .None },
+        PartitionProduceResponse { partition: 3, error: .Some(.NotLeaderOrFollower), base_offset: -1, log_append_time_ms: -1, log_start_offset: -1, record_errors, error_message: .Some("not leader") },
     ]
     let rtopics: Vec<TopicProduceResponse> = [TopicProduceResponse { topic: "orders", partitions: rparts }]
     let rbody = frame_body(encode_produce_response(ver(9), 9, ProduceResponse { topics: rtopics, throttle_time_ms: 5 }))?
@@ -468,7 +468,7 @@ test "server: Produce round trip" {
     assert ps[0].base_offset == 42
     assert ps[0].log_append_time_ms == -1
     assert ps[0].error_message.is_none()
-    assert ps[1].error_code == NOT_LEADER_OR_FOLLOWER
+    assert ps[1].error == .Some(.NotLeaderOrFollower)
     assert ps[1].error_message == .Some("not leader")
     assert ps[1].record_errors[0].batch_index == 1
     assert ps[1].record_errors[0].message == .Some("bad")
@@ -485,12 +485,12 @@ test "server: InitProducerId round trip" {
     assert req.producer_id == 5
     assert req.producer_epoch == 2
 
-    let rbody = frame_body(encode_init_producer_id_response(ver(4), 20, InitProducerIdResponse { throttle_time_ms: 0, error_code: 0, producer_id: 1000, producer_epoch: 3 }))?
+    let rbody = frame_body(encode_init_producer_id_response(ver(4), 20, InitProducerIdResponse { throttle_time_ms: 0, error: .None, producer_id: 1000, producer_epoch: 3 }))?
     let rd = kafka.wire.Decoder.new(rbody)
     assert read_response_header(mut rd, .V1)? == 20
     let r = decode_init_producer_id_response(mut rd, ver(4))?
     assert rd.is_empty()
-    assert r.error_code == 0
+    assert r.error.is_none()
     assert r.producer_id == 1000
     assert r.producer_epoch == 3
 }
@@ -510,9 +510,9 @@ test "server: AddPartitionsToTxn round trip" {
     assert r.topics[1].topic == "b"
 
     let results: Vec<PartitionError> = [
-        PartitionError { topic: "a", partition: 0, error_code: NONE },
-        PartitionError { topic: "b", partition: 1, error_code: PRODUCER_FENCED },
-        PartitionError { topic: "a", partition: 2, error_code: NONE },
+        PartitionError { topic: "a", partition: 0, error: .None },
+        PartitionError { topic: "b", partition: 1, error: .Some(.ProducerFenced) },
+        PartitionError { topic: "a", partition: 2, error: .None },
     ]
     let rd = kafka.wire.Decoder.new(frame_body(encode_add_partitions_to_txn_response(ver(3), 11, results))?)
     assert read_response_header(mut rd, .V1)? == 11
@@ -521,7 +521,7 @@ test "server: AddPartitionsToTxn round trip" {
     assert back.len() == 3
     assert back[1].topic == "a"
     assert back[1].partition == 2
-    assert back[2].error_code == PRODUCER_FENCED
+    assert back[2].error == .Some(.ProducerFenced)
 }
 
 test "server: AddOffsetsToTxn and EndTxn round trip" {
@@ -541,9 +541,9 @@ test "server: AddOffsetsToTxn and EndTxn round trip" {
     assert end.committed
     assert end.producer_epoch == 3
 
-    let rd = kafka.wire.Decoder.new(frame_body(encode_txn_error_response(ver<EndTxnApi>(3), 13, INVALID_PRODUCER_EPOCH))?)
+    let rd = kafka.wire.Decoder.new(frame_body(encode_txn_error_response(ver<EndTxnApi>(3), 13, .Some(.InvalidProducerEpoch)))?)
     assert read_response_header(mut rd, .V1)? == 13
-    assert decode_txn_error_response(mut rd, ver<EndTxnApi>(3))? == INVALID_PRODUCER_EPOCH
+    assert decode_txn_error_response(mut rd, ver<EndTxnApi>(3))? == .Some(.InvalidProducerEpoch)
     assert rd.is_empty()
 }
 
@@ -562,7 +562,7 @@ test "server: TxnOffsetCommit round trip" {
     assert r.group_instance_id.is_none()
     assert r.topics[0].partitions[0].offset == 99
 
-    let results: Vec<PartitionError> = [PartitionError { topic: "a", partition: 1, error_code: NONE }]
+    let results: Vec<PartitionError> = [PartitionError { topic: "a", partition: 1, error: .None }]
     let rd = kafka.wire.Decoder.new(frame_body(encode_txn_offset_commit_response(ver(3), 14, results))?)
     assert read_response_header(mut rd, .V1)? == 14
     let back = decode_offset_commit_response(mut rd, ver(8))?
@@ -592,8 +592,8 @@ test "server: CreateTopics round trip" {
 
     let id: [u8; 16] = [7; 16]
     let created: Vec<CreatedTopic> = [
-        CreatedTopic { name: "orders", topic_id: id, error_code: NONE, error_message: .None, partitions: 3, replication_factor: 1 },
-        CreatedTopic { name: "users", topic_id: [0; 16], error_code: TOPIC_ALREADY_EXISTS, error_message: .Some("Topic 'users' already exists."), partitions: -1, replication_factor: -1 },
+        CreatedTopic { name: "orders", topic_id: id, error: .None, error_message: .None, partitions: 3, replication_factor: 1 },
+        CreatedTopic { name: "users", topic_id: [0; 16], error: .Some(.TopicAlreadyExists), error_message: .Some("Topic 'users' already exists."), partitions: -1, replication_factor: -1 },
     ]
     let rd = kafka.wire.Decoder.new(frame_body(encode_create_topics_response(ver(7), 13, created))?)
     assert read_response_header(mut rd, .V1)? == 13
@@ -603,7 +603,7 @@ test "server: CreateTopics round trip" {
     assert r[0].topic_id[15] == 7
     assert r[0].partitions == 3
     assert r[0].replication_factor == 1
-    assert r[1].error_code == TOPIC_ALREADY_EXISTS
+    assert r[1].error == .Some(.TopicAlreadyExists)
     assert r[1].error_message == .Some("Topic 'users' already exists.")
 }
 
@@ -620,8 +620,8 @@ test "server: DeleteTopics round trip" {
     assert got.topics[1].topic_id[0] == 0
 
     let deleted: Vec<DeletedTopic> = [
-        DeletedTopic { name: .Some("orders"), topic_id: [9; 16], error_code: NONE, error_message: .None },
-        DeletedTopic { name: .Some("users"), topic_id: [0; 16], error_code: UNKNOWN_TOPIC_OR_PARTITION, error_message: .Some("This server does not host this topic-partition.") },
+        DeletedTopic { name: .Some("orders"), topic_id: [9; 16], error: .None, error_message: .None },
+        DeletedTopic { name: .Some("users"), topic_id: [0; 16], error: .Some(.UnknownTopicOrPartition), error_message: .Some("This server does not host this topic-partition.") },
     ]
     let rd = kafka.wire.Decoder.new(frame_body(encode_delete_topics_response(ver(6), 14, deleted))?)
     assert read_response_header(mut rd, .V1)? == 14
@@ -629,7 +629,7 @@ test "server: DeleteTopics round trip" {
     assert rd.is_empty()
     assert r.len() == 2
     assert r[0].topic_id[3] == 9
-    assert r[0].error_code == NONE
+    assert r[0].error.is_none()
     assert r[1].name == .Some("users")
-    assert r[1].error_code == UNKNOWN_TOPIC_OR_PARTITION
+    assert r[1].error == .Some(.UnknownTopicOrPartition)
 }

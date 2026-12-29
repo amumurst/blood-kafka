@@ -4,7 +4,7 @@ namespace kafka.protocol
 @derive(Copy)
 pub struct InitProducerIdResponse {
     pub throttle_time_ms: i32
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub producer_id: i64
     pub producer_epoch: i16
 }
@@ -28,9 +28,9 @@ pub fn encode_init_producer_id_request(h: Header<InitProducerIdApi>, transaction
 pub fn decode_init_producer_id_response(mut d: kafka.wire.Decoder, v: Version<InitProducerIdApi>) -> InitProducerIdResponse fails { kafka.wire.WireError } {
     reading(mut d, v)
     let throttle_time_ms = d.i32()?
-    let error_code = d.i16()?
+    let error = read_error(mut d)?
     let producer_id = d.i64()?
     let producer_epoch = d.i16()?
     d.tags()?
-    InitProducerIdResponse { throttle_time_ms, error_code, producer_id, producer_epoch }
+    InitProducerIdResponse { throttle_time_ms, error, producer_id, producer_epoch }
 }

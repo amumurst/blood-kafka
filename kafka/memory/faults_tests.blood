@@ -23,7 +23,7 @@ fn values_in(mut c: Client, topic: str, isolation_level: i8) -> Vec<str> needs {
 
 /// One raw Produce of a batch with `count` records from an idempotent producer, straight to node 1.
 /// Returns the partition's error code and base offset.
-fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, count: u64) -> (i16, i64) needs { Network, std.sys.Random } fails { ClientError } {
+fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, count: u64) -> (Option<kafka.protocol.ErrorCode>, i64) needs { Network, std.sys.Random } fails { ClientError } {
     let rs: Vec<kafka.records.NewRecord> = []
     for i in 0..count {
         rs.push(kafka.records.NewRecord { timestamp: 0, key: .None, value: bytes("seq-$base_sequence-$i") })
@@ -38,7 +38,7 @@ fn raw_produce(mut c: Client, producer_id: i64, epoch: i16, base_sequence: i32, 
         e => fail ClientError.Decode { context: "produce response", error: e }
     }
     let p = r.topics[0].partitions[0]
-    (p.error_code, p.base_offset)
+    (p.error, p.base_offset)
 }
 
 test "memory faults: an idempotent produce whose reply is lost is retried and written exactly once" {
@@ -89,26 +89,26 @@ test "memory faults: the broker dedupes a retried idempotent batch and refuses a
         let c = memory_client()?
         defer c.close()
         let first = raw_produce(mut c, 7, 0, 0, 2)?
-        assert first == (kafka.protocol.NONE, 0)
+        assert first == (.None, 0)
         // The same producer, epoch and sequence again: answered with the first offset, not written.
         let retried = raw_produce(mut c, 7, 0, 0, 2)?
-        assert retried == (kafka.protocol.NONE, 0)
+        assert retried == (.None, 0)
         assert MemoryControl.batch_count("t", 0) == 1
         let next = raw_produce(mut c, 7, 0, 2, 1)?
-        assert next == (kafka.protocol.NONE, 2)
+        assert next == (.None, 2)
         // Sequence 3 is next; 5 leaves a gap.
         let gap = raw_produce(mut c, 7, 0, 5, 1)?
-        assert gap.0 == kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER
+        assert gap.0 == .Some(.OutOfOrderSequenceNumber)
         // A new epoch must start over at 0.
         let new_epoch_late = raw_produce(mut c, 7, 1, 3, 1)?
-        assert new_epoch_late.0 == kafka.protocol.OUT_OF_ORDER_SEQUENCE_NUMBER
+        assert new_epoch_late.0 == .Some(.OutOfOrderSequenceNumber)
         let new_epoch = raw_produce(mut c, 7, 1, 0, 1)?
-        assert new_epoch == (kafka.protocol.NONE, 3)
+        assert new_epoch == (.None, 3)
         let old_epoch = raw_produce(mut c, 7, 0, 3, 1)?
-        assert old_epoch.0 == kafka.protocol.INVALID_PRODUCER_EPOCH
+        assert old_epoch.0 == .Some(.InvalidProducerEpoch)
         // Another producer the partition hasn't seen may start anywhere.
         let stranger = raw_produce(mut c, 8, 0, 40, 1)?
-        assert stranger == (kafka.protocol.NONE, 4)
+        assert stranger == (.None, 4)
         assert MemoryControl.end_offset("t", 0) == 5
     }
 }
@@ -171,7 +171,7 @@ test "memory faults: fault_after lets requests pass before it fires, and faults 
         defer c.close()
         let produce = kafka.protocol.PRODUCE.key
         // The 2nd produce fails with a retriable error; then the next one (the retry) is dropped.
-        MemoryControl.fault_after(produce, 1, .Error { code: kafka.protocol.NOT_ENOUGH_REPLICAS })
+        MemoryControl.fault_after(produce, 1, .Error { code: .NotEnoughReplicas })
         MemoryControl.drop_next(produce)
         assert MemoryControl.pending_faults() == 2
         let _ = c.produce(ProduceConfig {}, [memory_record(0, "a")])?
@@ -305,7 +305,7 @@ test "memory faults: the group coordinator moving before TxnOffsetCommit" {
         MemoryControl.move_coordinator("g", two)
         let moved = try p.send_offsets(mut c, t, "g", -1, "", [PartitionOffset { topic: "t", partition: 0, offset: 1 }])
         // The coordinator moving again between the lookup and the commit: node 2 says NOT_COORDINATOR.
-        MemoryControl.error_next(kafka.protocol.TXN_OFFSET_COMMIT.key, kafka.protocol.NOT_COORDINATOR)
+        MemoryControl.error_next(kafka.protocol.TXN_OFFSET_COMMIT.key, .NotCoordinator)
         let offsets = try p.send_offsets(mut c, t, "g", -1, "", [PartitionOffset { topic: "t", partition: 1, offset: 5 }])
         let committed = try p.commit(mut c, t)
         assert sent is .Ok(_)

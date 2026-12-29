@@ -637,24 +637,24 @@ fn Client.produce_to(
             a.refuse(b.clone(), ClientError.Decode { context: "produce response", error: .Invalid { at: 0, what: "missing partition ${b.topic}-${b.partition}" } })
             continue
         }
-        if p.error_code == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {
+        if kafka.protocol.ErrorCode.encode(p.error) == kafka.protocol.DUPLICATE_SEQUENCE_NUMBER {
             // Written by an earlier attempt whose response was lost; the broker no longer knows where.
             for i in b.indices {
                 out.written(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
             }
             continue
         }
-        if p.error_code != kafka.protocol.NONE {
-            let err = kafka.protocol.KafkaError { code: p.error_code }
+        if p.error.is_some() {
+            let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(p.error) }
             let failure = ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error: err, message: p.error_message.clone() }
-            if written_maybe(p.error_code) {
+            if written_maybe(kafka.protocol.ErrorCode.encode(p.error)) {
                 b.in_doubt = true
             }
             if err.is_retriable() {
                 a.again(b, failure)
                 continue
             }
-            let after = resequence_after(p.error_code)
+            let after = resequence_after(kafka.protocol.ErrorCode.encode(p.error))
             if after != .Keep && a.resequence != .NewId {
                 a.resequence = after
             }
@@ -833,10 +833,10 @@ fn Client.init_producer_id(mut c: Client) -> ProducerIdentity needs { Network, s
         let r = try { kafka.protocol.decode_init_producer_id_response(mut reply.decoder(), reply.version)? } catch {
             e => fail decode_error("init producer id response", move e)
         }
-        if r.error_code == kafka.protocol.NONE {
+        if r.error.is_none() {
             return ProducerIdentity { producer_id: r.producer_id, epoch: r.producer_epoch }
         }
-        let err = kafka.protocol.KafkaError { code: r.error_code }
+        let err = kafka.protocol.KafkaError { code: kafka.protocol.ErrorCode.encode(r.error) }
         if !err.is_retriable() || attempt >= c.config.retries {
             fail ClientError.Broker { context: "init producer id", error: err, message: .None }
         }

@@ -34,7 +34,7 @@ fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, 
     let frame = kafka.protocol.encode_api_versions_request(kafka.protocol.Header { version: v, correlation_id: id, client_id: c.client_id.clone() }, "blood-kafka", "0.1.0")
     let body = try { c.round_trip(v.response_header(), id, frame)? } catch { e => fail conn_error(move e) }
     let r = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body), v)? } catch { e => fail decode_error("api versions", move e) }
-    assert r.error_code == 0
+    assert r.error.is_none()
     r.negotiate()
 }
 
@@ -81,7 +81,7 @@ test "broker: an ApiVersions v0 request gets the broker's ranges" {
         let frame = kafka.protocol.encode_api_versions_request(kafka.protocol.Header { version: v0, correlation_id: id, client_id: c.client_id.clone() }, "blood-kafka", "0.1.0")
         let body = c.round_trip(v0.response_header(), id, frame)?
         let r = try { kafka.protocol.decode_api_versions_response(mut kafka.wire.Decoder.new(body), v0)? } catch { e => fail decode_error("api versions", move e) }
-        assert r.error_code == 0
+        assert r.error.is_none()
         assert agreed_newest<kafka.protocol.FetchApi>(r.negotiate())
     }
 }

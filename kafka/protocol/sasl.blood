@@ -2,7 +2,7 @@
 namespace kafka.protocol
 
 pub struct SaslHandshakeResponse {
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub mechanisms: Vec<str>
 }
 
@@ -14,16 +14,16 @@ pub fn encode_sasl_handshake_request(h: Header<SaslHandshakeApi>, mechanism: str
 
 pub fn decode_sasl_handshake_response(mut d: kafka.wire.Decoder, v: Version<SaslHandshakeApi>) -> SaslHandshakeResponse fails { kafka.wire.WireError } {
     reading(mut d, v)
-    let error_code = d.i16()?
+    let error = read_error(mut d)?
     let mechanisms: Vec<str> = []
     for _ in 0..(d.count()? ?? 0) {
         mechanisms.push(d.str()?)
     }
-    SaslHandshakeResponse { error_code, mechanisms }
+    SaslHandshakeResponse { error, mechanisms }
 }
 
 pub struct SaslAuthenticateResponse {
-    pub error_code: i16
+    pub error: Option<ErrorCode>
     pub error_message: Option<str>
     pub auth_bytes: Vec<u8>
     /// How long the broker keeps the session before re-authentication is required; 0 for never, and
@@ -40,10 +40,10 @@ pub fn encode_sasl_authenticate_request(h: Header<SaslAuthenticateApi>, auth_byt
 
 pub fn decode_sasl_authenticate_response(mut d: kafka.wire.Decoder, v: Version<SaslAuthenticateApi>) -> SaslAuthenticateResponse fails { kafka.wire.WireError } {
     reading(mut d, v)
-    let error_code = d.i16()?
+    let error = read_error(mut d)?
     let error_message = d.opt_str()?
     let auth_bytes = d.blob()?
     let session_lifetime_ms = if v.number >= 1 { d.i64()? } else { 0 }
     d.tags()?
-    SaslAuthenticateResponse { error_code, error_message, auth_bytes, session_lifetime_ms }
+    SaslAuthenticateResponse { error, error_message, auth_bytes, session_lifetime_ms }
 }

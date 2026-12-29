@@ -44,9 +44,9 @@ test "SyncGroup v4 round trip" {
 
 test "Heartbeat and LeaveGroup v4 round trip" {
     assert encode_heartbeat_request(hdr(4, 15), "my-group", 3, "m-1", .None) == hex("00000021000c00040000000f000361707000096d792d67726f757000000003046d2d310000")
-    assert decode_heartbeat_response(mut kafka.wire.Decoder.new(hex("00000000001b00")), ver(4))? == REBALANCE_IN_PROGRESS
+    assert decode_heartbeat_response(mut kafka.wire.Decoder.new(hex("00000000001b00")), ver(4))? == .Some(.RebalanceInProgress)
     assert encode_leave_group_request(hdr(4, 16), "my-group", "m-1", .None) == hex("0000001f000d000400000010000361707000096d792d67726f757002046d2d31000000")
-    assert decode_leave_group_response(mut kafka.wire.Decoder.new(hex("00000000000002046d2d310100190000")), ver(4))? == UNKNOWN_MEMBER_ID
+    assert decode_leave_group_response(mut kafka.wire.Decoder.new(hex("00000000000002046d2d310100190000")), ver(4))? == .Some(.UnknownMemberId)
 }
 
 test "OffsetCommit v8 and OffsetFetch v6 round trip" {
@@ -56,7 +56,7 @@ test "OffsetCommit v8 and OffsetFetch v6 round trip" {
     assert encode_offset_commit_request(hdr(8, 17), req) == hex("0000003d0008000800000011000361707000096d792d67726f757000000003046d2d310002076f726465727302000000000000000000000064ffffffff00000000")
     let errs = decode_offset_commit_response(mut kafka.wire.Decoder.new(hex("0000000002076f726465727302000000000000000000")), ver(8))?
     assert errs.len() == 1
-    assert errs[0].error_code == 0
+    assert errs[0].error.is_none()
 
     let ps: Vec<i32> = [0, 1]
     let ft: Vec<OffsetFetchTopic> = [OffsetFetchTopic { topic: "orders", partitions: ps }]
@@ -78,7 +78,7 @@ test "SASL handshake v1 uses request header v1, authenticate v2 is flexible" {
     let auth: Vec<u8> = [0, 'u', 0, 'p']
     assert encode_sasl_authenticate_request(hdr(2, 20), auth) == hex("000000140024000200000014000361707000050075007000")
     let a = decode_sasl_authenticate_response(mut kafka.wire.Decoder.new(hex("00000001000000000036ee8000")), ver(2))?
-    assert a.error_code == 0
+    assert a.error.is_none()
     assert a.session_lifetime_ms == 3600000
 }
 

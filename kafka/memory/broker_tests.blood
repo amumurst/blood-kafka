@@ -129,7 +129,7 @@ test "memory: an unavailable coordinator is looked up again" {
         MemoryControl.create_topic("t", 1)
         let c = memory_client()?
         defer c.close()
-        MemoryControl.error_next(kafka.protocol.FIND_COORDINATOR.key, kafka.protocol.COORDINATOR_NOT_AVAILABLE)
+        MemoryControl.error_next(kafka.protocol.FIND_COORDINATOR.key, .CoordinatorNotAvailable)
         let g = joined_consumer(mut c, "g")?
         defer g.close(mut c)
         assert MemoryControl.requests(kafka.protocol.FIND_COORDINATOR.key) == 2
@@ -220,7 +220,7 @@ test "memory: a commit the coordinator can't take yet is retried" {
         defer c.close()
         let p = txn_producer(mut c, "retried")?
         defer p.close(mut c)
-        MemoryControl.error_next(kafka.protocol.END_TXN.key, kafka.protocol.COORDINATOR_NOT_AVAILABLE)
+        MemoryControl.error_next(kafka.protocol.END_TXN.key, .CoordinatorNotAvailable)
         p.transaction(mut c) { p, c, t =>
             let _ = p.send(mut c, t, [txn_record(1, "retried")])?
         }?
