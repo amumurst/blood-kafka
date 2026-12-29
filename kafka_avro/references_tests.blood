@@ -1,0 +1,139 @@
+namespace kafka.avro
+
+@derive(avro.Avro, Copy, Eq)
+@avro.Avro(name: "shop.Currency")
+pub enum Currency {
+    Nok
+    Eur
+}
+
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.Money")
+pub struct Money {
+    pub amount: i64
+    pub currency: Currency
+}
+
+/// Takes `shop.Money` from another subject when registered with a reference.
+@derive(avro.Avro, Copy)
+@avro.Avro(name: "shop.Purchase")
+pub struct Purchase {
+    pub id: i64
+    pub price: Money
+    pub refund: Option<Money>
+}
+
+fn money_ref(version: i32) -> Vec<SchemaReference> {
+    [SchemaReference { name: "shop.Money", subject: "shop.Money", version }]
+}
+
+test "references: a schema registered with one comes back whole by id, and records decode through it" {
+    provide { Registry.Memory } {
+        let _ = Registry.register("shop.Money", Money.avro_schema(), SchemaOptions {})?
+        let with_ref = SchemaOptions { references: money_ref(1) }
+        let id = Registry.register("purchases-value", Purchase.avro_schema(), with_ref)?
+        assert Registry.register("purchases-value", Purchase.avro_schema(), with_ref)? == id
+        assert Registry.lookup("purchases-value", Purchase.avro_schema(), with_ref)? == id
+        assert Registry.schema(id)?.json() == Purchase.avro_schema().json()
+        let latest = Registry.latest("purchases-value")?
+        assert latest.references == money_ref(1) && latest.id == id
+
+        // Inline, it's another schema: not a version of the subject.
+        let inline = try { let _ = Registry.lookup("purchases-value", Purchase.avro_schema(), SchemaOptions {})?; "" } catch { e => registry_failure(e) }
+        assert inline == "not found: such schema under subject purchases-value"
+
+        let purchases: AvroTopic<str, Purchase> = AvroTopic { name: "purchases" }
+        let p = Purchase { id: 1, price: Money { amount: 990, currency: .Nok }, refund: .None }
+        let r = consumed("purchases", .None, .Some(frame(id, avro.encode(p)?)))
+        let .Ok(t) = purchases.decode(r)? else { assert false; return }
+        let .Some(back) = t.value else { assert false; return }
+        assert back.id == 1 && back.price.amount == 990 && back.price.currency == .Nok && back.refund is .None
+    }
+}
+
+test "references: a missing version, one without the type, and a type the schema lacks are refused" {
+    provide { Registry.Memory } {
+        let missing = try { let _ = Registry.register("purchases-value", Purchase.avro_schema(), SchemaOptions { references: money_ref(1) })?; "" } catch { e => registry_failure(e) }
+        assert missing == "rejected 422/42201: invalid schema: its reference shop.Money names version 1 of subject shop.Money, which doesn't exist"
+
+        let _ = Registry.register("shop.Money", Currency.avro_schema(), SchemaOptions {})?
+        let lacking = try { let _ = Registry.register("purchases-value", Purchase.avro_schema(), SchemaOptions { references: money_ref(1) })?; "" } catch { e => registry_failure(e) }
+        assert lacking == "rejected 422/42201: invalid schema: version 1 of subject shop.Money doesn't define shop.Money"
+
+        let nope: Vec<SchemaReference> = [SchemaReference { name: "shop.Nope", subject: "shop.Money", version: 1 }]
+        let unknown = try { let _ = Registry.register("purchases-value", Purchase.avro_schema(), SchemaOptions { references: nope })?; "" } catch { e => registry_failure(e) }
+        assert unknown == "unusable: the schema has no type shop.Nope for its reference to shop.Money version 1"
+
+        let itself: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "shop.Money", version: 1 }]
+        let root = try { let _ = Registry.register("money-value", Money.avro_schema(), SchemaOptions { references: itself })?; "" } catch { e => registry_failure(e) }
+        assert root == "unusable: the schema is itself its reference \"shop.Money\", not a schema referring to it"
+    }
+}
+
+fn currency_json() -> str {
+    Currency.avro_schema().json()
+}
+
+fn money_referring() -> str {
+    let names: Vec<str> = ["shop.Currency"]
+    Money.avro_schema().json_referring(names)
+}
+
+fn purchase_referring() -> str {
+    let names: Vec<str> = ["shop.Money"]
+    Purchase.avro_schema().json_referring(names)
+}
+
+test "live: a schema's references are fetched depth first, parsed before it, and cached" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry") } {
+        let money_refs = "[{\"name\":\"shop.Money\",\"subject\":\"money\",\"version\":1}]"
+        http.ClientStubCtrl.on_get("/schemas/ids/10", 200, "{\"schema\":${std.json.encode(purchase_referring())},\"references\":$money_refs}")
+        http.ClientStubCtrl.on_get("/schemas/ids/11", 200, "{\"schema\":${std.json.encode(purchase_referring())},\"references\":$money_refs}")
+        http.ClientStubCtrl.on_get("/subjects/money/versions/1", 200, "{\"subject\":\"money\",\"version\":1,\"id\":3,\"schema\":${std.json.encode(money_referring())},\"references\":[{\"name\":\"shop.Currency\",\"subject\":\"currency\",\"version\":2}]}")
+        http.ClientStubCtrl.on_get("/subjects/currency/versions/2", 200, "{\"subject\":\"currency\",\"version\":2,\"id\":2,\"schema\":${std.json.encode(currency_json())}}")
+        http.ClientStubCtrl.on_get("/subjects/purchases-value/versions/latest", 200, "{\"subject\":\"purchases-value\",\"version\":4,\"id\":12,\"schema\":${std.json.encode(purchase_referring())},\"references\":$money_refs}")
+        assert Registry.schema(10)?.json() == Purchase.avro_schema().json()
+        assert Registry.schema(11)?.json() == Purchase.avro_schema().json()
+        let latest = Registry.latest("purchases-value")?
+        assert latest.schema.json() == Purchase.avro_schema().json()
+        let want_refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "money", version: 1 }]
+        assert latest.references == want_refs
+        let want: Vec<str> = [
+            "http://registry/schemas/ids/10",
+            "http://registry/subjects/money/versions/1",
+            "http://registry/subjects/currency/versions/2",
+            "http://registry/schemas/ids/11",
+            "http://registry/subjects/purchases-value/versions/latest",
+        ]
+        assert stub_urls() == want
+    }
+}
+
+test "live: references that go round in a circle are refused, and a missing one is named" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_get("/schemas/ids/20", 200, "{\"schema\":\"\\\"a.A\\\"\",\"references\":[{\"name\":\"a.A\",\"subject\":\"a\",\"version\":1}]}")
+        http.ClientStubCtrl.on_get("/subjects/a/versions/1", 200, "{\"schema\":\"\\\"b.B\\\"\",\"references\":[{\"name\":\"b.B\",\"subject\":\"b\",\"version\":1}]}")
+        http.ClientStubCtrl.on_get("/subjects/b/versions/1", 200, "{\"schema\":\"\\\"a.A\\\"\",\"references\":[{\"name\":\"a.A\",\"subject\":\"a\",\"version\":1}]}")
+        http.ClientStubCtrl.on_get("/schemas/ids/21", 200, "{\"schema\":\"\\\"c.C\\\"\",\"references\":[{\"name\":\"c.C\",\"subject\":\"c\",\"version\":3}]}")
+        http.ClientStubCtrl.on_get("/subjects/c/versions/3", 404, "{\"error_code\":40402,\"message\":\"Version 3 not found.\"}")
+        let circle = try { let _ = Registry.schema(20)?; "" } catch { e => registry_failure(e) }
+        assert circle == "unusable: schema references go round in a circle: schema 20 -> a version 1 -> b version 1 -> a version 1"
+        let missing = try { let _ = Registry.schema(21)?; "" } catch { e => registry_failure(e) }
+        assert missing == "not found: such version of subject c"
+    }
+}
+
+test "live: registering with references sends the types by name, with the references" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Registry.Live("http://registry") } {
+        http.ClientStubCtrl.on_post("/subjects/purchases-value/versions", 200, "{\"id\":30}")
+        http.ClientStubCtrl.on_post("/subjects/purchases-value", 200, "{\"id\":30}")
+        let options = SchemaOptions { references: money_ref(2) }
+        assert Registry.register("purchases-value", Purchase.avro_schema(), options)? == 30
+        assert Registry.lookup("purchases-value", Purchase.avro_schema(), options)? == 30
+        let want = "{\"schema\":${std.json.encode(purchase_referring())},\"references\":[{\"name\":\"shop.Money\",\"subject\":\"shop.Money\",\"version\":2}]}"
+        assert stub_body(0) == want && stub_body(1) == want
+        // The schema registered is known by id, whole, without asking.
+        assert Registry.schema(30)?.json() == Purchase.avro_schema().json()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

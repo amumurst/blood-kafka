@@ -14,3 +14,15 @@ test "parse: a default keeps no whitespace between its tokens" {
     let s = Schema.parse("{\"type\":\"record\",\"name\":\"A\",\"fields\":[{\"name\":\"t\",\"type\":{\"type\":\"array\",\"items\":\"string\"},\"default\":[ \"a b\" ,\n \"c\" ]}]}")?
     assert s.json() == "{\"name\":\"A\",\"type\":\"record\",\"fields\":[{\"name\":\"t\",\"type\":{\"type\":\"array\",\"items\":\"string\"},\"default\":[\"a b\",\"c\"]}]}"
 }
+
+test "json_referring: the named types given are referred to by name, and parse back with the schemas defining them" {
+    let common = Schema.parse("{\"type\":\"record\",\"name\":\"shop.Money\",\"fields\":[{\"name\":\"c\",\"type\":{\"type\":\"enum\",\"name\":\"Cur\",\"symbols\":[\"NOK\"]}}]}")?
+    let order = Schema.parse_with("{\"type\":\"record\",\"name\":\"shop.Order\",\"fields\":[{\"name\":\"m\",\"type\":\"Money\"},{\"name\":\"n\",\"type\":[\"null\",\"shop.Money\"]}]}", [common.clone()])?
+    let names: Vec<str> = ["shop.Money"]
+    let text = order.json_referring(names)
+    assert text == "{\"name\":\"shop.Order\",\"type\":\"record\",\"fields\":[{\"name\":\"m\",\"type\":\"shop.Money\"},{\"name\":\"n\",\"type\":[\"null\",\"shop.Money\"]}]}"
+    assert Schema.parse_with(text, [common.clone()])?.json() == order.json()
+    let none: Vec<str> = []
+    assert order.json_referring(none) == order.json()
+    assert order.defines("shop.Money") && order.defines("shop.Cur") && !order.defines("Cur") && !common.defines("shop.Order")
+}

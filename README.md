@@ -216,6 +216,30 @@ The same operations are on the `Registry` service: `Registry.register(subject, s
 `version`, `id` and the parsed `schema`). `Registry.Memory` answers like Confluent: versions count from 1 per
 subject, ids are shared across subjects, and a lookup or `latest` tells a missing subject from a missing schema.
 
+### Schema references
+
+A Confluent schema may take named types from other subjects instead of defining them: its `references` list each
+type's `name` (for Avro, the full name), `subject` and `version`. Reading follows them. `Registry.schema(id)` and
+`Registry.latest` fetch each referenced version (`GET /subjects/{subject}/versions/{version}`), its own references
+first, parse them, and parse the schema with their types (`avro.Schema.parse_with`). Every version fetched is cached,
+so a type shared by many schemas is fetched once, and references that go round in a circle fail with `Unusable`
+instead of looping. So records whose schemas Java producers registered with references decode like any others.
+
+Writing with references is possible, but writers don't do it on their own. A derived schema always contains its named
+types, and the registry takes it as it is. To share a type through a subject, register it there, then register the
+schemas that use it with a reference:
+
+```blood
+let _ = kafka.avro.Registry.register("shop.Money", Money.avro_schema(), kafka.avro.SchemaOptions {})?
+let refs: Vec<kafka.avro.SchemaReference> = [kafka.avro.SchemaReference { name: "shop.Money", subject: "shop.Money", version: 1 }]
+let id = kafka.avro.Registry.register("purchases-value", Purchase.avro_schema(), kafka.avro.SchemaOptions { references: refs })?
+```
+
+What's sent refers to `shop.Money` by name (`avro.Schema.json_referring`), with the reference alongside. A reference
+to a type the schema doesn't have fails before anything is sent. A writer then finds that version with
+`RegisterMode.LookUp` or `Latest`. Like a real registry, `Registry.Memory` refuses a reference to a version that
+doesn't exist, or that doesn't define the type (422, 42201).
+
 ### Types
 
 | Blood | Avro |
@@ -690,7 +714,7 @@ blood test --skip-tag it
 
 This includes the client tests against the memory broker (`memory:`).
 
-Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry` or `java-avro`, and need a broker you point them at.
+Integration tests are tagged `it` plus `broker`, `java`, `sasl`, `tls`, `registry`, `java-avro` or `java-avro-refs`, and need a broker you point them at.
 Without one they fail (naming the missing variable) instead of passing without checking anything:
 
 ```sh
@@ -740,6 +764,14 @@ with a field the Blood type lacks), read by Blood. Use the same prefix in both c
 ```sh
 scala tools/java-reference/avro-write-java.scala -- java-1 localhost:9092 http://localhost:8081
 KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO=java-1 blood test --tag java-avro
+```
+
+A schema with a reference, registered and produced by Confluent's Java client and serializer, read by Blood (use a
+new prefix each time):
+
+```sh
+scala tools/java-reference/avro-write-java-refs.scala -- refs-1 localhost:9092 http://localhost:8081
+KAFKA_IT_REGISTRY=http://localhost:8081 KAFKA_IT_BOOTSTRAP=localhost:9092 KAFKA_IT_JAVA_AVRO_REFS=refs-1 blood test --tag java-avro-refs
 ```
 
 The brokers use a 256 MiB heap so that they fit in a small podman VM; run them one at a time if it has 1 GiB.

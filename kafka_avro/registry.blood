@@ -26,13 +26,24 @@ pub fn RegistryError.show(e: RegistryError) -> str {
     }
 }
 
+/// A named type a schema takes from a version of another subject, as Confluent's schema references
+/// do. For Avro, `name` is the type's full name (`shop.Money`).
+@derive(std.Json, Eq)
+pub struct SchemaReference {
+    pub name: str
+    pub subject: str
+    pub version: i32
+}
+
 /// How a schema is sent to the registry.
-@derive(Copy)
 pub struct SchemaOptions {
     /// Ask the registry to normalize the schema before comparing or storing it (`?normalize=true`,
     /// Confluent's `normalize.schemas`), so schemas that differ only in layout, attribute order or
     /// how names are spelled are the same schema.
     pub normalize: bool = false
+    /// Named types the schema takes from other subjects. The schema still holds them (a derived
+    /// schema always does), but what is sent refers to each by name, with the reference alongside.
+    pub references: Vec<SchemaReference> = []
 }
 
 /// One version of a subject, as the registry holds it.
@@ -42,7 +53,9 @@ pub struct SubjectVersion {
     pub version: i32
     /// The schema's id, which framed records carry.
     pub id: i32
+    /// With the named types of its references.
     pub schema: avro.Schema
+    pub references: Vec<SchemaReference> = []
 }
 
 pub service Registry {
@@ -57,7 +70,8 @@ pub service Registry {
     /// The latest version of `subject` (`GET /subjects/{subject}/versions/latest`). Fails with
     /// `NotFound` if the subject has no versions.
     fn latest(subject: str) -> SubjectVersion fails { RegistryError };
-    /// The schema registered with `id`.
+    /// The schema registered with `id`, with the named types of its references (fetched
+    /// recursively).
     fn schema(id: i32) -> avro.Schema fails { RegistryError };
 }
 
@@ -66,6 +80,35 @@ priv const CONTENT_TYPE: str = "application/vnd.schemaregistry.v1+json"
 @derive(std.Json)
 priv struct RegisterBody {
     schema: str
+}
+
+@derive(std.Json)
+priv struct RegisterRefsBody {
+    schema: str
+    references: Vec<SchemaReference>
+}
+
+/// The JSON `schema` is sent as: with the types of `references` referred to by name.
+priv fn schema_text(schema: avro.Schema, references: Vec<SchemaReference>) -> str fails { RegistryError } {
+    if references.len() == 0 { return schema.json() }
+    let names: Vec<str> = []
+    for r in references {
+        if !schema.defines(r.name) {
+            fail .Unusable { reason: "the schema has no type ${r.name} for its reference to ${r.subject} version ${r.version}" }
+        }
+        names.push(r.name.clone())
+    }
+    let text = schema.json_referring(names)
+    if text.starts_with("\"") {
+        fail .Unusable { reason: "the schema is itself its reference ${text}, not a schema referring to it" }
+    }
+    text
+}
+
+/// The body of a registration or lookup.
+priv fn schema_body(text: str, references: Vec<SchemaReference>) -> str {
+    if references.len() == 0 { return std.json.encode(RegisterBody { schema: text.clone() }) }
+    std.json.encode(RegisterRefsBody { schema: text.clone(), references: references.clone() })
 }
 
 priv struct Known {
@@ -79,9 +122,17 @@ priv struct Answered {
     id: i32
 }
 
+/// A subject version fetched for a reference.
+priv struct KnownVersion {
+    subject: str
+    version: i32
+    schema: avro.Schema
+}
+
 priv struct LiveCache {
     by_id: Vec<Known> = []
     answered: Vec<Answered> = []
+    versions: Vec<KnownVersion> = []
 }
 
 /// `text` with everything but unreserved URL characters percent-encoded, for a path segment.
@@ -161,7 +212,7 @@ priv fn normalize_query(options: SchemaOptions) -> str {
 }
 
 priv fn answered_key(kind: str, subject: str, text: str, options: SchemaOptions) -> str {
-    "$kind ${options.normalize} ${std.json.encode(subject.clone())} $text"
+    "$kind ${options.normalize} ${std.json.encode(subject.clone())} ${std.json.encode(options.references.clone())} $text"
 }
 
 priv fn cached_answer(cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, key: str) -> Option<i32> {
@@ -202,9 +253,21 @@ priv fn reply_id(reply: [u8]) -> i32 fails { RegistryError } {
     id.to_i32()
 }
 
-/// The schema in a registry's answer (`schema`, and `schemaType` if it isn't Avro), parsed.
-/// `what` names it in errors.
-priv fn reply_schema(reply: [u8], what: str) -> avro.Schema fails { RegistryError } {
+/// The `references` of a registry's answer, none if it has none.
+priv fn reply_references(reply: [u8]) -> Vec<SchemaReference> fails { RegistryError } {
+    let none: Vec<SchemaReference> = []
+    let field = try { std.json.Cursor.new(reply).opt_field("references")? } catch {
+        std.json.Bad { .. } => fail .Unreachable { reason: "the registry's answer isn't JSON" }
+    }
+    let .Some(c) = field else { return none }
+    try { c.decode<Vec<SchemaReference>>()? } catch {
+        std.json.Bad { .. } => fail .Unreachable { reason: "the registry's answer has references that aren't a list of name, subject and version" }
+    }
+}
+
+/// The schema in a registry's answer (`schema`, and `schemaType` if it isn't Avro), parsed with
+/// the named types of `known`, its references. `what` names it in errors.
+priv fn reply_schema(reply: [u8], what: str, known: Vec<avro.Schema>) -> avro.Schema fails { RegistryError } {
     let c = std.json.Cursor.new(reply)
     let kind = try { c.str_or("schemaType", "AVRO")? } catch { std.json.Bad { .. } => fail .Unreachable { reason: "the registry's answer isn't JSON" } }
     if kind != "AVRO" {
@@ -213,13 +276,51 @@ priv fn reply_schema(reply: [u8], what: str) -> avro.Schema fails { RegistryErro
     let text = try { c.field("schema")?.as_str()? } catch {
         _ => fail .Unreachable { reason: "the registry's answer has no schema" }
     }
-    try { avro.Schema.parse(text)? } catch {
+    try { avro.Schema.parse_with(text, known)? } catch {
         e => fail .Rejected { status: 200, code: 0, message: "$what doesn't parse: ${e.reason}" }
     }
 }
 
-/// A registry at `url` (`http://registry:8081`). Schemas are cached by id, and registrations and
-/// lookups by subject, schema text and options, so each is asked for once. (Not by canonical form:
+priv fn cached_version(cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, subject: str, version: i32) -> Option<avro.Schema> {
+    cache.with_mutex { c =>
+        let found: Option<avro.Schema> = .None
+        for v in c.versions {
+            if v.subject == subject && v.version == version { found = .Some(v.schema.clone()) }
+        }
+        found
+    }
+}
+
+/// The schemas of `references`, each with the types of its own references, fetched depth first
+/// (`GET /subjects/{subject}/versions/{version}`) and cached. `path` holds the references being
+/// resolved, outermost first, to refuse a cycle.
+priv fn resolve_references(base: str, cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, references: Vec<SchemaReference>, mut path: Vec<str>) -> Vec<avro.Schema> needs { http.Client } fails { RegistryError } {
+    let out: Vec<avro.Schema> = []
+    for r in references {
+        out.push(referenced_schema(base, cache, r, mut path)?)
+    }
+    out
+}
+
+priv fn referenced_schema(base: str, cache: std.sync.Shared<std.sync.Mutex<LiveCache>>, r: SchemaReference, mut path: Vec<str>) -> avro.Schema needs { http.Client } fails { RegistryError } {
+    if cached_version(cache, r.subject, r.version) is .Some { value: s } { return s }
+    let here = "${r.subject} version ${r.version}"
+    if path.contains(here) {
+        fail .Unusable { reason: "schema references go round in a circle: ${std.text.join(path, " -> ")} -> $here" }
+    }
+    let req = get_request("$base/subjects/${path_segment(r.subject)}/versions/${r.version}")?
+    let reply = call(req, r.subject, "version ${r.version} of subject ${r.subject}")?
+    path.push(here.clone())
+    let known = resolve_references(base, cache, reply_references(reply)?, mut path)?
+    let _ = path.pop() ?? ""
+    let parsed = reply_schema(reply, "$here, referred to as ${r.name},", known)?
+    cache.with_mutex { c => c.versions.push(KnownVersion { subject: r.subject.clone(), version: r.version, schema: parsed.clone() }) }
+    parsed
+}
+
+/// A registry at `url` (`http://registry:8081`). Schemas are cached by id, the subject versions
+/// their references name by subject and version, and registrations and lookups by subject,
+/// schema text and options, so each is asked for once. (Not by canonical form:
 /// that drops logical types, and a registry tells `"string"` and a `uuid` string apart.) The latest
 /// version of a subject isn't cached: asking again sees a newer one.
 pub layer Registry.Live(move url: str): Registry needs { http.Client } {
@@ -227,10 +328,10 @@ pub layer Registry.Live(move url: str): Registry needs { http.Client } {
     let cache: std.sync.Shared<std.sync.Mutex<LiveCache>> = std.sync.Shared.new_mutex(LiveCache {})
 
     fn register(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
-        let text = schema.json()
+        let text = schema_text(schema, options.references)?
         let key = answered_key("register", subject, text, options)
         if cached_answer(cache, key) is .Some { value: id } { return id }
-        let body = std.json.encode(RegisterBody { schema: text.clone() })
+        let body = schema_body(text, options.references)
         let req = post_request("$base/subjects/${path_segment(subject)}/versions${normalize_query(options)}", body)?
         let id = reply_id(call(req, subject, "subject $subject")?)?
         cache.with_mutex { c => c.answered.push(Answered { key: key.clone(), id }) }
@@ -240,10 +341,10 @@ pub layer Registry.Live(move url: str): Registry needs { http.Client } {
     }
 
     fn lookup(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
-        let text = schema.json()
+        let text = schema_text(schema, options.references)?
         let key = answered_key("lookup", subject, text, options)
         if cached_answer(cache, key) is .Some { value: id } { return id }
-        let body = std.json.encode(RegisterBody { schema: text.clone() })
+        let body = schema_body(text, options.references)
         let req = post_request("$base/subjects/${path_segment(subject)}${normalize_query(options)}", body)?
         let id = reply_id(call(req, subject, "such schema under subject $subject")?)?
         cache.with_mutex { c => c.answered.push(Answered { key: key.clone(), id }) }
@@ -258,16 +359,21 @@ pub layer Registry.Live(move url: str): Registry needs { http.Client } {
             _ => fail .Unreachable { reason: "the registry's answer has no version" }
         }
         let id = reply_id(reply)?
-        let parsed = reply_schema(reply, "the latest version of $subject")?
+        let references = reply_references(reply)?
+        let path: Vec<str> = ["$subject version ${version}"]
+        let known = resolve_references(base, cache, references, mut path)?
+        let parsed = reply_schema(reply, "the latest version of $subject", known)?
         remember_schema(cache, id, parsed)
-        SubjectVersion { subject: subject.clone(), version: version.to_i32(), id, schema: parsed }
+        SubjectVersion { subject: subject.clone(), version: version.to_i32(), id, schema: parsed, references }
     }
 
     fn schema(id: i32) -> avro.Schema fails { RegistryError } {
         if cached_schema(cache, id) is .Some { value: s } { return s }
         let req = get_request("$base/schemas/ids/$id")?
         let reply = call(req, "", "schema with id $id")?
-        let parsed = reply_schema(reply, "schema $id")?
+        let path: Vec<str> = ["schema $id"]
+        let known = resolve_references(base, cache, reply_references(reply)?, mut path)?
+        let parsed = reply_schema(reply, "schema $id", known)?
         remember_schema(cache, id, parsed)
         parsed
     }
@@ -280,18 +386,24 @@ priv struct MemVersion {
 }
 
 priv struct MemRegistry {
-    /// Every distinct schema, by its JSON (logical types and defaults included, as in a real
-    /// registry; canonical form would drop them); its id is its index plus one.
+    /// Every distinct schema, with the named types of its references; its id is its index plus
+    /// one. Schemas are told apart by `keys`: the JSON sent (logical types and defaults included,
+    /// as in a real registry; canonical form would drop them) and the references.
     schemas: Vec<avro.Schema> = []
-    texts: Vec<str> = []
+    keys: Vec<str> = []
+    references: Vec<Vec<SchemaReference>> = []
     /// Subject versions in registration order.
     versions: Vec<MemVersion> = []
 }
 
-/// The id of the version of `subject` whose schema is `text`, if there is one.
-priv fn MemRegistry.find(r: MemRegistry, subject: str, text: str) -> Option<i32> {
+priv fn mem_key(schema: avro.Schema, references: Vec<SchemaReference>) -> str fails { RegistryError } {
+    "${std.json.encode(references.clone())} ${schema_text(schema, references)?}"
+}
+
+/// The id of the version of `subject` whose schema has `key`, if there is one.
+priv fn MemRegistry.find(r: MemRegistry, subject: str, key: str) -> Option<i32> {
     for v in r.versions {
-        if v.subject == subject && r.texts[(v.id - 1).to_u64()] == text { return .Some(v.id) }
+        if v.subject == subject && r.keys[(v.id - 1).to_u64()] == key { return .Some(v.id) }
     }
     .None
 }
@@ -305,9 +417,27 @@ priv fn MemRegistry.latest(r: MemRegistry, subject: str) -> Option<MemVersion> {
     latest
 }
 
-priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
-    let text = schema.json()
-    if r.find(subject, text) is .Some { value: id } { return id }
+/// Fails as Confluent does (422, 42201: invalid schema) unless each reference names a version that
+/// exists and defines the referenced type.
+priv fn MemRegistry.check_references(r: MemRegistry, references: Vec<SchemaReference>) fails { RegistryError } {
+    for ref in references {
+        let id: i32 = 0
+        for v in r.versions {
+            if v.subject == ref.subject && v.version == ref.version { id = v.id }
+        }
+        if id == 0 {
+            fail .Rejected { status: 422, code: 42201, message: "invalid schema: its reference ${ref.name} names version ${ref.version} of subject ${ref.subject}, which doesn't exist" }
+        }
+        if !r.schemas[(id - 1).to_u64()].defines(ref.name) {
+            fail .Rejected { status: 422, code: 42201, message: "invalid schema: version ${ref.version} of subject ${ref.subject} doesn't define ${ref.name}" }
+        }
+    }
+}
+
+priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Schema, references: Vec<SchemaReference>) -> i32 fails { RegistryError } {
+    let key = mem_key(schema, references)?
+    if r.find(subject, key) is .Some { value: id } { return id }
+    r.check_references(references)?
     let latest = r.latest(subject)
     // BACKWARD, a registry's default: the new version must read what the latest one wrote.
     if latest is .Some { value: v } {
@@ -318,12 +448,13 @@ priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Sche
         }
     }
     let id: i32 = 0
-    for i in 0u64..r.texts.len() {
-        if r.texts[i] == text { id = (i + 1).to_i32() }
+    for i in 0u64..r.keys.len() {
+        if r.keys[i] == key { id = (i + 1).to_i32() }
     }
     if id == 0 {
         r.schemas.push(schema.clone())
-        r.texts.push(text)
+        r.keys.push(key)
+        r.references.push(references.clone())
         id = r.schemas.len().to_i32()
     }
     let version: i32 = match latest {
@@ -334,9 +465,10 @@ priv fn MemRegistry.register(mut r: MemRegistry, subject: str, schema: avro.Sche
     id
 }
 
-priv fn MemRegistry.lookup(r: MemRegistry, subject: str, schema: avro.Schema) -> i32 fails { RegistryError } {
+priv fn MemRegistry.lookup(r: MemRegistry, subject: str, schema: avro.Schema, references: Vec<SchemaReference>) -> i32 fails { RegistryError } {
+    let key = mem_key(schema, references)?
     if r.latest(subject) is .None { fail .NotFound { what: "subject $subject" } }
-    match r.find(subject, schema.json()) {
+    match r.find(subject, key) {
         .Some(id) => id
         .None => fail .NotFound { what: "such schema under subject $subject" }
     }
@@ -344,23 +476,26 @@ priv fn MemRegistry.lookup(r: MemRegistry, subject: str, schema: avro.Schema) ->
 
 priv fn MemRegistry.latest_version(r: MemRegistry, subject: str) -> SubjectVersion fails { RegistryError } {
     let .Some(v) = r.latest(subject) else { fail .NotFound { what: "subject $subject" } }
-    SubjectVersion { subject: subject.clone(), version: v.version, id: v.id, schema: r.schemas[(v.id - 1).to_u64()].clone() }
+    let at = (v.id - 1).to_u64()
+    SubjectVersion { subject: subject.clone(), version: v.version, id: v.id, schema: r.schemas[at].clone(), references: r.references[at].clone() }
 }
 
 /// A registry in memory, empty at the start, that answers as Confluent's does. Ids are shared across
 /// subjects for the same schema; a new version must be backward compatible with the subject's
 /// latest, the default; and a lookup or `latest` tells a subject without versions (40401) from a
-/// schema that isn't one of them (40403). Schemas are compared by their JSON as `avro.Schema` writes
-/// it, which is already normalized, so `normalize` changes nothing here.
+/// schema that isn't one of them (40403). A schema's references must name versions that exist and
+/// define the referenced types (42201 otherwise), and `schema(id)` hands back the schema with
+/// their types. Schemas are compared by their JSON as `avro.Schema` writes it, which is already
+/// normalized, so `normalize` changes nothing here.
 pub layer Registry.Memory: Registry {
     let state: std.sync.Shared<std.sync.Mutex<MemRegistry>> = std.sync.Shared.new_mutex(MemRegistry {})
 
     fn register(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
-        state.with_mutex { r => r.register(subject, schema)? }
+        state.with_mutex { r => r.register(subject, schema, options.references)? }
     }
 
     fn lookup(subject: str, schema: avro.Schema, options: SchemaOptions) -> i32 fails { RegistryError } {
-        state.with_mutex { r => r.lookup(subject, schema)? }
+        state.with_mutex { r => r.lookup(subject, schema, options.references)? }
     }
 
     fn latest(subject: str) -> SubjectVersion fails { RegistryError } {

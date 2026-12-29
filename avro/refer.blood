@@ -1,0 +1,24 @@
+/// Schemas that refer to named types defined elsewhere, as a schema registry's references do.
+namespace avro
+
+/// The schema as JSON, like `Schema.json`, except that the named types whose full names are in
+/// `names` are referred to by name instead of defined: another schema defines them. If the root
+/// itself is one of them, the result is just its quoted name.
+pub fn Schema.json_referring(s: Schema, names: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let named: Vec<str> = names.clone()
+    write_json(s, s.root, mut out, mut named, false)
+    out.to_str()
+}
+
+/// Whether the schema defines a named type (a record, an enum or a fixed) with full name `name`.
+pub fn Schema.defines(s: Schema, name: str) -> bool {
+    for n in s.nodes {
+        let found = match n {
+            .Record { name: own, .. } | .Enum { name: own, .. } | .Fixed { name: own, .. } => own == name
+            _ => false
+        }
+        if found { return true }
+    }
+    false
+}

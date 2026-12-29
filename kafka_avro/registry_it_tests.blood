@@ -349,3 +349,85 @@ test "registry: normalized, a schema written another way is the same schema" {
         }
     }
 }
+
+fn references_body(schema: str, references: Vec<SchemaReference>) -> str {
+    std.json.encode(RegisterRefsBody { schema: schema.clone(), references: references.clone() })
+}
+
+@tag("it", "registry")
+test "registry: a schema with a reference to another subject, registered over REST, reads back whole and decodes" {
+    provide { std.sys.Host } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let run = "it-refs-${std.sys.Clock.now()}"
+        provide { http.DnsLookup, http.ClientFetch(local_http()) } {
+            let money = "$run-money"
+            let _ = post_schema(url, "/subjects/$money/versions", std.json.encode(RegisterBody { schema: Money.avro_schema().json() }))?
+            let refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: money.clone(), version: 1 }]
+            let names: Vec<str> = ["shop.Money"]
+            let referring = Purchase.avro_schema().json_referring(names)
+            let id = post_schema(url, "/subjects/$run-value/versions", references_body(referring, refs))?
+            provide { Registry.Live(url.clone()) } {
+                assert Registry.schema(id)?.json() == Purchase.avro_schema().json()
+                let latest = Registry.latest("$run-value")?
+                assert latest.id == id && latest.references == refs
+                assert latest.schema.json() == Purchase.avro_schema().json()
+                // The same schema and references under another subject is the same schema.
+                assert Registry.register("$run-copy-value", Purchase.avro_schema(), SchemaOptions { references: refs.clone() })? == id
+                assert Registry.lookup("$run-value", Purchase.avro_schema(), SchemaOptions { references: refs.clone() })? == id
+
+                let purchases: AvroTopic<str, Purchase> = AvroTopic { name: run.clone() }
+                let p = Purchase { id: 7, price: Money { amount: 1250, currency: .Eur }, refund: .Some(Money { amount: 250, currency: .Eur }) }
+                let r = consumed(run, .None, .Some(frame(id, avro.encode(p)?)))
+                let .Ok(t) = purchases.decode(r)? else { assert false; return }
+                let .Some(back) = t.value else { assert false; return }
+                assert back.id == 7 && back.price.amount == 1250 && back.price.currency == .Eur
+                let .Some(refund) = back.refund else { assert false; return }
+                assert refund.amount == 250
+
+                let missing: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "$run-nothing", version: 1 }]
+                let refused = try { let _ = Registry.register("$run-other-value", Purchase.avro_schema(), SchemaOptions { references: missing })?; "" } catch {
+                    RegistryError.Rejected { status, code, .. } => "$status/$code"
+                    other => registry_failure(other)
+                }
+                assert refused == "422/42201"
+            }
+        }
+    }
+}
+
+// A topic written by Confluent's Java serializer with a schema reference: run
+// tools/java-reference/avro-write-java-refs.scala first, then KAFKA_IT_JAVA_AVRO_REFS=<its prefix>
+// blood test --tag java-avro-refs (with KAFKA_IT_REGISTRY and KAFKA_IT_BOOTSTRAP as for `registry`).
+@tag("it", "java-avro-refs")
+test "java avro: a value schema that takes shop.Money from another subject by reference" {
+    provide { std.sys.Host, kafka.Network.Live } {
+        let url = it_var("KAFKA_IT_REGISTRY")?
+        let servers = it_var("KAFKA_IT_BOOTSTRAP")?
+        let prefix = it_var("KAFKA_IT_JAVA_AVRO_REFS")?
+        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+            let bootstrap = try { kafka.parse_bootstrap(servers)? } catch { e => fail RegistryError.Unreachable { reason: e.reason } }
+            let c = kafka.Client.connect(kafka.ClientConfig { bootstrap, client_id: "blood-kafka-avro-it" })?
+            defer c.close()
+            let records = read_topic(mut c, "$prefix-purchases", 2)?
+            let purchases: AvroTopic<str, Purchase> = AvroTopic { name: "$prefix-purchases" }
+            let seen: Vec<str> = []
+            for r in records {
+                match purchases.decode(r)? {
+                    .Ok(t) => if t.value is .Some(p) {
+                        let refund = match p.refund {
+                            .Some(m) => "${m.amount}"
+                            .None => "-"
+                        }
+                        seen.push("${t.key ?? "-"}=${p.id}:${p.price.amount}:${p.price.currency == .Eur}:$refund")
+                    }
+                    .Err(bad) => seen.push("${bad.part.name()}: ${bad.error.reason}")
+                }
+            }
+            let want: Vec<str> = ["p-1=1:990:false:-", "p-2=2:1250:true:250"]
+            assert seen == want
+            let latest = Registry.latest("$prefix-purchases-value")?
+            let refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: "$prefix-money", version: 1 }]
+            assert latest.references == refs
+        }
+    }
+}
