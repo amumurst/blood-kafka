@@ -1,0 +1,84 @@
+/// Client configuration: from environment variables, and by hand with TLS and SASL/SCRAM. Every
+/// setting is a typed field; durations are `std.time.Duration`, and passwords `std.Redacted<str>`.
+///
+/// ```sh
+/// KAFKA_BOOTSTRAP_SERVERS=localhost:9092 blood run examples.config.main
+/// ```
+namespace examples.config
+
+// snippet: from-env
+/// The configuration in `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_USERNAME`
+/// and the other `KAFKA_*` variables `ClientConfig.from_env` reads. Errors name the variable.
+pub fn from_env() -> kafka.ClientConfig needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { kafka.ConfigError } {
+    kafka.ClientConfig.from_env("KAFKA")?
+}
+// end: from-env
+
+// snippet: by-hand
+/// SASL_SSL with SCRAM-SHA-512: TLS checked against a private CA in `ca_pem`, and tighter timeouts
+/// and retries than the defaults.
+priv fn scram_over_tls(bootstrap: str, user: str, password: str, ca_pem: [u8]) -> kafka.ClientConfig fails { kafka.ConfigError } {
+    kafka.ClientConfig {
+        bootstrap: bootstrap.clone(),                                 // bootstrap.servers
+        client_id: "orders-service",                                  // client.id
+        tls: .Some(kafka.TlsConfig { roots: kafka.trust_from_pem(ca_pem)? }),   // or kafka.system_trust()?
+        sasl: .Some(.Scram { mechanism: .Sha512, username: user.clone(), password: std.Redacted.new(password.clone()) }),
+        request_timeout: std.time.seconds(15),                        // request.timeout.ms
+        retries: 3,                                                   // retries
+        retry_backoff: std.time.millis(200),                          // retry.backoff.ms
+    }
+}
+// end: by-hand
+
+// snippet: settings
+/// Producer, group and transaction settings that contradict each other fail when the object is made,
+/// with a sentence saying why; counts that must be positive are refined types, so `0` doesn't compile.
+priv fn settings() -> (kafka.ProducerConfig, kafka.GroupConfig, kafka.TxnConfig) {
+    let producer = kafka.ProducerConfig {
+        delivery: .AllReplicas,                                       // acks=all, no idempotence
+        compression: .Zstd,                                           // compression.type
+        batch_size: 65_536,                                           // batch.size
+        delivery_timeout: std.time.seconds(60),                       // delivery.timeout.ms
+    }
+    let group = kafka.GroupConfig {
+        group_id: "orders",                                           // group.id
+        topics: ["orders"],
+        membership: .Static { instance_id: "orders-1" },              // group.instance.id
+        session_timeout: std.time.seconds(30),                        // session.timeout.ms
+        max_poll_records: 100,                                        // max.poll.records
+        consumer: kafka.ConsumerConfig { isolation: .ReadCommitted, reset: .Latest, rack: "eu-north-1a" },
+    }
+    let txn = kafka.TxnConfig { transactional_id: "orders-enricher", transaction_timeout: std.time.seconds(30) }
+    (producer, group, txn)
+}
+// end: settings
+
+/// Connects with the configuration from the environment and prints the brokers it found.
+pub fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host } {
+        let config = try { from_env()? } catch { e => fail kafka.ClientError.Config { error: e } }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            examples.say("brokers: ${kafka.Kafka.broker_ids().len()}")
+        }
+    }
+}
+
+test "config: from_env reads SASL/SCRAM over TLS" {
+    let env = std.sys.EnvMap.from([
+        ("KAFKA_BOOTSTRAP_SERVERS", "h1:9093,h2:9093"),
+        ("KAFKA_SECURITY_PROTOCOL", "SASL_PLAINTEXT"),
+        ("KAFKA_SASL_MECHANISM", "SCRAM-SHA-256"),
+        ("KAFKA_SASL_USERNAME", "alice"),
+        ("KAFKA_SASL_PASSWORD", "alice-secret"),
+    ])?
+    provide { std.sys.Env.Fixed(env), std.sys.Fs.Empty, std.sys.TlsRoots.Live } {
+        let config = from_env()?
+        assert config.bootstrap == "h1:9093,h2:9093"
+        assert config.sasl is .Some(.Scram { mechanism: .Sha256, username, .. }) && username == "alice"
+    }
+    let pem: [u8] = std.bytes.of_str("not a certificate")
+    let bad = try scram_over_tls("h1:9093", "alice", "alice-secret", pem)
+    assert bad.is_err()
+    let (_, group, _) = settings()
+    assert group.group_id == "orders"
+}

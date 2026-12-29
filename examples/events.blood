@@ -1,0 +1,81 @@
+/// Client events: `Kafka.Observed` reports what the client does to the `Events` service, and
+/// `Events.Counting` adds it up for `EventMetrics.counts`. Code that uses the client is unchanged.
+///
+/// ```sh
+/// blood run examples.events.main -- localhost:9092
+/// ```
+namespace examples.events
+
+/// Writes ten records to `topic`: code that knows nothing about events.
+pub fn produce_some(topic: str) needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let records: Vec<kafka.ProducerRecord> = []
+    for i in 0..10 {
+        records.push(kafka.ProducerRecord { topic: topic.clone(), value: .Some(std.bytes.of_str("event $i")) })
+    }
+    let _ = p.send(records)?
+}
+
+/// The counts in a line.
+pub fn summary(c: kafka.EventCounts) -> str {
+    "${c.requests} requests (${c.failed_requests} failed), ${c.retries} retries, ${c.throttles} throttles, ${c.connections_opened} connections opened"
+}
+
+// snippet: main
+/// Produces under `Events.Counting` and prints what the client did.
+pub fn main() fails { kafka.ClientError, kafka.SendError } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed } {
+            produce_some("events-example")?
+            examples.say(summary(kafka.EventMetrics.counts()))
+        }
+    }
+}
+// end: main
+
+// snippet: test
+test "events: a throttled send is counted" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }), kafka.Events.Counting, kafka.Kafka.Observed } {
+            kafka.MemoryControl.throttle_next(kafka.protocol.PRODUCE.key, std.time.seconds(1))
+            produce_some("orders")?
+            let counts = kafka.EventMetrics.counts()
+            assert counts.throttles == 1 && counts.failed_requests == 0
+            assert counts.requests >= 2                               // metadata, InitProducerId, Produce
+        }
+    }
+}
+// end: test
+
+// snippet: own-layer
+service SlowCount {
+    fn slow_requests() -> u64;
+}
+
+/// Counts the requests that took a second or more.
+layer kafka.Events.SlowRequests: kafka.Events, SlowCount {
+    let slow: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn emit(e: kafka.Event) {
+        if e is .Request { latency, .. } && latency >= std.time.seconds(1) {
+            slow.with_mutex { n => n += 1 }
+        }
+    }
+    fn slow_requests() -> u64 {
+        slow.with_mutex { n => n }
+    }
+}
+// end: own-layer
+
+test "events: a layer of your own sees every request" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }), kafka.Events.SlowRequests, kafka.Kafka.Observed } {
+            kafka.MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(2))
+            produce_some("orders")?
+            assert SlowCount.slow_requests() == 1
+        }
+    }
+}

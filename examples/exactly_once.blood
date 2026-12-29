@@ -1,0 +1,89 @@
+/// Consume-transform-produce, exactly once: each lease's output and the group's offsets commit in
+/// one transaction with `transaction_with`, and every way it can end is a `TxnOutcome`.
+///
+/// ```sh
+/// blood run examples.exactly_once.main -- localhost:9092
+/// ```
+namespace examples.exactly_once
+
+// snippet: enrich
+/// Reads `orders`, writes each record upper-cased to `orders.enriched`, and commits both exactly once,
+/// until `want` records were committed (or 100 polls pass). Returns how many were committed.
+pub fn enrich_orders(want: u64) -> u64 needs { kafka.Kafka } fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig {
+        group_id: "orders-enricher",
+        topics: ["orders"],
+        consumer: kafka.ConsumerConfig { isolation: .ReadCommitted },   // skip aborted input
+    })?
+    defer g.close()
+    let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: "orders-enricher" })?
+    defer p.close()
+    let committed: u64 = 0
+    for _ in 0..100 {
+        if committed >= want { break }
+        let lease = g.poll()?
+        let n = lease.len()
+        let enriched = enrich(lease)
+        let done = lease.done()                          // linear: hand it straight to the transaction
+        let outcome = p.transaction_with(mut g, done) { p, t => try {
+            let _ = p.send(t, enriched)?
+        } }
+        match outcome {
+            .Committed => committed += n                 // output and offsets are visible together
+            .Aborted { reason } => log_abort(reason)     // rolled back; the input comes back on the next poll
+            .Fenced { error } => fail error              // another instance took over this transactional id
+        }
+    }
+    committed
+}
+
+/// The records of `lease`, upper-cased, addressed to `orders.enriched`.
+fn enrich(lease: kafka.Lease) -> Vec<kafka.ProducerRecord> {
+    let out: Vec<kafka.ProducerRecord> = []
+    for i in 0..lease.len() {
+        let r = lease.records[i]
+        let value = std.text.upper(examples.text(r.value))
+        out.push(kafka.ProducerRecord { topic: "orders.enriched", key: r.key.clone(), value: .Some(std.bytes.of_str(value)) })
+    }
+    out
+}
+// end: enrich
+
+/// Where an application would log why a transaction was rolled back.
+fn log_abort(reason: kafka.ClientError) {
+    let _ = reason.show()
+}
+
+/// Enriches what arrives in `orders` for 100 polls.
+pub fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            examples.say("enriched ${enrich_orders(std.u64.MAX)?} records")
+        }
+    }
+}
+
+test "exactly_once: the output holds each input once, and the offsets moved with it" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        kafka.MemoryControl.create_topic("orders.enriched", 1)
+        let p = kafka.Producer.new(kafka.ProducerConfig {})?
+        let records: Vec<kafka.ProducerRecord> = []
+        for v in ["lamp", "desk", "chair"] {
+            records.push(kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str(v)) })
+        }
+        let sent: Option<Vec<kafka.RecordMetadata>> = try p.send(records)
+        assert sent.is_some()
+        // The coordinator refuses the first commit: that transaction ends Aborted and its input comes back.
+        kafka.MemoryControl.error_next(kafka.protocol.END_TXN.key, .TransactionAbortable)
+        assert enrich_orders(3)? == 3
+        assert kafka.committed_offset("orders-enricher", "orders", 0)? == 3
+        let c = kafka.Consumer.new(kafka.ConsumerConfig { isolation: .ReadCommitted })
+        c.assign("orders.enriched", .None, .Earliest)?
+        let out: Vec<str> = []
+        for r in c.poll()? { out.push(examples.text(r.value)) }
+        let want: Vec<str> = ["LAMP", "DESK", "CHAIR"]
+        assert out == want
+    }
+}

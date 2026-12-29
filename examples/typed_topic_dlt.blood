@@ -1,0 +1,112 @@
+/// A typed topic, `Topic<str, Json<Order>>`: orders are written with its `Writer` and decoded per
+/// record, and a record that isn't an order goes to the dead-letter topic `orders.dlt`.
+///
+/// ```sh
+/// blood run examples.typed_topic_dlt.main -- localhost:9092
+/// ```
+namespace examples.typed_topic_dlt
+
+// snippet: order
+@derive(std.Json, Eq)
+pub struct Order {
+    pub id: i64
+    pub item: str
+}
+// end: order
+
+/// The topic orders go to, typed: string keys, JSON values.
+pub fn orders() -> kafka.Topic<str, kafka.format.Json<Order>> {
+    kafka.Topic { name: "orders" }
+}
+
+// snippet: produce
+/// Two orders, a tombstone, and one record that isn't JSON (as a broken producer would write it).
+pub fn records() -> Vec<kafka.ProducerRecord> fails { kafka.format.Error } {
+    let w = orders().writer()                                     // plain formats: nothing to set up
+    [
+        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
+        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
+        w.tombstone("o-3")?,                                      // a key and no value: deletes o-3 when compacted
+        kafka.ProducerRecord { topic: "orders", key: .Some(std.bytes.of_str("o-4")), value: .Some(std.bytes.of_str("{not json")) },
+    ]
+}
+
+/// Writes `records()`.
+pub fn produce() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let _ = p.send(records()?)?
+}
+// end: produce
+
+
+// snippet: sort-out
+/// Handles the orders in `lease`; returns the records that aren't orders, addressed to `orders.dlt`.
+pub fn sort_out(lease: kafka.Lease, mut handled: Vec<Order>) -> Vec<kafka.ProducerRecord> {
+    let dead: Vec<kafka.ProducerRecord> = []
+    for i in 0..lease.len() {
+        match orders().decode(lease.records[i]) {
+            .Ok(r) => if r.value is .Some(json) { handled.push(json.value) }   // .None: a tombstone
+            .Err(bad) => dead.push(bad.dead_letter("orders.dlt"))   // headers say where it came from, and why
+        }
+    }
+    dead
+}
+// end: sort-out
+
+// snippet: consume
+/// Consumes `orders` until `want` records were seen, parking the ones that aren't orders. Returns the
+/// orders handled.
+pub fn consume(want: u64) -> Vec<Order> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "orders-dlt-example", topics: ["orders"] })?
+    defer g.close()
+    let handled: Vec<Order> = []
+    let seen: u64 = 0
+    for _ in 0..100 {
+        if seen >= want { break }
+        let lease = g.poll()?
+        let n = lease.len()
+        let dead = sort_out(lease, mut handled)
+        let parked = try p.send(dead)                             // no `?` while the lease is out
+        match parked {
+            .Ok(_) => {
+                seen += n
+                let _ = g.commit(lease.done())?
+            }
+            .Err(_) => { let _ = g.retry(lease.release()) }       // not parked: handle them again later
+        }
+    }
+    handled
+}
+// end: consume
+
+/// Writes the example's records to `orders`, then consumes them, parking the bad one in `orders.dlt`.
+pub fn main() fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            produce()?
+            examples.say("handled ${consume(4)?.len()} orders")
+        }
+    }
+}
+
+test "typed_topic_dlt: the record that isn't an order goes to orders.dlt" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        kafka.MemoryControl.create_topic("orders.dlt", 1)
+        let produced: Option<()> = try produce()
+        assert produced.is_some()
+        let handled = consume(4)?
+        let want: Vec<Order> = [Order { id: 1, item: "lamp" }, Order { id: 2, item: "desk" }]
+        assert handled == want
+        assert kafka.MemoryControl.end_offset("orders.dlt", 0) == 1
+        let c = kafka.Consumer.new(kafka.ConsumerConfig {})
+        c.assign("orders.dlt", .None, .Earliest)?
+        let parked = c.poll()?
+        assert parked.len() == 1
+        assert examples.text(parked[0].value.clone()) == "{not json"
+        let part = for h in parked[0].headers { if h.key == "error.part" { break examples.text(h.value) } } else { "" }
+        assert part == "value"
+    }
+}

@@ -1,0 +1,98 @@
+/// The owned transaction API: `open` moves the producer into the transaction, and how it ends hands
+/// it back. A fenced producer isn't handed back, so this instance's loop ends there.
+///
+/// ```sh
+/// blood run examples.owned_txn.main -- localhost:9092
+/// ```
+namespace examples.owned_txn
+
+// snippet: send-batches
+/// Sends each batch in its own transaction, trying a batch again after an abort. Returns the
+/// producer when every batch is committed, or `.None` once it is fenced: there is no producer left to
+/// misuse.
+pub fn send_batches(move first: kafka.TransactionalProducer, batches: [Vec<kafka.ProducerRecord>]) -> Option<kafka.TransactionalProducer> needs { kafka.Kafka } {
+    loop (p: kafka.TransactionalProducer = first, i: u64 = 0) {
+        if i == batches.len() { break .Some(p) }
+        let t = match move p.open() {
+            .Open { txn } => txn
+            .NotOpened { producer, .. } => continue(producer, i)     // try again
+            .Fenced { .. } => break .None
+        }
+        let sent = try t.send(batches[i])
+        match move (if sent.is_ok() { t.commit() } else { t.abort() }) {
+            .Committed { producer } => continue(producer, i + 1)
+            .Aborted { producer, .. } => continue(producer, i)       // the same batch again
+            .Fenced { .. } => break .None
+        }
+    }
+}
+// end: send-batches
+
+/// Three batches of one record each for `topic`.
+pub fn batches(topic: str) -> Vec<Vec<kafka.ProducerRecord>> {
+    let out: Vec<Vec<kafka.ProducerRecord>> = []
+    for i in 0..3 {
+        out.push([kafka.ProducerRecord { topic: topic.clone(), value: .Some(std.bytes.of_str("batch $i")) }])
+    }
+    out
+}
+
+// snippet: run
+/// Starts a producer for `transactional_id`, sends the batches, and closes the producer if it is
+/// still there. Returns whether it was fenced.
+pub fn run(transactional_id: str, topic: str) -> bool needs { kafka.Kafka } fails { kafka.ClientError } {
+    let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: transactional_id.clone() })?
+    match move send_batches(p, batches(topic)) {
+        .Some(p) => {
+            if p.close() is .Some(e) { fail e }
+            false
+        }
+        .None => true                                    // fenced: another instance owns the id now
+    }
+}
+// end: run
+
+/// Sends three batches to `orders.batches`, each in its own transaction.
+pub fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            let fenced = run("orders-batches", "orders.batches")?
+            examples.say(if fenced { "fenced: another instance took over" } else { "sent every batch" })
+        }
+    }
+}
+
+test "owned_txn: every batch commits once" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("batches", 1)
+        kafka.MemoryControl.error_next(kafka.protocol.END_TXN.key, .TransactionAbortable)   // the first commit is refused: that batch goes again
+        assert !run("batches-1", "batches")?
+        let c = kafka.Consumer.new(kafka.ConsumerConfig { isolation: .ReadCommitted })
+        c.assign("batches", .None, .Earliest)?
+        let out: Vec<str> = []
+        for r in c.poll()? { out.push(examples.text(r.value)) }
+        let want: Vec<str> = ["batch 0", "batch 1", "batch 2"]
+        assert out == want
+    }
+}
+
+test "owned_txn: a fenced producer ends the loop" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("batches", 1)
+        let p = kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: "batches-2" })?
+        let newer = try kafka.TransactionalProducer.init(kafka.TxnConfig { transactional_id: "batches-2" })   // fences p
+        let fenced = match move send_batches(p, batches("batches")) {
+            .Some(still) => {
+                let _ = still.close()
+                false
+            }
+            .None => true
+        }
+        match move newer {
+            .Ok(n) => { let _ = n.close() }
+            .Err(_) => {}
+        }
+        assert fenced
+    }
+}

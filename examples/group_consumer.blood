@@ -1,0 +1,107 @@
+/// A consumer group loop: leases ended with `done`, `done_through` or `release`, rebalances as
+/// values, `keep_alive` during slow work, and a `close` whose error is checked.
+///
+/// ```sh
+/// blood run examples.group_consumer.main -- localhost:9092
+/// ```
+namespace examples.group_consumer
+
+/// What `consume` did.
+pub struct Summary {
+    /// The values processed, in the order they were processed.
+    pub processed: Vec<str> = []
+    /// How many polls rejoined the group.
+    pub rebalances: u64 = 0
+    /// The partitions the last rebalance assigned.
+    pub assigned: Vec<kafka.TopicPartition> = []
+    /// How many leases came back partly or wholly unprocessed.
+    pub retried: u64 = 0
+}
+
+/// Processes one record's value. A value starting with `flaky` fails the first time it is seen, to
+/// show records coming back; one starting with `slow` takes a while.
+priv fn handle(value: str, mut failed: Vec<str>) -> bool needs { std.sys.Clock } {
+    if value.starts_with("slow") { std.sys.Clock.sleep(std.time.seconds(2)) }
+    if value.starts_with("flaky") && !failed.contains(value) {
+        failed.push(value.clone())
+        return false
+    }
+    true
+}
+
+// snippet: consume
+/// Consumes `topic` in group `group_id` until `want` records are processed (or 200 polls pass), then
+/// leaves the group, on every path.
+pub fn consume(group_id: str, topic: str, want: u64) -> Summary needs { kafka.Kafka, std.sys.Clock } fails { kafka.ClientError } {
+    let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: group_id.clone(), topics: [topic.clone()] })?
+    let worked = try work(mut g, want)                   // no `?` yet: g must be closed first
+    let left = g.close()                                 // commits accepted progress, leaves the group
+    let summary = worked?
+    if left is .Some(e) { fail e }                       // a `defer g.close()` would drop this error
+    summary
+}
+
+/// Polls `g` until `want` records are processed or 200 polls pass.
+pub fn work(mut g: kafka.GroupConsumer, want: u64) -> Summary needs { kafka.Kafka, std.sys.Clock } fails { kafka.ClientError } {
+    let summary = Summary {}
+    let failed: Vec<str> = []
+    for _ in 0..200 {
+        if summary.processed.len() >= want { break }
+        let lease = g.poll()?                            // joins, heartbeats, and lends out records
+        if lease.rebalance is .Some(r) {                 // a rebalance is a value, not a callback
+            summary.rebalances += 1
+            summary.assigned = r.assigned.clone()        // also r.revoked, and r.lost if they were taken away
+        }
+        let failed_at = for i in 0..lease.len() {
+            let value = examples.text(lease.records[i].value.clone())
+            if value.starts_with("slow") {
+                let alive = try lease.keep_alive()       // heartbeat during long work
+                if alive is .Ok(.Rebalancing) { break Option<u64>.Some(i) }   // finish up: hand back the rest
+            }
+            if !handle(value, mut failed) { break Option<u64>.Some(i) }
+            summary.processed.push(value)
+        } else { .None }
+        let done = match failed_at {
+            .None => lease.done()
+            .Some(0) => lease.release()                  // nothing processed: all of it comes back
+            .Some(i) => lease.done_through(i - 1)        // commit what worked; the rest comes back
+        }
+        if failed_at.is_some() { summary.retried += 1 }
+        match g.commit(done)? {
+            .Committed => {}
+            .Stale | .Rebalancing => {}                  // refused: these records may come again
+        }
+    }
+    summary
+}
+// end: consume
+
+/// Consumes the topic `orders` in group `orders-example` until 100 records are processed.
+pub fn main() fails { kafka.ClientError } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            let s = consume("orders-example", "orders", 100)?
+            examples.say("processed ${s.processed.len()} records, ${s.rebalances} rebalances, ${s.retried} retries")
+        }
+    }
+}
+
+test "group_consumer: every record is processed once a flaky one succeeds" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("jobs", 1)
+        let p = kafka.Producer.new(kafka.ProducerConfig {})?
+        let records: Vec<kafka.ProducerRecord> = []
+        for v in ["a", "flaky-b", "slow-c", "d"] {
+            records.push(kafka.ProducerRecord { topic: "jobs", value: .Some(std.bytes.of_str(v)) })
+        }
+        let sent = try p.send(records)
+        assert sent.is_ok()
+        let s = consume("jobs-group", "jobs", 4)?
+        let want: Vec<str> = ["a", "flaky-b", "slow-c", "d"]
+        assert s.processed == want
+        assert s.rebalances == 1
+        assert s.retried == 1
+        assert kafka.MemoryControl.committed("jobs-group", "jobs", 0) == 4
+    }
+}

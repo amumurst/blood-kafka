@@ -1,0 +1,58 @@
+/// Creates a topic, writes three records with a `Producer`, and reads them back with a manually
+/// assigned `Consumer`.
+///
+/// ```sh
+/// blood run examples.hello.main -- localhost:9092
+/// ```
+namespace examples.hello
+
+// snippet: hello
+/// Creates `topic` if it is missing, writes three records to it, and reads them back from the start.
+/// Returns the values read, in offset order.
+pub fn hello(topic: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let new_topic = kafka.NewTopic { name: topic.clone(), partitions: .Count(1), replication: .Factor(1) }
+    kafka.create_topics([new_topic], std.time.seconds(30), .CreateIfMissing)?
+
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?          // idempotent by default
+    let records: Vec<kafka.ProducerRecord> = []
+    for i in 0..3 {
+        records.push(kafka.ProducerRecord { topic: topic.clone(), key: .Some(std.bytes.of_str("k$i")), value: .Some(std.bytes.of_str("hello $i")) })
+    }
+    let written = p.send(records)?                                 // where each landed, in order
+    let first = written[0].offset
+
+    let c = kafka.Consumer.new(kafka.ConsumerConfig {})
+    c.assign(topic, .Some([0]), .Offset { offset: first })?
+    let seen: Vec<str> = []
+    for _ in 0..100 {                                              // each poll waits up to max_wait
+        if seen.len() >= 3 { break }
+        for r in c.poll()? {
+            seen.push(examples.text(r.value))
+        }
+    }
+    seen
+}
+// end: hello
+
+// snippet: main
+/// Runs `hello` against the cluster named by the first argument, `KAFKA_BOOTSTRAP_SERVERS`, or
+/// `localhost:9092`, and prints what came back.
+pub fn main() fails { kafka.ClientError, kafka.SendError } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+            for v in hello("hello-blood")? { examples.say(v) }
+        }
+    }
+}
+// end: main
+
+// snippet: hello-test
+test "hello: three records go in and come back" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        let got = hello("greetings")?
+        let want: Vec<str> = ["hello 0", "hello 1", "hello 2"]
+        assert got == want
+    }
+}
+// end: hello-test

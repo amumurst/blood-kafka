@@ -1,0 +1,107 @@
+/// Testing code that uses Kafka without a broker: `Network.Memory` is an in-process broker under the
+/// real `Kafka.Live`, `MemoryControl` scripts faults and reports what happened, and
+/// `std.sys.Clock.Test` makes time deterministic. Everything here is public API.
+namespace examples.testing_with_memory_broker
+
+// snippet: code
+@derive(std.Json)
+pub struct Order {
+    pub id: i64
+    pub item: str
+}
+
+/// The code under test: publishes an order, keyed by its id.
+priv fn publish(order: Order) needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let _ = p.send([kafka.ProducerRecord { topic: "orders", key: .Some(std.bytes.of_str("${order.id}")), value: .Some(kafka.format.encode(kafka.format.Json { value: order.clone() })) }])?
+}
+// end: code
+
+// snippet: basic
+test "memory: an order is published" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        publish(Order { id: 1, item: "lamp" })?
+        assert kafka.MemoryControl.end_offset("orders", 0) == 1
+    }
+}
+// end: basic
+
+// snippet: faults
+test "memory: a lost reply is retried without writing the order twice" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        kafka.MemoryControl.drop_reply_next(kafka.protocol.PRODUCE.key)   // written, but the reply is lost
+        publish(Order { id: 1, item: "lamp" })?
+        assert kafka.MemoryControl.end_offset("orders", 0) == 1         // idempotence: the retry wasn't written again
+        assert kafka.MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
+    }
+}
+
+test "memory: a leader that moves away is followed" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        let second = kafka.MemoryControl.add_node()
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+            publish(Order { id: 1, item: "lamp" })?
+            kafka.MemoryControl.move_leader("orders", 0, second)         // the old leader answers NOT_LEADER_OR_FOLLOWER
+            kafka.MemoryControl.fault_after(kafka.protocol.PRODUCE.key, 0, .Error { code: .RequestTimedOut })
+            publish(Order { id: 2, item: "desk" })?
+            assert kafka.MemoryControl.leader_of("orders", 0) == .Some(second)
+            assert kafka.MemoryControl.end_offset("orders", 0) == 2
+            assert kafka.MemoryControl.pending_faults() == 0
+        }
+    }
+}
+// end: faults
+
+// snippet: clock
+test "memory: a slow reply moves the test clock, not the wall clock" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+        kafka.MemoryControl.create_topic("orders", 1)
+        kafka.MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.seconds(20))
+        let before = std.sys.Clock.Test.reading()
+        publish(Order { id: 1, item: "lamp" })?                          // returns at once in real time
+        assert std.sys.Clock.Test.reading() - before >= 20_000_000_000
+        assert kafka.MemoryControl.end_offset("orders", 0) == 1
+    }
+}
+// end: clock
+
+
+// snippet: versions
+test "memory: against Kafka 2.1 the oldest versions are used" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.offer_versions(kafka.kafka_2_1_versions())   // before Kafka.Live connects
+        kafka.MemoryControl.create_topic("orders", 1)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+            publish(Order { id: 1, item: "lamp" })?
+            assert kafka.MemoryControl.version_used(kafka.protocol.PRODUCE.key) == 7
+        }
+    }
+}
+// end: versions
+
+// snippet: group
+test "memory: a rebalance during a lease is seen, and the commit still lands" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory } {
+        kafka.MemoryControl.create_topic("t", 3)
+        provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }) } {
+            let g = kafka.GroupConsumer.new(kafka.GroupConfig { group_id: "g", topics: ["t"] })?
+            defer g.close()
+            let first = g.poll()?                                         // joins
+            let _ = g.accept(first.release())
+            let p = kafka.Producer.new(kafka.ProducerConfig {})?
+            let _ = p.send([kafka.ProducerRecord { topic: "t", partition: .Some(0), value: .Some(std.bytes.of_str("a")) }])?
+            let lease = g.poll()?
+            kafka.MemoryControl.add_member("g", "zz-ghost", ["t"])        // another member joins mid-batch
+            std.sys.Clock.Test.advance(std.time.millis(3_001))           // a heartbeat is due
+            let seen = try lease.keep_alive()
+            let committed = g.commit(lease.done())?
+            assert seen is .Ok(kafka.Membership.Rebalancing)
+            assert committed == .Committed
+            assert kafka.MemoryControl.committed("g", "t", 0) == 1
+        }
+    }
+}
+// end: group

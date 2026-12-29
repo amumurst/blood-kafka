@@ -1,0 +1,30 @@
+/// What the examples' `main`s share: where the cluster and the registry are.
+namespace examples
+
+/// The bootstrap list: the first argument, else `KAFKA_BOOTSTRAP_SERVERS`, else `localhost:9092`.
+pub fn bootstrap() -> str needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0 { return args[0].clone() }
+    std.sys.Env.var_non_empty("KAFKA_BOOTSTRAP_SERVERS") ?? "localhost:9092"
+}
+
+/// The schema registry's URL: the second argument, else `SCHEMA_REGISTRY_URL`, else
+/// `http://localhost:8081`.
+pub fn registry_url() -> str needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 1 { return args[1].clone() }
+    std.sys.Env.var_non_empty("SCHEMA_REGISTRY_URL") ?? "http://localhost:8081"
+}
+
+/// A record key or value as text: `""` for none, and invalid UTF-8 replaced.
+pub fn text(bytes: Option<Vec<u8>>) -> str {
+    match bytes {
+        .Some(b) => std.text.from_utf8_lossy(b)
+        .None => ""
+    }
+}
+
+/// Prints `line` to stdout.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") ?? {}
+}

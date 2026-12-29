@@ -1,0 +1,99 @@
+/// Avro values with a schema registry: a `@derive(avro.Avro)` type, a writer that registers its
+/// schema, and decoding that resolves each record against the type. `main` uses a Confluent-compatible
+/// registry over HTTP; the test uses `Registry.Memory`.
+///
+/// ```sh
+/// blood run examples.avro_registry.main -- localhost:9092 http://localhost:8081
+/// ```
+namespace examples.avro_registry
+
+// snippet: types
+@derive(avro.Avro, Copy, Eq)
+pub enum Status {
+    Placed
+    Shipped
+}
+
+@derive(avro.Avro, Eq)
+@avro.Avro(name: "shop.Order")        // the schema's full name; by default the Blood path
+pub struct Order {
+    pub id: i64
+    pub item: str
+    @avro.Avro(name: "status_code")   // a field's name in the schema
+    pub status: Option<Status>        // ["null", ...] with default null
+}
+// end: types
+
+/// The topic, typed: string keys, registry-framed Avro values.
+pub fn orders() -> kafka.Topic<str, kafka.avro.Avro<Order>> {
+    kafka.Topic { name: "shop-orders" }
+}
+
+// snippet: produce
+/// Registers `Order`'s schema under `shop-orders-value` (if it isn't there yet) and writes two orders.
+pub fn produce() needs { kafka.Kafka, kafka.avro.Registry } fails { kafka.ClientError, kafka.SendError, kafka.avro.RegistryError, kafka.format.Error } {
+    let w = kafka.avro.writer(orders())?                      // settles the schema with the registry once
+    let p = kafka.Producer.new(kafka.ProducerConfig {})?
+    let _ = p.send([
+        w.record("o-1", kafka.avro.Avro { value: Order { id: 1, item: "lamp", status: .None } })?,
+        w.record("o-2", kafka.avro.Avro { value: Order { id: 2, item: "desk", status: .Some(.Shipped) } })?,
+    ])?
+}
+// end: produce
+
+// snippet: decode
+/// The orders in `records`, and the records that aren't orders, addressed to a dead-letter topic.
+/// A registry that can't be reached fails instead: that isn't the record's fault.
+pub fn sort_out(records: [kafka.ConsumerRecord]) -> (Vec<Order>, Vec<kafka.ProducerRecord>) needs { kafka.avro.Registry } fails { kafka.avro.RegistryError } {
+    let good: Vec<Order> = []
+    let dead: Vec<kafka.ProducerRecord> = []
+    for r in records {
+        match kafka.avro.decode(orders(), r)? {
+            .Ok(typed) => if typed.value is .Some(o) { good.push(o.value) }
+            .Err(bad) => dead.push(bad.dead_letter("shop-orders.dlt"))
+        }
+    }
+    (good, dead)
+}
+// end: decode
+
+/// Reads `shop-orders` from the start and decodes what is there.
+pub fn read_back() -> Vec<Order> needs { kafka.Kafka, kafka.avro.Registry } fails { kafka.ClientError, kafka.avro.RegistryError } {
+    let c = kafka.Consumer.new(kafka.ConsumerConfig {})
+    c.assign("shop-orders", .None, .Earliest)?
+    let records: Vec<kafka.ConsumerRecord> = []
+    for _ in 0..20 {
+        if records.len() >= 2 { break }
+        for r in c.poll()? { records.push(r.clone()) }
+    }
+    let (good, _) = sort_out(records)?
+    good
+}
+
+/// Produces two orders and reads them back, with the cluster from the first argument (or
+/// `KAFKA_BOOTSTRAP_SERVERS`) and the registry from the second (or `SCHEMA_REGISTRY_URL`).
+pub fn main() fails { kafka.ClientError, kafka.SendError, kafka.avro.RegistryError, kafka.format.Error } {
+    provide { std.sys.Host } {
+        let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
+        let url = examples.registry_url()
+        // snippet: wiring
+        let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }   // HTTPS to public hosts only, by default
+        provide { kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
+            produce()?
+            examples.say("read ${read_back()?.len()} orders")
+        }
+        // end: wiring
+    }
+}
+
+test "avro_registry: orders go through the registry and come back as Orders" {
+    provide { std.sys.Clock.Test, kafka.Network.Memory, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: kafka.memory_bootstrap() }), kafka.avro.Registry.Memory } {
+        kafka.MemoryControl.create_topic("shop-orders", 1)
+        let produced: Option<()> = try produce()
+        assert produced.is_some()
+        assert kafka.avro.Registry.latest("shop-orders-value")?.version == 1
+        let got = read_back()?
+        let want: Vec<Order> = [Order { id: 1, item: "lamp", status: .None }, Order { id: 2, item: "desk", status: .Some(.Shipped) }]
+        assert got == want
+    }
+}

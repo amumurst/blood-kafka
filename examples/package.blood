@@ -1,0 +1,13 @@
+/// `examples`: complete programs that use `kafka` and `kafka.avro` as an application would, through
+/// their public API only. Each file has a `main` that talks to a real cluster and a `test` that runs
+/// the same code against the memory broker, so `blood test` keeps every example compiling and working.
+Package {
+    name: "examples"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Fs, .Net] }
+        Dep { name: "kafka.avro", source: .Path { path: "../kafka_avro" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "avro", source: .Path { path: "../avro" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
