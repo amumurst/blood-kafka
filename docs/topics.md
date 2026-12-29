@@ -16,32 +16,32 @@ pub struct Order {
 <!-- from: examples/typed_topic_dlt.blood#produce -->
 ```blood
 /// Two orders, a tombstone, and one record that isn't JSON (as a broken producer would write it).
-pub fn records() -> Vec<kafka.ProducerRecord> fails { kafka.format.Error } {
+pub fn records() -> Vec<kafka.ProducerRecord> {
     let w = orders().writer()                                     // plain formats: nothing to set up
     [
-        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
-        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
-        w.tombstone("o-3")?,                                      // a key and no value: deletes o-3 when compacted
+        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } }),
+        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } }),
+        w.tombstone("o-3"),                                       // a key and no value: deletes o-3 when compacted
         kafka.ProducerRecord { topic: "orders", key: .Some(std.bytes.of_str("o-4")), value: .Some(std.bytes.of_str("{not json")) },
     ]
 }
 
 /// Writes `records()`.
-pub fn produce() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+pub fn produce() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
     let p = kafka.Producer.new(kafka.ProducerConfig {})?
-    let _ = p.send(records()?)?
+    let _ = p.send(records())?
 }
 ```
 
 A writer only takes a `K` and a `V`, so writing an order to the payments topic is a compile error, and what it builds
 is an ordinary `ProducerRecord` for any producer or transaction. `record`, `unkeyed` (no key: round-robin over the
-partitions) and `tombstone` (a key and no value: deletes the key on a compacted topic) fail only for a value a schema
-format can't write in its schema (a hand-written `avro.Avro` that doesn't fit its own); with plain formats they can't.
+partitions) and `tombstone` (a key and no value: deletes the key on a compacted topic) can't fail. A topic with an Avro
+part gets a `kafka.avro.Writer` from `kafka.avro.writer` instead, whose methods fail only for a value that can't be
+written in its schema (see [Avro](avro.md)).
 
 ## Formats
 
-A type gets a format by implementing `kafka.format.Format` (`encode` and `decode`), and `kafka.format.Wire` (`write`,
-which `kafka.format.write_plain` implements for any `Format`) so writers can write it. Built in, byte-compatible with the
+A type gets a format by implementing `kafka.format.Format` (`encode` and `decode`). Built in, byte-compatible with the
 Java serializers:
 
 | Type | Java serializer | Bytes |

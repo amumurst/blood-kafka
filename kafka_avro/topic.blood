@@ -4,7 +4,7 @@
 ///
 /// A part of a topic is Avro when its type is `Avro<T>`: `kafka.Topic<str, kafka.avro.Avro<Order>>`
 /// has plain string keys and Avro values, `kafka.Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>>`
-/// Avro on both. Writing takes a `kafka.Writer` from `writer`, which exists only once the registry
+/// Avro on both. Writing takes a `kafka.avro.Writer` from `writer`, which exists only once the registry
 /// has the schemas, so a record can't name a schema id the registry doesn't know and an
 /// incompatible schema fails at startup. Decoding looks the writer's schema up by the id in the
 /// record and resolves it against the reader's type, so producers can move to a newer compatible
@@ -40,33 +40,28 @@ pub fn frame_id(bytes: [u8]) -> i32 fails { kafka.format.Error } {
     std.bytes.load_i32_be(bytes, 1)
 }
 
-impl<T: avro.Avro> kafka.format.Wire for Avro<T> {
-    fn write(x: Avro<T>, framing: kafka.format.Framing, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
-        let .Some(id) = framing.schema_id else {
-            fail .Schema { reason: "an Avro part is written by a writer set up with the schema registry (kafka.avro.writer)" }
-        }
-        out.push_byte(0)
-        out.push_u32_be(id.to_u32())
-        try { write_avro(x.value, framing.shape, mut out)? } catch {
-            e => fail .Schema { reason: e.show() }
-        }
-    }
-}
-
-/// `x` in Avro binary: straight from the value with `T`'s own schema, or resolved into `shape`, the
-/// JSON of the registry's latest version, when the writer writes in that.
-priv fn write_avro<T: avro.Avro>(x: T, shape: str, mut out: std.bytes.Bytes) fails { avro.Error } {
-    if shape == "" { return T.write_avro(x, avro.FieldOpts {}, mut out)? }
-    let s = avro.Schema.parse(shape)?
+/// `x` in Avro binary: straight from the value with `T`'s own schema, or resolved into `target`, the
+/// registry's latest version, when the writer writes in that.
+priv fn write_avro<T: avro.Avro>(x: T, target: Option<avro.Schema>, mut out: std.bytes.Bytes) fails { avro.Error } {
+    let .Some(s) = target else { return T.write_avro(x, avro.FieldOpts {}, mut out)? }
     let resolved = avro.read_as(s, T.avro_schema(), avro.encode(x)?)?
     out.push_bytes(avro.write(s, resolved)?)
+}
+
+/// A plain part's bytes, for `Part.write_part` of a plain format: `kafka.avro.write_plain(x, mut out)`.
+pub fn write_plain<T: kafka.format.Format>(x: T, mut out: std.bytes.Bytes) {
+    out.push_bytes(kafka.format.encode(x))
 }
 
 /// A part of a topic that `writer` and `decode` handle: `Avro<T>`, framed with a schema from the
 /// registry, or a plain format (`str`, `i32`, `i64`, `f64`, `Vec<u8>`, `kafka.format.Json<T>`)
 /// beside one, written as it is. A plain format of your own implements it with `framed` false and
-/// its `kafka.format.Format.decode` in `read_part`.
+/// its `kafka.format.Format` in `write_part` (`write_plain`) and `read_part`.
 pub trait Part {
+    /// Appends `x` to `out`: an Avro part framed with `schema`, the one its writer settled with the
+    /// registry; a plain part as it is, with `schema` `.None`. Fails only for a value an Avro part
+    /// can't write in its schema.
+    fn write_part(x: Self, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error };
     /// Whether the part is registry framed Avro.
     fn framed() -> bool;
     /// The part's Avro schema, or `.None` for a plain part.
@@ -77,6 +72,17 @@ pub trait Part {
 }
 
 impl<T: avro.Avro> Part for Avro<T> {
+    fn write_part(x: Avro<T>, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        let .Some(ws) = schema else {
+            fail .Schema { reason: "an Avro part is written by a writer set up with the schema registry (kafka.avro.writer)" }
+        }
+        out.push_byte(0)
+        out.push_u32_be(ws.id.to_u32())
+        try { write_avro(x.value, ws.target, mut out)? } catch {
+            e => fail .Schema { reason: e.show() }
+        }
+    }
+
     fn framed() -> bool { true }
 
     fn part_schema() -> Option<avro.Schema> { .Some(T.avro_schema()) }
@@ -91,6 +97,10 @@ impl<T: avro.Avro> Part for Avro<T> {
 }
 
 impl Part for str {
+    fn write_part(x: str, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -101,6 +111,10 @@ impl Part for str {
 }
 
 impl Part for i32 {
+    fn write_part(x: i32, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -111,6 +125,10 @@ impl Part for i32 {
 }
 
 impl Part for i64 {
+    fn write_part(x: i64, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -121,6 +139,10 @@ impl Part for i64 {
 }
 
 impl Part for f64 {
+    fn write_part(x: f64, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -131,6 +153,10 @@ impl Part for f64 {
 }
 
 impl Part for Vec<u8> {
+    fn write_part(x: Vec<u8>, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -141,6 +167,10 @@ impl Part for Vec<u8> {
 }
 
 impl<T: std.Json> Part for kafka.format.Json<T> {
+    fn write_part(x: kafka.format.Json<T>, schema: Option<WriterSchema>, mut out: std.bytes.Bytes) fails { kafka.format.Error } {
+        write_plain(x, mut out)
+    }
+
     fn framed() -> bool { false }
 
     fn part_schema() -> Option<avro.Schema> { .None }
@@ -166,20 +196,71 @@ pub fn value_subject<K, V: Part>(t: kafka.Topic<K, V>, config: WriterConfig) -> 
 
 /// A writer for `t`, with the schema of each Avro part registered under its subject. Fails with
 /// `RegistryError.Rejected` if a schema isn't compatible with its subject's latest version.
-pub fn writer<K: Part + kafka.format.Wire, V: Part + kafka.format.Wire>(t: kafka.Topic<K, V>) -> kafka.Writer<K, V> needs { Registry } fails { RegistryError } {
+pub fn writer<K: Part, V: Part>(t: kafka.Topic<K, V>) -> Writer<K, V> needs { Registry } fails { RegistryError } {
     writer_with(t, WriterConfig {})?
 }
 
 /// A writer whose schemas are settled with the registry as `config` says: registered, looked up
 /// only, or the subject's latest version, under the subjects its naming gives. See `writer_schema`.
-pub fn writer_with<K: Part + kafka.format.Wire, V: Part + kafka.format.Wire>(t: kafka.Topic<K, V>, config: WriterConfig) -> kafka.Writer<K, V> needs { Registry } fails { RegistryError } {
-    let key = kafka.format.Framing {}
+pub fn writer_with<K: Part, V: Part>(t: kafka.Topic<K, V>, config: WriterConfig) -> Writer<K, V> needs { Registry } fails { RegistryError } {
+    let key: Option<WriterSchema> = .None
     let key_schema = schema_of<K>()
-    if key_schema is .Some(s) { key = writer_schema(key_subject(t, config)?, s, config)?.framing() }
-    let value = kafka.format.Framing {}
+    if key_schema is .Some(s) { key = .Some(writer_schema(key_subject(t, config)?, s, config)?) }
+    let value: Option<WriterSchema> = .None
     let value_schema = schema_of<V>()
-    if value_schema is .Some(s) { value = writer_schema(value_subject(t, config)?, s, config)?.framing() }
-    kafka.Writer.framed(t.name, key, value)
+    if value_schema is .Some(s) { value = .Some(writer_schema(value_subject(t, config)?, s, config)?) }
+    Writer { topic: t.name.clone(), key, value }
+}
+
+/// Writes the records of a `kafka.Topic<K, V>` with an Avro part, each Avro part framed with the
+/// schema its registry settled. Only `writer` and `writer_with` make one, after settling the schemas,
+/// so a record can't carry a schema id the registry didn't give for its type: the schemas are sealed
+/// fields, which no other package can set (`kafka.Topic.writer()` makes the writer of a topic with
+/// plain parts only).
+pub struct Writer<K, V> {
+    pub topic: str
+    priv key: Option<WriterSchema> = .None
+    priv value: Option<WriterSchema> = .None
+}
+
+/// The registry id the writer's keys carry, if they are Avro.
+pub fn Writer.key_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
+    match w.key {
+        .Some(ws) => .Some(ws.id)
+        .None => .None
+    }
+}
+
+/// The registry id the writer's values carry, if they are Avro.
+pub fn Writer.value_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
+    match w.value {
+        .Some(ws) => .Some(ws.id)
+        .None => .None
+    }
+}
+
+priv fn written<T: Part>(x: T, schema: Option<WriterSchema>) -> Vec<u8> fails { kafka.format.Error } {
+    let out = std.bytes.Bytes.new()
+    T.write_part(x, schema, mut out)?
+    out.into_vec()
+}
+
+/// A record with `key` and `value`, partitioned by the key. Fails only for a value an Avro part can't
+/// write in its schema (a hand-written `avro.Avro` that doesn't fit its own, or one the registry's
+/// latest version can't take); derived types can't.
+pub fn Writer.record<K: Part, V: Part>(w: Writer<K, V>, key: K, value: V) -> kafka.ProducerRecord fails { kafka.format.Error } {
+    let k = written(key, w.key)?
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(written(value, w.value)?) }
+}
+
+/// A record without a key, spread round-robin over the partitions.
+pub fn Writer.unkeyed<K, V: Part>(w: Writer<K, V>, value: V) -> kafka.ProducerRecord fails { kafka.format.Error } {
+    kafka.ProducerRecord { topic: w.topic.clone(), value: .Some(written(value, w.value)?) }
+}
+
+/// A record with `key` and no value: on a compacted topic, it deletes the key.
+pub fn Writer.tombstone<K: Part, V>(w: Writer<K, V>, key: K) -> kafka.ProducerRecord fails { kafka.format.Error } {
+    kafka.ProducerRecord { topic: w.topic.clone(), key: .Some(written(key, w.key)?) }
 }
 
 priv fn schema_of<T: Part>() -> Option<avro.Schema> {

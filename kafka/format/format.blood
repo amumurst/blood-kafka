@@ -14,8 +14,8 @@
 /// | `Json<T>` | UTF-8 JSON of a `@derive(std.Json)` type | e.g. Jackson |
 ///
 /// To read or write the same Blood type in another way, wrap it (as `Json<T>` does) and implement
-/// `Format` and `Wire` for the wrapper. Schema registry formats (`kafka.avro.Avro<T>`) implement only
-/// `Wire`: their writers are set up with the registry first, and they decode through it.
+/// `Format` for the wrapper. Schema registry formats (`kafka.avro.Avro<T>`) aren't `Format`s: their
+/// package sets up their writers with the registry first, and decodes through it.
 namespace kafka.format
 
 /// Bytes that aren't a valid encoding of the expected type, or a value a schema format can't write.
@@ -55,35 +55,10 @@ pub fn Error.show(e: Error) -> str {
 }
 
 /// A format whose bytes stand alone: a value is written and read without anything set up first.
-/// Implement it, and `Wire` with `write_plain`, to give a type its own layout on a topic.
+/// Implement it to give a type its own layout on a topic.
 pub trait Format {
     fn encode(x: Self) -> Vec<u8>;
     fn decode(bytes: [u8]) -> Self from {} fails { Error };
-}
-
-/// How a `kafka.Writer` frames one part of its records. Plain formats are written as they are;
-/// schema formats (`kafka.avro.Avro`) after a schema registry header, a zero byte and `schema_id`,
-/// as Confluent's serializers write them. A format package that settles a schema with a registry
-/// makes one; nothing else needs to.
-pub struct Framing {
-    /// The registry id records carry, or `.None` for bytes that stand alone.
-    pub schema_id: Option<i32> = .None
-    /// The schema to write values in when it isn't their type's own, as the format's text (for
-    /// Avro, the schema's JSON). Empty otherwise.
-    pub shape: str = ""
-}
-
-/// How a key or value goes on the wire through a `kafka.Writer`: every `Format`, and schema formats
-/// such as `kafka.avro.Avro` whose writers are set up with a registry first.
-pub trait Wire {
-    /// Appends `x` to `out`, framed as `framing` says. Fails only for a value a schema format
-    /// can't write in its schema.
-    fn write(x: Self, framing: Framing, mut out: std.bytes.Bytes) fails { Error };
-}
-
-/// `Wire.write` for a `Format`, whose bytes stand alone: `impl Wire for Mine { fn write(..) { kafka.format.write_plain(x, mut out) } }`.
-pub fn write_plain<T: Format>(x: T, mut out: std.bytes.Bytes) {
-    out.push_bytes(T.encode(x))
 }
 
 /// `x` in its format: `kafka.format.encode(Json { value: order })`.
@@ -96,12 +71,6 @@ pub fn decode<T: Format>(bytes: [u8]) -> T fails { Error } {
     T.decode(bytes)?
 }
 
-impl Wire for str {
-    fn write(x: str, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
-    }
-}
-
 impl Format for str {
     fn encode(x: str) -> Vec<u8> {
         std.bytes.of_str(x)
@@ -111,12 +80,6 @@ impl Format for str {
         try { std.bytes.to_str(bytes)? } catch {
             std.Malformed { .. } => fail .NotUtf8
         }
-    }
-}
-
-impl Wire for i32 {
-    fn write(x: i32, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
     }
 }
 
@@ -135,12 +98,6 @@ impl Format for i32 {
     }
 }
 
-impl Wire for i64 {
-    fn write(x: i64, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
-    }
-}
-
 impl Format for i64 {
     fn encode(x: i64) -> Vec<u8> {
         let b = std.bytes.Bytes.new()
@@ -153,12 +110,6 @@ impl Format for i64 {
             fail .Width { what: "i64", want: 8, got: bytes.len() }
         }
         std.bytes.load_u64_be(bytes, 0).to_i64()
-    }
-}
-
-impl Wire for f64 {
-    fn write(x: f64, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
     }
 }
 
@@ -177,12 +128,6 @@ impl Format for f64 {
     }
 }
 
-impl Wire for Vec<u8> {
-    fn write(x: Vec<u8>, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
-    }
-}
-
 impl Format for Vec<u8> {
     fn encode(x: Vec<u8>) -> Vec<u8> {
         x.clone()
@@ -197,12 +142,6 @@ impl Format for Vec<u8> {
 @derive(Copy)
 pub struct Json<T> {
     pub value: T
-}
-
-impl<T: std.Json> Wire for Json<T> {
-    fn write(x: Json<T>, framing: Framing, mut out: std.bytes.Bytes) fails { Error } {
-        write_plain(x, mut out)
-    }
 }
 
 impl<T: std.Json> Format for Json<T> {

@@ -5,7 +5,7 @@
 /// `Topic<str, kafka.avro.Avro<Order>>` or `Topic<kafka.avro.Avro<InvoiceKey>, kafka.avro.Avro<Invoice>>`.
 ///
 /// Records are written through a writer, which is set up once: `topic.writer()` for plain formats,
-/// `kafka.avro.writer(topic)?` when a part is Avro, which settles its schemas with the registry, so an
+/// `kafka.avro.writer(topic)?` (a `kafka.avro.Writer`) when a part is Avro, which settles its schemas with the registry, so an
 /// incompatible schema fails at startup. The records it builds are ordinary `ProducerRecord`s, so
 /// they go through any producer or a transaction.
 ///
@@ -60,58 +60,31 @@ pub fn Undecodable.show(u: Undecodable) -> str {
     "${u.record.topic}-${u.record.partition}@${u.record.offset}: ${u.part.name()}: ${u.error.show()}"
 }
 
-/// Writes the records of a `Topic<K, V>`, each part in its format. Plain formats need nothing set
-/// up, so `Topic.writer` makes one; a schema format's part is set up with its registry, and its
-/// package makes the writer (`kafka.avro.writer`).
+/// Writes the records of a `Topic<K, V>` whose keys and values stand alone (`str`, numbers, bytes,
+/// `Json<T>`): `topic.writer()`. A topic with a schema registry part gets its writer from that
+/// format's package (`kafka.avro.writer`), which settles the schemas first.
 pub struct Writer<K, V> {
     pub topic: str
-    priv key: kafka.format.Framing = kafka.format.Framing {}
-    priv value: kafka.format.Framing = kafka.format.Framing {}
 }
 
 /// A writer for a topic whose keys and values stand alone (`str`, numbers, bytes, `Json<T>`).
-pub fn Topic.writer<K: kafka.format.Format + kafka.format.Wire, V: kafka.format.Format + kafka.format.Wire>(t: Topic<K, V>) -> Writer<K, V> {
+pub fn Topic.writer<K: kafka.format.Format, V: kafka.format.Format>(t: Topic<K, V>) -> Writer<K, V> {
     Writer { topic: t.name.clone() }
 }
 
-/// A writer that frames keys and values as `key` and `value` say. For a format package that has
-/// settled the schemas with its registry (see `kafka.avro.writer`), not for applications.
-pub fn Writer.framed<K: kafka.format.Wire, V: kafka.format.Wire>(topic: str, move key: kafka.format.Framing, move value: kafka.format.Framing) -> Writer<K, V> {
-    Writer { topic: topic.clone(), key, value }
-}
-
-/// The registry id the writer's keys carry, if they are framed with one.
-pub fn Writer.key_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
-    w.key.schema_id
-}
-
-/// The registry id the writer's values carry, if they are framed with one.
-pub fn Writer.value_schema_id<K, V>(w: Writer<K, V>) -> Option<i32> {
-    w.value.schema_id
-}
-
-priv fn written<T: kafka.format.Wire>(x: T, framing: kafka.format.Framing) -> Vec<u8> fails { kafka.format.Error } {
-    let out = std.bytes.Bytes.new()
-    T.write(x, framing, mut out)?
-    out.into_vec()
-}
-
-/// A record with `key` and `value`, partitioned by the key. Fails only for a value a schema format
-/// can't write in its schema (a hand-written `avro.Avro` that doesn't fit its own); plain formats
-/// and derived types can't.
-pub fn Writer.record<K: kafka.format.Wire, V: kafka.format.Wire>(w: Writer<K, V>, key: K, value: V) -> ProducerRecord fails { kafka.format.Error } {
-    let k = written(key, w.key)?
-    ProducerRecord { topic: w.topic.clone(), key: .Some(k), value: .Some(written(value, w.value)?) }
+/// A record with `key` and `value`, partitioned by the key.
+pub fn Writer.record<K: kafka.format.Format, V: kafka.format.Format>(w: Writer<K, V>, key: K, value: V) -> ProducerRecord {
+    ProducerRecord { topic: w.topic.clone(), key: .Some(K.encode(key)), value: .Some(V.encode(value)) }
 }
 
 /// A record without a key, spread round-robin over the partitions.
-pub fn Writer.unkeyed<K, V: kafka.format.Wire>(w: Writer<K, V>, value: V) -> ProducerRecord fails { kafka.format.Error } {
-    ProducerRecord { topic: w.topic.clone(), value: .Some(written(value, w.value)?) }
+pub fn Writer.unkeyed<K, V: kafka.format.Format>(w: Writer<K, V>, value: V) -> ProducerRecord {
+    ProducerRecord { topic: w.topic.clone(), value: .Some(V.encode(value)) }
 }
 
 /// A record with `key` and no value: on a compacted topic, it deletes the key.
-pub fn Writer.tombstone<K: kafka.format.Wire, V>(w: Writer<K, V>, key: K) -> ProducerRecord fails { kafka.format.Error } {
-    ProducerRecord { topic: w.topic.clone(), key: .Some(written(key, w.key)?) }
+pub fn Writer.tombstone<K: kafka.format.Format, V>(w: Writer<K, V>, key: K) -> ProducerRecord {
+    ProducerRecord { topic: w.topic.clone(), key: .Some(K.encode(key)) }
 }
 
 /// `r` with its key and value decoded, or why they couldn't be. `r` must be a record of this topic;

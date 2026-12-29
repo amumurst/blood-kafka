@@ -227,6 +227,7 @@ line) with the Java client.
 | `methods/` | call methods `kafka` keeps private | `dot_call` |
 | `linear/` | drop a lease, progress, a group consumer or a transactional producer | `linear_not_consumed` |
 | `views/` | change a group consumer while a lease borrows it | `live_view` |
+| `forged/` | build a `kafka.avro.Writer` or `WriterSchema` by hand, instead of having the registry settle the schema | `privacy_violation` |
 
 A case names its function in the refusal, or (for name lookup, which runs before functions are known) the line
 after its `pub fn`, so each case keeps its offending statement there. A guarantee the docs claim as a compile error

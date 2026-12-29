@@ -548,12 +548,12 @@ test "broker: a compacted topic: gaps where records were removed, tombstones kep
             // Separate batches, so compaction empties some of them and thins out another. The first is an
             // idempotent producer's only batch: the cleaner keeps it, empty, for the producer's sequence state.
             let idempotent = Producer.new(ProducerConfig {})?
-            let _ = idempotent.send([w.record("k1", "a")?])?
-            let _ = send_plain([w.record("k2", "b")?])?
-            let _ = send_plain([w.record("k1", "c")?, w.record("k2", "x")?, w.tombstone("k2")?, w.record("k3", "d")?])?
+            let _ = idempotent.send([w.record("k1", "a")])?
+            let _ = send_plain([w.record("k2", "b")])?
+            let _ = send_plain([w.record("k1", "c"), w.record("k2", "x"), w.tombstone("k2"), w.record("k3", "d")])?
             // Only closed segments are compacted: a later record rolls the segment (segment.ms is 100).
             std.sys.Clock.sleep(std.time.millis(300))
-            let _ = send_plain([w.record("roll", "r")?])?
+            let _ = send_plain([w.record("roll", "r")])?
 
             // The cleaner runs every 15 s by default.
             let deadline = deadline_in(90)

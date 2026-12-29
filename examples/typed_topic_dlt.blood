@@ -21,20 +21,20 @@ pub fn orders() -> kafka.Topic<str, kafka.format.Json<Order>> {
 
 // snippet: produce
 /// Two orders, a tombstone, and one record that isn't JSON (as a broken producer would write it).
-pub fn records() -> Vec<kafka.ProducerRecord> fails { kafka.format.Error } {
+pub fn records() -> Vec<kafka.ProducerRecord> {
     let w = orders().writer()                                     // plain formats: nothing to set up
     [
-        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } })?,
-        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } })?,
-        w.tombstone("o-3")?,                                      // a key and no value: deletes o-3 when compacted
+        w.record("o-1", kafka.format.Json { value: Order { id: 1, item: "lamp" } }),
+        w.unkeyed(kafka.format.Json { value: Order { id: 2, item: "desk" } }),
+        w.tombstone("o-3"),                                       // a key and no value: deletes o-3 when compacted
         kafka.ProducerRecord { topic: "orders", key: .Some(std.bytes.of_str("o-4")), value: .Some(std.bytes.of_str("{not json")) },
     ]
 }
 
 /// Writes `records()`.
-pub fn produce() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+pub fn produce() needs { kafka.Kafka } fails { kafka.ClientError, kafka.SendError } {
     let p = kafka.Producer.new(kafka.ProducerConfig {})?
-    let _ = p.send(records()?)?
+    let _ = p.send(records())?
 }
 // end: produce
 
@@ -81,7 +81,7 @@ pub fn consume(want: u64) -> Vec<Order> needs { kafka.Kafka } fails { kafka.Clie
 // end: consume
 
 /// Writes the example's records to `orders`, then consumes them, parking the bad one in `orders.dlt`.
-pub fn main() fails { kafka.ClientError, kafka.SendError, kafka.format.Error } {
+pub fn main() fails { kafka.ClientError, kafka.SendError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
         provide { kafka.Network.Live, kafka.Kafka.Live(config) } {

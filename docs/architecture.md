@@ -155,7 +155,7 @@ On older brokers, some features are missing:
 straight into the type (`Avro.read_avro`) when the writer's schema is the type's own: the same types, names, fields and
 symbols in the same order (`avro.same_shape`; defaults and aliases don't count). Only data written with another schema
 goes through `avro.Value` and resolution. A derived type's schema is built once, while compiling, into a constant
-`<T>_AVRO_SCHEMA`, so `T.avro_schema()` costs nothing. A `kafka.Writer` writes an `Avro<T>` part straight into the
+`<T>_AVRO_SCHEMA`, so `T.avro_schema()` costs nothing. A `kafka.avro.Writer` writes an `Avro<T>` part straight into the
 record's buffer after the registry frame, and `kafka.avro.decode` reads it directly whenever the schema behind the
 record's id is the reader's own.
 

@@ -7,6 +7,7 @@
 #   methods/  calls methods `kafka` keeps private                -> dot_call
 #   linear/   drops a lease, progress, consumer or producer     -> linear_not_consumed
 #   views/    changes a group consumer while a lease is out     -> live_view
+#   forged/   builds a kafka.avro writer or schema by hand       -> privacy_violation
 # A refusal names its function, or (for name lookup, which runs before functions are known) the line
 # after the case's `pub fn`, so each case keeps its offending statement there.
 # Blood path dependencies must be workspace members, and these can't sit in the real workspace without
@@ -15,16 +16,28 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here="$root/tools/compile-fail"
 fail=0
+# run_case FOLDER CODE [MEMBER...]: the extra members are what a case needs besides `kafka` (`kafka.avro`
+# and the packages it depends on).
 run_case() {
     name=$1
     code=$2
+    shift 2
     work=$(mktemp -d)
+    members='"kafka"'
+    grants='Grant { via: ["tls.io", "tls"], caps: [.Fs] }'
     cp -R "$root/kafka" "$work/kafka"
+    for dir in "$@"; do
+        cp -R "$root/$dir" "$work/$dir"
+        members="$members, \"$dir\""
+        if [ "$dir" = kafka_avro ]; then
+            grants="$grants, Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }"
+        fi
+    done
     cp -R "$here/$name" "$work/$name"
     cat > "$work/workspace.blood" <<WS
 Workspace {
-    members: ["kafka", "$name"]
-    grants: [Grant { via: ["tls.io", "tls"], caps: [.Fs] }]
+    members: [$members, "$name"]
+    grants: [$grants]
 }
 WS
     (cd "$work" && blood pkg lock >/dev/null)
@@ -55,4 +68,5 @@ run_case hidden unbound_name || fail=1
 run_case methods dot_call || fail=1
 run_case linear linear_not_consumed || fail=1
 run_case views live_view || fail=1
+run_case forged privacy_violation avro kafka_avro || fail=1
 exit $fail

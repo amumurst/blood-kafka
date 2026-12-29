@@ -33,12 +33,12 @@ pub struct OrderV3 {
 }
 
 /// The registry id of the writer's values, or -1 if they aren't framed.
-priv fn vid<K, V>(w: kafka.Writer<K, V>) -> i32 {
+priv fn vid<K, V>(w: Writer<K, V>) -> i32 {
     w.value_schema_id() ?? -1
 }
 
 /// The registry id of the writer's keys, or -1 if they aren't framed.
-priv fn kid<K, V>(w: kafka.Writer<K, V>) -> i32 {
+priv fn kid<K, V>(w: Writer<K, V>) -> i32 {
     w.key_schema_id() ?? -1
 }
 

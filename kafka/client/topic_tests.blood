@@ -25,7 +25,7 @@ fn header_text(headers: [kafka.records.Header], key: str) -> str {
 
 test "a typed topic writes K and V and reads them back" {
     let orders: Topic<i64, kafka.format.Json<Order>> = Topic { name: "orders" }
-    let r = orders.writer().record(7, kafka.format.Json { value: Order { id: 7, item: "lamp" } })?
+    let r = orders.writer().record(7, kafka.format.Json { value: Order { id: 7, item: "lamp" } })
     assert r.topic == "orders"
     let back = orders.decode(received(r, 3))
     let ok = back is .Ok(t) && t.offset == 3 && t.key == .Some(7) && t.value is .Some(v) && v.value.item == "lamp"
@@ -35,10 +35,9 @@ test "a typed topic writes K and V and reads them back" {
 test "a tombstone has a key and no value, an unkeyed record the reverse" {
     let names: Topic<str, str> = Topic { name: "names" }
     let w = names.writer()
-    assert w.key_schema_id() == .None && w.value_schema_id() == .None
-    let gone = names.decode(received(w.tombstone("k")?, 0))
+    let gone = names.decode(received(w.tombstone("k"), 0))
     assert gone is .Ok(t) && t.key == .Some("k") && t.value.is_none()
-    let loose = names.decode(received(w.unkeyed("v")?, 1))
+    let loose = names.decode(received(w.unkeyed("v"), 1))
     assert loose is .Ok(t) && t.key.is_none() && t.value == .Some("v")
 }
 

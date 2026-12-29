@@ -65,16 +65,17 @@ provide { kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.Cli
 }
 ```
 
-It's the same `kafka.Topic`, `kafka.Writer`, `TypedRecord` and `Undecodable` as with plain formats (see
-[Typed topics](topics.md)). Only setting up the writer and decoding are spelled `kafka.avro.writer(topic)` and
-`kafka.avro.decode(topic, record)`, because they need the `Registry` service and a plain topic's `writer()` and
-`decode` don't (see "Why two spellings" below).
+It's the same `kafka.Topic`, `TypedRecord` and `Undecodable` as with plain formats (see [Typed topics](topics.md)).
+Setting up the writer and decoding are spelled `kafka.avro.writer(topic)` and `kafka.avro.decode(topic, record)`,
+because they need the `Registry` service and a plain topic's `writer()` and `decode` don't (see "Why two spellings"
+below). The writer is a `kafka.avro.Writer`, with the same `record`, `unkeyed` and `tombstone` as a `kafka.Writer`.
 
 What the types and services enforce:
 - **Producing:** an Avro part needs a writer from `kafka.avro.writer`, which settles each Avro part's schema with the
   registry: register it, look it up, or take the subject's latest version (see below). `Topic.writer()` doesn't take a
   topic with an Avro part (`Avro<T>` isn't a `kafka.format.Format`), so no record can carry a schema id the registry
-  doesn't know. A schema the registry rejects as incompatible fails at `kafka.avro.writer`, at startup, not in the
+  doesn't know. The schemas a `kafka.avro.Writer` holds are sealed fields, so no other package can build
+  one or change them (`tools/compile-fail/forged/`). A schema the registry rejects as incompatible fails at `kafka.avro.writer`, at startup, not in the
   middle of producing.
 - **Consuming:** decoding looks up the writer's schema by the id in the record (cached) and resolves it against your
   type. Data written with an older or newer compatible version still reads: fields are matched by name or alias,
@@ -323,7 +324,7 @@ registry has a schema with id 0). Avro keys widen like values, so `kafka.Topic<k
 keys too. `kafka_avro/permutations_tests.blood` covers each row.
 
 A plain format of your own beside an Avro part implements `kafka.avro.Part` too (`framed` false, `part_schema`
-`.None`, and its `decode` in `read_part`); the built-in plain formats already do.
+`.None`, `kafka.avro.write_plain` in `write_part`, and its `decode` in `read_part`); the built-in plain formats already do.
 
 ## Why two spellings
 
@@ -332,8 +333,15 @@ effect polymorphism or associated types. So a format can't carry the registry in
 as zio-kafka's `Serde[R, A]` or fs2-kafka's effectful `Serializer[F, A]` do. What needs the registry is a function that
 says so: `kafka.avro.writer` and `kafka.avro.decode` take any `kafka.Topic` whose parts are `kafka.avro.Part`s and
 declare `needs { Registry }`; `Topic.writer()` and `Topic.decode` take plain formats and need nothing. Everything after
-setting up the writer is shared: the `Writer` frames each part as its registry settled it (`kafka.format.Framing`),
-and the pure `kafka.format.Wire` trait writes it.
+setting up the writer is shared.
+
+The Avro writer is a type of its own, `kafka.avro.Writer`, rather than a `kafka.Writer` with framing inside, so that it
+can't be forged. A `priv` field stops other packages from building a struct or writing the field, and nothing else
+limits a function to one package: had `kafka` offered a way to build a framed `kafka.Writer`, any package could have
+called it with a schema id of its choosing. `kafka.avro.Writer` holds each Avro part's `WriterSchema` in `priv`
+fields, and a `WriterSchema` has a `priv` field itself, so only `kafka.avro` builds either, after the registry
+settled the schema. Each part writes itself through `Part.write_part`: an Avro part frames itself with the
+`WriterSchema`, a plain part writes its bytes (`kafka.avro.write_plain`).
 
 ## `avro` on its own
 

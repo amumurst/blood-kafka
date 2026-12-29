@@ -57,14 +57,3 @@ test "JSON round-trips a derived type and says where bad input breaks" {
     assert reason.starts_with("JSON: expected")
     assert e is .Err(Error.Json { .. })
 }
-
-test "a plain format writes through a writer as it encodes, whatever the framing" {
-    assert wrote("a", Framing {})? == encode<str>("a")
-    assert wrote<i32>(7, Framing { schema_id: .Some(3) })? == encode<i32>(7)
-}
-
-fn wrote<T: Wire>(x: T, framing: Framing) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.new()
-    T.write(x, framing, mut out)?
-    out.into_vec()
-}

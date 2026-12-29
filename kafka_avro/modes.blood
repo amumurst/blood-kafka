@@ -68,12 +68,3 @@ priv fn latest_writer(subject: str, schema: avro.Schema) -> WriterSchema needs {
     WriterSchema { id: latest.id, target: .Some(latest.schema.clone()) }
 }
 
-/// How a writer frames its records with this schema: its id, and the latest version's JSON when
-/// values are written in that shape.
-pub fn WriterSchema.framing(ws: WriterSchema) -> kafka.format.Framing {
-    let shape = match ws.target {
-        .Some(s) => s.json()
-        .None => ""
-    }
-    kafka.format.Framing { schema_id: .Some(ws.id), shape }
-}

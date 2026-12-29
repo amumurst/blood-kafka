@@ -1,0 +1,13 @@
+/// Code that must not compile: each function makes up a writer's schema instead of having
+/// `kafka.avro.writer` settle it with the registry, so a record could carry a schema id the registry
+/// never gave for its type. `tools/compile-fail/check.sh` expects `blood check` to refuse every one.
+namespace forged
+
+/// A writer whose values claim schema 7, whatever schema 7 is.
+pub fn forge_avro_writer() {
+    let _: kafka.avro.Writer<str, kafka.avro.Avro<i64>> = kafka.avro.Writer { topic: "t" }
+}
+
+pub fn forge_writer_schema() {
+    let _ = kafka.avro.WriterSchema { id: 7 }
+}
