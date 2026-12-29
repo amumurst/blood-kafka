@@ -105,6 +105,8 @@ TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
   cooperative sticky assignors, eager or cooperative rebalancing, subscription by topic pattern, static membership)
   that commits only processed records and works in the same group as Java consumers. `read_committed`, offsets by
   time, and rack-aware fetching from a follower (KIP-392).
+- Requests to several brokers overlap without threads (sends, fetches, offset lookups), and an idempotent producer keeps
+  up to five batches per partition in flight.
 - Transactions: consume-transform-produce exactly once with `transaction_with`, or the owned `open` API, where a
   fenced producer is gone.
 - Typed topics, `Topic<K, V>`, with string, number, byte and JSON formats laid out like the Java serializers; records

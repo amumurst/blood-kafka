@@ -232,8 +232,13 @@ pub layer Kafka.Observed: Kafka needs { Kafka, Events } {
         flush_events()
         r?
     }
-    fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError } {
-        let r = try Kafka.exchange(target, sent, frame)
+    fn dispatch(target: Target, sent: Sent, frame: [u8]) fails { ClientError } {
+        let r = try Kafka.dispatch(target, sent, frame)
+        flush_events()
+        r?
+    }
+    fn collect(target: Target, sent: Sent) -> Vec<u8> fails { ClientError } {
+        let r = try Kafka.collect(target, sent)
         flush_events()
         r?
     }

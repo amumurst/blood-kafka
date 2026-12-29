@@ -158,7 +158,10 @@ test "memory: when a partition's batch is refused, the batches behind it come ba
             }
             assert e.written[3].is_some() && e.written[4].is_none()
             assert e.unsent.len() == 8 && e.in_doubt.is_empty()
-            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 2
+            // The first batch went alone, the other two at once (an idempotent producer keeps up to five
+            // batches of a partition in flight once the broker knows it); the broker refused the third for
+            // the gap the second left, so it isn't in doubt.
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 3
             // Refused, so not written: the sequence goes back to the refused batch's, not the last one's.
             let again = p.send(e.unsent)?
             assert consecutive(again, 4)

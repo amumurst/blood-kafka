@@ -244,6 +244,12 @@ priv struct Attempts {
     retry: Vec<PartitionBatch> = []
     /// Halves of batches the broker refused as too large, to send at once.
     resplit: Vec<PartitionBatch> = []
+    /// Batches refused only because an earlier batch of their partition in the same round wasn't
+    /// written: to send again behind it, at once.
+    held: Vec<PartitionBatch> = []
+    /// The partitions of this round with a batch that wasn't written: `true` if given up on, `false` if
+    /// it goes out again. Their later batches in flight follow it.
+    stopped: Map<TopicPartition, bool> = Map.new()
     /// Given up on: refused by the broker, or out of time.
     refused: Vec<PartitionBatch> = []
     /// The first error no retry can fix.
@@ -266,6 +272,7 @@ priv fn Attempts.give_up(mut a: Attempts, move e: ClientError) {
 
 /// Gives up on `b` for good after `e`.
 priv fn Attempts.refuse(mut a: Attempts, move b: PartitionBatch, move e: ClientError) {
+    a.stopped.insert(topic_partition(b.topic, b.partition), true)
     a.refused.push(b)
     if a.fatal.is_none() {
         a.fatal = .Some(e)
@@ -274,6 +281,10 @@ priv fn Attempts.refuse(mut a: Attempts, move b: PartitionBatch, move e: ClientE
 
 /// Sends `b` again after `e`.
 priv fn Attempts.again(mut a: Attempts, move b: PartitionBatch, move e: ClientError) {
+    let key = topic_partition(b.topic, b.partition)
+    if !(a.stopped.get(key) ?? false) {
+        a.stopped.insert(key, false)
+    }
     a.retry.push(b)
     a.last = .Some(e)
 }
@@ -329,7 +340,8 @@ priv fn produce_as(config: ProduceConfig, records: [ProducerRecord], identity: O
         if !waiting.is_empty() {
             place(config, records, timestamps, mut waiting, mut batches, mut a, identity, mut sequences)
         }
-        let (front, behind) = first_per_partition(std.mem.take(mut batches))
+        let (front, behind) = front_per_partition(std.mem.take(mut batches), identity.is_some())
+        a.stopped = Map.new()
         let nodes: Vec<kafka.protocol.NodeId> = []
         for b in front {
             let led = try partition_leader(b.topic, b.partition)
@@ -344,20 +356,31 @@ priv fn produce_as(config: ProduceConfig, records: [ProducerRecord], identity: O
             }
         }
         let refused_before = a.refused.len()
+        let plan: Vec<PlannedRequest> = []
         for node in nodes {
-            produce_to(node, config, identity, transactional_id, records, timestamps, front, mut out, mut a)
+            plan_requests(node, config, identity, transactional_id, records, timestamps, front, mut plan, mut a)
         }
+        send_planned(config, transactional_id, timestamps, front, plan, mut out, mut a)
         let retried = std.mem.take(mut a.retry)
         let must_wait = !retried.is_empty()
-        batches = retried
-        for b in move std.mem.take(mut a.resplit) {
-            batches.push(b)
-        }
         // A partition whose batch was given up on gives up the batches behind it too: they would leave a
         // gap in its records (and in an idempotent producer's sequences).
         let given_up: Vec<TopicPartition> = []
         for i in refused_before..a.refused.len() {
             given_up.push(topic_partition(a.refused[i].topic, a.refused[i].partition))
+        }
+        for b in move retried {
+            if given_up.contains(topic_partition(b.topic, b.partition)) {
+                a.refused.push(b)
+            } else {
+                batches.push(b)
+            }
+        }
+        for b in move std.mem.take(mut a.resplit) {
+            batches.push(b)
+        }
+        for b in move std.mem.take(mut a.held) {
+            batches.push(b)
         }
         for b in move behind {
             if given_up.contains(topic_partition(b.topic, b.partition)) {
@@ -366,6 +389,8 @@ priv fn produce_as(config: ProduceConfig, records: [ProducerRecord], identity: O
                 batches.push(b)
             }
         }
+        // Each partition's batches in the order of their records, which is the order of their sequences.
+        batches.sort_by { x, y => x.indices[0].cmp(y.indices[0]) }
         let now = Kafka.now()
         if now >= deadline {
             for b in move std.mem.take(mut batches) {
@@ -406,17 +431,34 @@ priv fn produce_as(config: ProduceConfig, records: [ProducerRecord], identity: O
     out
 }
 
-/// The first batch of each partition, in order, and the batches behind them.
-priv fn first_per_partition(move batches: Vec<PartitionBatch>) -> (Vec<PartitionBatch>, Vec<PartitionBatch>) {
+/// How many batches of one partition an idempotent producer has in flight at once, Java's
+/// `max.in.flight.requests.per.connection` limit for idempotence: a broker remembers a producer's last
+/// five batches per partition, so a retry of any of them is recognised.
+priv const MAX_IN_FLIGHT: u64 = 5
+
+/// The batches of each partition that go out in this round, in order, and the batches behind them.
+/// Without idempotence that is one batch per partition, so a retry can't overtake the batch after it.
+/// An idempotent producer sends up to `MAX_IN_FLIGHT` once the broker knows its sequence for the
+/// partition (an earlier batch of this epoch was written there, so the first one waiting has a
+/// sequence above 0): the broker then refuses a batch that would leave a gap instead of writing it out
+/// of order. A broker that doesn't know the producer takes any sequence (Kafka 2.5 and newer), so
+/// until then a partition's batches go one at a time.
+priv fn front_per_partition(move batches: Vec<PartitionBatch>, idempotent: bool) -> (Vec<PartitionBatch>, Vec<PartitionBatch>) {
     let front: Vec<PartitionBatch> = []
     let behind: Vec<PartitionBatch> = []
-    let seen: Set<TopicPartition> = Set.new()
+    let taken: Map<TopicPartition, u64> = Map.new()
+    let limits: Map<TopicPartition, u64> = Map.new()
     for b in move batches {
         let key = topic_partition(b.topic, b.partition)
-        if seen.contains(key) {
+        if !limits.contains(key) {
+            let known = idempotent && (b.base_sequence ?? 0) > 0
+            limits.insert(key.clone(), if known { MAX_IN_FLIGHT } else { 1 })
+        }
+        let n = taken.get(key) ?? 0
+        if n >= (limits.get(key) ?? 1) {
             behind.push(b)
         } else {
-            seen.insert(key)
+            taken.insert(key, n + 1)
             front.push(b)
         }
     }
@@ -641,10 +683,20 @@ priv fn resequence_after(code: kafka.protocol.ErrorCode) -> Resequence {
     .Keep
 }
 
-/// Sends every batch led by `node`, in Produce requests of at most `max_request_size` bytes of batches
-/// (a batch bigger than that goes alone), and sorts each batch into written, to retry, or refused. A
-/// request that may have reached the broker without an answer leaves its batches in doubt.
-priv fn produce_to(
+/// One Produce request of a round: the batches at positions `mine` of the round's batches, encoded
+/// as `parts`, for their leader `node`.
+priv struct PlannedRequest {
+    node: kafka.protocol.NodeId
+    mine: Vec<u64>
+    parts: Vec<kafka.protocol.PartitionProduceData>
+    size: u64 = 0
+}
+
+/// Plans the Produce requests for the batches led by `node`: at most `max_request_size` bytes of
+/// batches per request (a batch bigger than that goes alone), and at most one batch per partition, a
+/// partition's later batches in later requests, so that the broker, which answers a connection's
+/// requests in order, writes them in order.
+priv fn plan_requests(
     node: kafka.protocol.NodeId,
     config: ProduceConfig,
     identity: Option<ProducerIdentity>,
@@ -652,12 +704,12 @@ priv fn produce_to(
     records: [ProducerRecord],
     timestamps: [i64],
     batches: [PartitionBatch],
-    mut out: Produced,
+    mut plan: Vec<PlannedRequest>,
     mut a: Attempts,
 ) needs { Kafka } {
-    let mine: Vec<u64> = []
-    let parts: Vec<kafka.protocol.PartitionProduceData> = []
-    let size: u64 = 0
+    let first = plan.len()
+    // The request after the one holding each partition's previous batch.
+    let after: Map<TopicPartition, u64> = Map.new()
     for bi in 0..batches.len() {
         let b = batches[bi]
         if Kafka.leader_of(b.topic, b.partition) != .Some(node) {
@@ -676,51 +728,64 @@ priv fn produce_to(
                 continue
             }
         }
-        if !mine.is_empty() && size + bytes.len() > config.max_request_size {
-            produce_request(node, config, transactional_id, timestamps, batches, std.mem.take(mut mine), std.mem.take(mut parts), mut out, mut a)
-            size = 0
+        let key = topic_partition(b.topic, b.partition)
+        let j = after.get(key) ?? first
+        while j < plan.len() && !plan[j].mine.is_empty() && plan[j].size + bytes.len() > config.max_request_size {
+            j += 1
         }
-        size += bytes.len()
-        mine.push(bi)
-        parts.push(kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes })
-    }
-    if !mine.is_empty() {
-        produce_request(node, config, transactional_id, timestamps, batches, mine, parts, mut out, mut a)
+        if j == plan.len() {
+            plan.push(PlannedRequest { node, mine: [], parts: [] })
+        }
+        plan[j].size += bytes.len()
+        plan[j].mine.push(bi)
+        plan[j].parts.push(kafka.protocol.PartitionProduceData { partition: b.partition, records: bytes })
+        after.insert(key, j + 1)
     }
 }
 
-/// Sends the batches at positions `mine` of `batches`, encoded as `parts`, to `node` in one Produce
-/// request, and sorts each into written, to retry, or refused.
-priv fn produce_request(
-    node: kafka.protocol.NodeId,
-    config: ProduceConfig,
-    transactional_id: Option<str>,
-    timestamps: [i64],
-    batches: [PartitionBatch],
-    move mine: Vec<u64>,
-    move parts: Vec<kafka.protocol.PartitionProduceData>,
-    mut out: Produced,
-    mut a: Attempts,
-) needs { Kafka } {
-    let names = [batches[bi].topic.clone() for bi in mine]
-    let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.TopicProduceData { topic, partitions } }
-    let req = kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: acks_code(config.acks), timeout_ms: wire_ms(config.ack_timeout), topics }
+/// Sends every planned request, all before reading any response so that the leaders write at the same
+/// time, and sorts each batch into written, to retry, or refused. A request that may have reached the
+/// broker without an answer leaves its batches in doubt.
+priv fn send_planned(config: ProduceConfig, transactional_id: Option<str>, timestamps: [i64], batches: [PartitionBatch], move plan: Vec<PlannedRequest>, mut out: Produced, mut a: Attempts) needs { Kafka } {
+    let nodes: Vec<kafka.protocol.NodeId> = []
+    let requests: Vec<kafka.protocol.ProduceRequest> = []
+    let owned: Vec<Vec<u64>> = []
+    for r in move plan {
+        let PlannedRequest { node, mine, parts, .. } = r
+        let names = [batches[bi].topic.clone() for bi in mine]
+        let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.TopicProduceData { topic, partitions } }
+        nodes.push(node)
+        requests.push(kafka.protocol.ProduceRequest { transactional_id: transactional_id.clone(), acks: acks_code(config.acks), timeout_ms: wire_ms(config.ack_timeout), topics })
+        owned.push(mine)
+    }
     if config.acks == .FireAndForget {
-        let sent = try send_only(node) { h => kafka.protocol.encode_produce_request(h, req) }
-        match move sent {
-            .Ok(_) => {
-                for bi in mine {
-                    let b = batches[bi]
-                    for i in b.indices {
-                        out.written(i, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[i] })
+        for i in 0..nodes.len() {
+            let sent = try send_only(nodes[i]) { h => kafka.protocol.encode_produce_request(h, requests[i]) }
+            match move sent {
+                .Ok(_) => {
+                    for bi in owned[i] {
+                        let b = batches[bi]
+                        for r in b.indices {
+                            out.written(r, RecordMetadata { partition: b.partition, offset: -1, timestamp: timestamps[r] })
+                        }
                     }
                 }
+                .Err(e) => request_failed(batches, owned[i], e, mut a)
             }
-            .Err(e) => request_failed(batches, mine, e, mut a)
         }
         return
     }
-    let called = try call(node, default_options()) { h => kafka.protocol.encode_produce_request(h, req) }
+    let replies = call_each(nodes, default_options()) { i, h => kafka.protocol.encode_produce_request(h, requests[i]) }
+    let i: u64 = 0
+    for called in move replies {
+        take_produce_reply(called, timestamps, batches, owned[i], mut out, mut a)
+        i += 1
+    }
+}
+
+/// Sorts the batches at positions `mine` of `batches`, sent in one Produce request, into written, to
+/// retry, or refused, by the request's reply.
+priv fn take_produce_reply(move called: Result<Reply<kafka.protocol.ProduceApi>, ClientError>, timestamps: [i64], batches: [PartitionBatch], mine: [u64], mut out: Produced, mut a: Attempts) {
     let reply = match move called {
         .Ok(r) => r
         .Err(e) => {
@@ -758,11 +823,23 @@ priv fn produce_request(
         }
         if p.error is .Some(error) {
             let failure = ClientError.Broker { context: "produce to ${b.topic}-${b.partition}", error, message: p.error_message.clone() }
+            let key = topic_partition(b.topic, b.partition)
+            if a.stopped.lookup(key) is .Some(gave_up) {
+                // Sent behind a batch of its partition that wasn't written, so the broker refused it for
+                // the gap (OUT_OF_ORDER_SEQUENCE_NUMBER): it goes where that batch goes, and isn't in doubt.
+                if gave_up {
+                    a.refuse(b, failure)
+                } else {
+                    a.held.push(b)
+                }
+                continue
+            }
             if error is .MessageTooLarge | .RecordListTooLarge && b.indices.len() > 1 {
                 // Too big for this broker: send it again in halves, as Java's Sender splits it.
                 let (first, second) = halves(b)
                 a.resplit.push(first)
                 a.resplit.push(second)
+                a.stopped.insert(key, false)
                 a.last = .Some(failure)
                 continue
             }

@@ -341,8 +341,10 @@ priv struct MemFault {
 priv struct MemResponse {
     link: u64
     frame: Vec<u8>
-    /// How long the reply takes to arrive, in milliseconds of `std.sys.Clock` time.
-    delay_ms: u64 = 0
+    /// The `std.sys.Clock` reading the reply arrives at: when the request was sent, plus any delay.
+    /// Replies on different links arrive independently, so a client that sends to several nodes before
+    /// reading waits for the slowest, not for each in turn.
+    ready_ns: u64 = 0
 }
 
 priv struct MemState {
@@ -431,8 +433,8 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
             s.serve(id, frame, now)
         }
         match move outcome {
-            .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply }) }
-            .Delayed { frame: reply, delay_ms } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply, delay_ms }) }
+            .Reply { frame: reply } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply, ready_ns: now }) }
+            .Delayed { frame: reply, delay_ms } => state.with_mutex { s => s.responses.push(MemResponse { link: id, frame: reply, ready_ns: now + delay_ms * 1_000_000 }) }
             .Silent => {}
             .Drop => {
                 state.with_mutex { s => s.closed.push(id) }
@@ -445,14 +447,16 @@ pub layer Network.Memory: Network, MemoryControl needs { std.sys.Clock } {
         let id = link.id
         let next = state.with_mutex { s => s.take_response(id) }
         let .Some(response) = next else { fail ConnectionError.TimedOut { op: "reading from the memory broker" } }
-        let MemResponse { link: _, frame, delay_ms } = response
-        if delay_ms > timeout_ms {
+        let MemResponse { link: _, frame, ready_ns } = response
+        let now = std.sys.Clock.now()
+        let wait_ms = if ready_ns > now { (ready_ns - now + 999_999) / 1_000_000 } else { 0 }
+        if wait_ms > timeout_ms {
             // The reply would come after the deadline: wait out the deadline, and it is lost.
             std.sys.Clock.sleep(std.time.millis(clamp_ms(timeout_ms)))
             fail ConnectionError.TimedOut { op: "reading from the memory broker" }
         }
-        if delay_ms > 0 {
-            std.sys.Clock.sleep(std.time.millis(clamp_ms(delay_ms)))
+        if ready_ns > now {
+            std.sys.Clock.sleep(std.time.nanos(ready_ns - now))
         }
         let d = kafka.wire.Decoder.new(frame.view_of()[4..frame.len()])
         let got = try { kafka.protocol.read_response_header(mut d, header)? } catch {

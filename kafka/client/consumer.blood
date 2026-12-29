@@ -233,8 +233,28 @@ priv fn poll_into(mut cons: Consumer, max_wait_ms: i32, mut out: Vec<ConsumerRec
             }
         }
     }
+    // One Fetch per broker, all sent before any response is read, so the brokers' waits overlap.
+    let asked: Vec<kafka.protocol.NodeId> = []
+    let requests: Vec<kafka.protocol.FetchRequest> = []
+    let replicated: Vec<Vec<TopicPartition>> = []
     for node in nodes {
-        let r = try cons.fetch_from(node, now, brokers, max_wait_ms, mut out)
+        if cons.fetch_request(node, now, brokers, max_wait_ms) is .Some((req, from_replica)) {
+            asked.push(node)
+            requests.push(req)
+            replicated.push(from_replica)
+        }
+    }
+    // snippet: call
+    let replies = call_each(asked, default_options()) { i, h => kafka.protocol.encode_fetch_request(h, requests[i]) }
+    // end: call
+    let i: u64 = 0
+    for called in move replies {
+        let node = asked[i]
+        let r: Result<Vec<str>, ClientError> = match move called {
+            .Ok(reply) => try cons.take_fetch(node, now, reply, replicated[i], mut out)
+            .Err(e) => .Err(e)
+        }
+        i += 1
         match move r {
             .Ok(topics) => {
                 for t in topics {
@@ -290,11 +310,9 @@ priv fn Consumer.set_read_replica(mut cons: Consumer, topic: str, partition: i32
     }
 }
 
-/// One Fetch to `node`, for the partitions fetched from it (see `fetch_node`). Appends records to `out`
-/// and returns topics whose metadata is stale. A leader that names a preferred read replica (KIP-392)
-/// sends that partition's records from there from the next poll on; a read replica that answers a
-/// partition with an error is dropped, so the leader is asked again, without resetting the position.
-priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now: u64, brokers: Vec<kafka.protocol.NodeId>, max_wait_ms: i32, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
+/// The Fetch for the partitions fetched from `node` (see `fetch_node`), and those of them it serves as
+/// a read replica rather than as leader; `.None` if there is nothing to fetch there.
+priv fn Consumer.fetch_request(cons: Consumer, node: kafka.protocol.NodeId, now: u64, brokers: Vec<kafka.protocol.NodeId>, max_wait_ms: i32) -> Option<(kafka.protocol.FetchRequest, Vec<TopicPartition>)> needs { Kafka } {
     let names: Vec<str> = []
     let parts: Vec<kafka.protocol.FetchPartition> = []
     let replicated: Vec<TopicPartition> = []
@@ -310,9 +328,8 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now
         parts.push(kafka.protocol.FetchPartition { partition: p.partition, fetch_offset: offset, partition_max_bytes: cons.config.partition_max_bytes.to_i32() })
     }
     let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.FetchTopic { topic, partitions } }
-    let stale: Vec<str> = []
     if topics.is_empty() {
-        return stale
+        return .None
     }
     let req = kafka.protocol.FetchRequest {
         max_wait_ms,
@@ -322,15 +339,21 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now
         topics,
         rack_id: cons.config.rack.clone(),
     }
-    // snippet: call
-    let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
+    .Some((req, replicated))
+}
+
+/// Takes in `node`'s reply to a Fetch from `fetch_request`. Appends records to `out` and returns
+/// topics whose metadata is stale. A leader that names a preferred read replica (KIP-392) sends that
+/// partition's records from there from the next poll on; a read replica that answers a partition with
+/// an error is dropped, so the leader is asked again, without resetting the position.
+priv fn Consumer.take_fetch(mut cons: Consumer, node: kafka.protocol.NodeId, now: u64, reply: Reply<kafka.protocol.FetchApi>, replicated: Vec<TopicPartition>, mut out: Vec<ConsumerRecord>) -> Vec<str> needs { Kafka } fails { ClientError } {
     let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
         e => fail decode_error("fetch response", move e)
     }
-    // end: call
     if resp.error is .Some(error) {
         fail ClientError.Broker { context: "fetch from broker ${node.to_i32()}", error, message: .None }
     }
+    let stale: Vec<str> = []
     let follow_for = duration_ns(Kafka.settings().metadata_max_age)
     for t in resp.topics {
         for p in t.partitions {
@@ -361,6 +384,7 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, now
     }
     stale
 }
+
 
 priv fn Consumer.reset_position(mut cons: Consumer, topic: str, partition: i32) fails { ClientError } {
     let start: StartFrom = match cons.config.reset {
@@ -462,6 +486,7 @@ priv fn Consumer.resolve_once(mut cons: Consumer) -> (Vec<str>, bool) needs { Ka
             }
         }
     }
+    let requests: Vec<Vec<kafka.protocol.ListOffsetsTopic>> = []
     for node in nodes {
         let names: Vec<str> = []
         let parts: Vec<kafka.protocol.ListOffsetsPartition> = []
@@ -472,9 +497,15 @@ priv fn Consumer.resolve_once(mut cons: Consumer) -> (Vec<str>, bool) needs { Ka
             names.push(p.topic.clone())
             parts.push(kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: start_timestamp(p.start) })
         }
-        let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
-        let isolation = isolation_code(cons.config.isolation)
-        let reply = call(node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
+        requests.push(group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } })
+    }
+    let isolation = isolation_code(cons.config.isolation)
+    let replies = call_each(nodes, default_options()) { i, h => kafka.protocol.encode_list_offsets_request(h, isolation, requests[i]) }
+    for called in move replies {
+        let reply = match move called {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
         let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)
         }

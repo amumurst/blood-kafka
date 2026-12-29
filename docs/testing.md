@@ -78,9 +78,11 @@ test "memory: a leader that moves away is followed" {
 - `error_next(api, code)` answers the next one with an error code. Some codes do what a broker that sends them would:
   `MEMBER_ID_REQUIRED` on JoinGroup hands out a member id to join again with, and `UNKNOWN_MEMBER_ID` or
   `ILLEGAL_GENERATION` on SyncGroup or Heartbeat makes the coordinator forget the member.
-- `delay_next(api, by)` applies and answers the next one, but the reply takes `by` of `std.sys.Clock` time. Under
-  `std.sys.Clock.Test` the wait is instant and moves the test clock; past the client's request timeout the client sees
-  a timeout (and the write still happened).
+- `delay_next(api, by)` applies and answers the next one, but the reply arrives `by` of `std.sys.Clock` time after the
+  request was sent. Under `std.sys.Clock.Test` the wait is instant and moves the test clock; past the client's request
+  timeout the client sees a timeout (and the write still happened). Replies on different connections arrive on their
+  own, so requests to several delayed nodes, sent before any is read, take as long as the slowest
+  (`kafka/client/concurrency_tests.blood`).
 - `throttle_next(api, by)` applies and answers the next one with `throttle_time_ms` set to `by`, and holds the
   connection that long, as a broker over a quota does. `early_requests()` counts requests that arrived on a held
   connection, which a client honouring the throttle never sends.

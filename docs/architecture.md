@@ -36,6 +36,30 @@ the in-process broker and needs nothing but the clock. That seam is why the whol
 rebalances and transactions, runs in unit tests on the memory broker (see [Testing](testing.md)), and why the
 integration tests and the memory tests can be the same functions.
 
+### Requests in flight
+
+`send` and `receive` are separate operations of `Network`, and that is all overlap needs, without threads. The
+`Kafka` layer's private `dispatch` writes a request and notes it in flight; `collect` reads its response. Library code
+that talks to several brokers in one step (a send to several leaders, a poll of several brokers, offset lookups) goes
+through `call_each`, which dispatches one request to each broker before it collects any, so the brokers work at the
+same time and the step takes about as long as the slowest broker, not the sum. With every broker answering in 200 ms
+(`kafka/client/concurrency_tests.blood`, three brokers on the memory broker), a send, a poll, a position lookup and
+`end_offsets` each went from 600 ms to 200 ms, and an idempotent send of three batches to one partition from 600 ms to
+200 ms.
+
+A connection can carry several requests in flight. A broker answers a connection's requests in the order they arrived,
+with the request's correlation id in each response, so `collect` reads the responses ahead of its own first and keeps
+them (by correlation id) for their own `collect`; a response with an unexpected id breaks the connection. When a
+connection breaks, every request in flight on it fails with that error. Each response is waited for until its own
+deadline: the request's timeout from when it was sent, so no wait is unbounded and a slow broker can't stretch another
+broker's deadline.
+
+Responses are read in the order the requests went out, not in the order they arrive: a round needs all of them
+before it goes on, so reading the first one to arrive would gain little. Meanwhile the others' responses wait in their
+sockets' receive buffers (`Network.Live` keeps one non-blocking socket and poller per connection, and the bytes after a
+frame stay in its buffer for the next `receive`). A response bigger than the socket buffer stalls its broker until it
+is read; the wait still counts against that request's own deadline.
+
 ## Protocol versions
 
 Each connection starts with ApiVersions. Then, for every API, the client uses the newest version that both it and the
@@ -49,15 +73,13 @@ The types make it impossible to send a version the broker didn't agree to:
   against the offered range. A `Version<FetchApi>` can't be handed to the Produce encoder.
 - Encoders take a `Header<A>`, and decoders take the `Version<A>` the request went out in. The client hands the header
   to the encoder through a closure, so library code never picks a version itself. Inside the package every request
-  goes through one private `call`, which asks the `Kafka` layer for the versions agreed with that broker, encodes, and
-  hands the frame back to the layer to send. From `kafka/client/consumer.blood`:
+  goes through one private `call` (or `call_each`, one request per broker at once), which asks the `Kafka` layer for
+  the versions agreed with that broker, encodes, and hands the frame back to the layer to send. From
+  `kafka/client/consumer.blood`, a poll's fetches, `requests[i]` for broker `asked[i]`:
 
   <!-- from: kafka/client/consumer.blood#call -->
   ```blood
-  let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
-  let resp = try { kafka.protocol.decode_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
-      e => fail decode_error("fetch response", move e)
-  }
+  let replies = call_each(asked, default_options()) { i, h => kafka.protocol.encode_fetch_request(h, requests[i]) }
   ```
 - A connection's `Versions` is empty until the handshake has filled it, so before that nothing but ApiVersions can be
   encoded.

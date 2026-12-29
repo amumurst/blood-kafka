@@ -113,9 +113,16 @@ pub service Kafka {
     /// The versions agreed with `target` (connecting first if needed), a fresh correlation id and
     /// what a request header carries. `call` builds on it.
     priv fn prepare(target: Target) -> Prepared fails { ClientError };
-    /// Sends `frame`, which `prepare` stamped, to `target` and returns the response body. A
-    /// connection that fails is dropped, so the next request to that broker reconnects.
-    priv fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError };
+    /// Sends `frame`, which `prepare` stamped, to `target` without waiting for its response, which
+    /// `collect` reads. Requests to different brokers overlap this way, and several can be in flight
+    /// on one connection: a broker answers them in the order they arrived. A connection that fails is
+    /// dropped, so the next request to that broker reconnects.
+    priv fn dispatch(target: Target, sent: Sent, frame: [u8]) fails { ClientError };
+    /// The response body of a request `dispatch` sent, waiting for it until its deadline (its timeout,
+    /// counted from when it was sent). Responses to earlier requests on the same connection are read
+    /// first and kept for their own `collect`. When the connection fails, every request in flight on
+    /// it fails.
+    priv fn collect(target: Target, sent: Sent) -> Vec<u8> fails { ClientError };
     /// Sends `frame` without waiting for a response (Produce with acks=0).
     priv fn send_only(target: Target, sent: Sent, frame: [u8]) fails { ClientError };
     /// Where `call_any` tries a request: brokers with a connection, the other known brokers, then
@@ -221,6 +228,27 @@ priv linear struct Cluster {
     /// Whether `Kafka.Observed` is on top, so events are kept in `events` until it takes them.
     observed: bool
     events: Vec<Event>
+    /// Requests sent and not answered yet, oldest first. A connection answers in the order it was asked.
+    inflight: Vec<Inflight> = []
+    /// Outcomes read (or failed) before their own `collect` asked for them, by correlation id.
+    landed: Map<i32, Landed> = Map.new()
+}
+
+/// A request `dispatch` sent and `collect` hasn't read the response of.
+@derive(Copy)
+priv struct Inflight {
+    target: Target
+    sent: Sent
+    /// When it was sent, for its latency (see `Cluster.started`).
+    started: u64
+    /// The `Clock.now` reading its response must arrive by.
+    deadline: u64
+}
+
+/// The outcome of a request whose response was read while another one was waited for.
+priv enum Landed {
+    Body { body: Vec<u8> }
+    Failed { error: ClientError }
 }
 
 /// A server's failed connections in a row, and the `Clock.now` reading before which it isn't dialled again.
@@ -269,8 +297,11 @@ pub layer Kafka.Live(move config: ClientConfig): Kafka needs { Network, std.sys.
     fn prepare(target: Target) -> Prepared fails { ClientError } {
         cell.with_mutex { c => c.prepare(target)? }
     }
-    fn exchange(target: Target, sent: Sent, frame: [u8]) -> Vec<u8> fails { ClientError } {
-        cell.with_mutex { c => c.exchange(target, sent, frame)? }
+    fn dispatch(target: Target, sent: Sent, frame: [u8]) fails { ClientError } {
+        cell.with_mutex { c => c.dispatch(target, sent, frame)? }
+    }
+    fn collect(target: Target, sent: Sent) -> Vec<u8> fails { ClientError } {
+        cell.with_mutex { c => c.collect(target, sent)? }
     }
     fn send_only(target: Target, sent: Sent, frame: [u8]) fails { ClientError } {
         cell.with_mutex { c => c.send_only(target, sent, frame)? }
@@ -462,7 +493,9 @@ priv fn call_target<A: kafka.protocol.ApiKind>(target: Target, opts: kafka.proto
     let p = Kafka.prepare(target)?
     let version = pick_version<A>(p.versions, opts.feature)?
     let frame = encode(header_of(version, p))
-    let body = Kafka.exchange(target, sent_in(version, p, opts.timeout), frame)?
+    let sent = sent_in(version, p, opts.timeout)
+    Kafka.dispatch(target, sent, frame)?
+    let body = Kafka.collect(target, sent)?
     Reply { body, version }
 }
 
@@ -491,6 +524,49 @@ priv fn call_any<A: kafka.protocol.ApiKind>(encode: kafka.protocol.Header<A> -> 
     }
 }
 
+/// Sends one request to each of `nodes` (a node may appear more than once) before reading any
+/// response, so the brokers work on them at the same time: the whole takes about as long as the
+/// slowest, not the sum. `encode(i, header)` builds the request for `nodes[i]`. Returns each
+/// request's reply or failure, in the order of `nodes`; a request that failed doesn't stop the others.
+///
+/// Requests to one node go out on its one connection in order, and the broker answers them in that
+/// order. Every response is read before this returns, each by its own deadline (its timeout from when
+/// it was sent).
+priv fn call_each<A: kafka.protocol.ApiKind>(nodes: [kafka.protocol.NodeId], opts: kafka.protocol.CallOptions<A>, encode: |u64, kafka.protocol.Header<A>| -> Vec<u8>) -> Vec<Result<Reply<A>, ClientError>> needs { Kafka } {
+    let sent: Vec<Result<(Sent, kafka.protocol.Version<A>), ClientError>> = []
+    for i in 0..nodes.len() {
+        sent.push(try dispatch_one(i, nodes[i], opts, encode))
+    }
+    let out: Vec<Result<Reply<A>, ClientError>> = []
+    let i: u64 = 0
+    for s in move sent {
+        let target = Target.Node(nodes[i])
+        i += 1
+        match move s {
+            .Ok((stamped, version)) => {
+                let collected = try Kafka.collect(target, stamped)
+                match move collected {
+                    .Ok(body) => out.push(.Ok(Reply { body, version }))
+                    .Err(e) => out.push(.Err(e))
+                }
+            }
+            .Err(e) => out.push(.Err(e))
+        }
+    }
+    out
+}
+
+/// Sends request `i` of a `call_each` to `node` and returns how it went out.
+priv fn dispatch_one<A: kafka.protocol.ApiKind>(i: u64, node: kafka.protocol.NodeId, opts: kafka.protocol.CallOptions<A>, encode: |u64, kafka.protocol.Header<A>| -> Vec<u8>) -> (Sent, kafka.protocol.Version<A>) needs { Kafka } fails { ClientError } {
+    let target = Target.Node(node)
+    let p = Kafka.prepare(target)?
+    let version = pick_version<A>(p.versions, opts.feature)?
+    let frame = encode(i, header_of(version, p))
+    let sent = sent_in(version, p, opts.timeout)
+    Kafka.dispatch(target, sent, frame)?
+    (sent, version)
+}
+
 /// `back_off` without a deadline.
 priv fn retry_wait(attempt: u32) needs { Kafka } {
     Kafka.back_off(attempt, std.u64.MAX)
@@ -501,7 +577,9 @@ priv fn Cluster.call_target<A: kafka.protocol.ApiKind>(mut c: Cluster, target: T
     let p = c.prepare(target)?
     let version = pick_version<A>(p.versions, .None)?
     let frame = encode(header_of(version, p))
-    let body = c.exchange(target, sent_in(version, p, .None), frame)?
+    let sent = sent_in(version, p, .None)
+    c.dispatch(target, sent, frame)?
+    let body = c.collect(target, sent)?
     Reply { body, version }
 }
 
@@ -578,10 +656,12 @@ priv fn Cluster.check_speaks(mut c: Cluster, move conn: Link, sent: Sent) -> Lin
     conn
 }
 
-/// Hands `conn` back after a request: pooled for a broker, closed for a bootstrap server.
+/// Hands `conn` back after a request: pooled for a broker, closed for a bootstrap server once no
+/// request on it waits for a response.
 priv fn Cluster.release(mut c: Cluster, target: Target, move conn: Link) needs { Network } {
     match target {
         .Node(_) => c.conns.push_linear(move conn)
+        .Bootstrap(_) if c.awaits(target) => c.conns.push_linear(move conn)
         .Bootstrap(_) => {
             c.note_closed(conn, false)
             Network.close(conn)
@@ -589,30 +669,124 @@ priv fn Cluster.release(mut c: Cluster, target: Target, move conn: Link) needs {
     }
 }
 
-priv fn Cluster.exchange(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) -> Vec<u8> needs { Network, std.sys.Clock } fails { ClientError } {
+/// Sends `frame` to `target` and notes it in flight; `collect` reads the response.
+priv fn Cluster.dispatch(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) needs { Network, std.sys.Clock } fails { ClientError } {
     c.wait_out_throttle(target)
     let taken = c.take_connection(target)?
     let conn = c.check_speaks(move taken, sent)?
     let started = c.started()
-    let result = try conn.round_trip(sent.header, sent.correlation_id, frame, sent.timeout_ms)
+    let result = try Network.send(mut conn, frame)
     match move result {
-        .Ok(body) => {
-            c.note_request(target, sent.key, started, .None)
-            c.note_throttle(target, sent, body)
-            c.release(target, move conn)
-            body
+        .Ok(_) => {
+            c.inflight.push(Inflight { target, sent, started, deadline: deadline_in_ms(sent.timeout_ms) })
+            c.conns.push_linear(move conn)
         }
         .Err(e) => {
             let failure = conn_error(move e)
             if c.observed {
                 c.note_request(target, sent.key, started, .Some(failure.show()))
             }
-            c.note_failure(conn.host, conn.port)
-            c.note_closed(conn, true)
-            Network.close(conn)
+            c.break_link(move conn, failure)
             fail failure
         }
     }
+}
+
+/// The response to `sent`, reading the responses to the requests sent before it on the same
+/// connection first (they are kept in `landed`).
+priv fn Cluster.collect(mut c: Cluster, target: Target, sent: Sent) -> Vec<u8> needs { Network, std.sys.Clock } fails { ClientError } {
+    loop {
+        match move c.landed.remove(sent.correlation_id) {
+            .Some(Landed.Body { body }) => return body
+            .Some(Landed.Failed { error }) => fail error
+            .None => {}
+        }
+        let next = for i in 0..c.inflight.len() {
+            if c.inflight[i].target == target {
+                break Option<u64>.Some(i)
+            }
+        } else { .None }
+        let .Some(i) = next else {
+            fail ClientError.Connection { error: .Protocol { reason: "no request with correlation id ${sent.correlation_id} is in flight" } }
+        }
+        let entry = c.inflight.remove_copy(i) catch { std.NotFound {} => continue }
+        c.receive_one(entry)
+    }
+}
+
+/// Reads the response to `entry`, the oldest request in flight on its connection, into `landed`. A
+/// connection that fails fails every request in flight on it.
+priv fn Cluster.receive_one(mut c: Cluster, entry: Inflight) needs { Network, std.sys.Clock } {
+    let id = entry.sent.correlation_id
+    let .Some(conn) = c.take_pooled(entry.target) else {
+        c.landed.insert(id, .Failed { error: ClientError.Connection { error: .Closed } })
+        return
+    }
+    let now = std.sys.Clock.now()
+    let left_ms = if entry.deadline > now { (entry.deadline - now) / 1_000_000 } else { 0 }
+    let result = try Network.receive(mut conn, entry.sent.header, id, left_ms)
+    match move result {
+        .Ok(body) => {
+            c.note_request(entry.target, entry.sent.key, entry.started, .None)
+            c.note_throttle(entry.target, entry.sent, body)
+            c.landed.insert(id, .Body { body })
+            c.release(entry.target, move conn)
+        }
+        .Err(e) => {
+            let failure = conn_error(move e)
+            if c.observed {
+                c.note_request(entry.target, entry.sent.key, entry.started, .Some(failure.show()))
+            }
+            c.landed.insert(id, .Failed { error: failure.clone() })
+            c.break_link(move conn, failure)
+        }
+    }
+}
+
+/// Closes `conn` after it failed with `failure`: the server waits out a reconnect backoff, and every
+/// request still in flight on it fails with `failure`.
+priv fn Cluster.break_link(mut c: Cluster, move conn: Link, failure: ClientError) needs { Network, std.sys.Clock } {
+    c.note_failure(conn.host, conn.port)
+    c.note_closed(conn, true)
+    c.fail_inflight(conn, failure)
+    Network.close(conn)
+}
+
+/// Fails every request in flight on `conn`, which is being closed.
+priv fn Cluster.fail_inflight(mut c: Cluster, conn: Link, failure: ClientError) {
+    let target = c.target_of(conn)
+    let i: u64 = 0
+    while i < c.inflight.len() {
+        if c.inflight[i].target != target {
+            i += 1
+            continue
+        }
+        let entry = c.inflight.remove_copy(i) catch { std.NotFound {} => return }
+        c.landed.insert(entry.sent.correlation_id, .Failed { error: failure.clone() })
+    }
+}
+
+/// The target a pooled connection serves: its broker, or the bootstrap server at its address.
+priv fn Cluster.target_of(c: Cluster, conn: Link) -> Target {
+    if conn.node is .Some(node) {
+        return .Node(node)
+    }
+    for i in 0..c.bootstrap.len() {
+        if c.bootstrap[i].host == conn.host && c.bootstrap[i].port == conn.port {
+            return .Bootstrap(i)
+        }
+    }
+    .Bootstrap(c.bootstrap.len())
+}
+
+/// Whether a request to `target` is still waiting for its response.
+priv fn Cluster.awaits(c: Cluster, target: Target) -> bool {
+    c.inflight.any { e => e.target == target }
+}
+
+/// A `Clock.now` reading `ms` milliseconds from now.
+priv fn deadline_in_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    instant_after(std.sys.Clock.now(), std.time.millis(ms.to_i64()))
 }
 
 priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8]) needs { Network, std.sys.Clock } fails { ClientError } {
@@ -631,9 +805,7 @@ priv fn Cluster.send_only(mut c: Cluster, target: Target, sent: Sent, frame: [u8
             if c.observed {
                 c.note_request(target, sent.key, started, .Some(failure.show()))
             }
-            c.note_failure(conn.host, conn.port)
-            c.note_closed(conn, true)
-            Network.close(conn)
+            c.break_link(move conn, failure)
             fail failure
         }
     }
@@ -781,15 +953,21 @@ priv fn Cluster.drop_connections_to_removed_brokers(mut c: Cluster) needs { Netw
         } else {
             let gone = c.conns.swap_remove(i) catch { std.NotFound {} => return }
             c.note_closed(gone, false)
+            c.fail_inflight(gone, ClientError.Connection { error: .Closed })
             Network.close(gone)
         }
     }
 }
 
 /// Takes the connection for `target` out of the pool, opening one if there is none, and authenticates
-/// it again first if its SASL session is about to end (see `Cluster.reauthenticate_if_due`).
+/// it again first if its SASL session is about to end (see `Cluster.reauthenticate_if_due`). A
+/// connection with requests in flight isn't re-authenticated: SASL would interleave with their
+/// responses. It is once they are collected, before the next request goes out on it.
 priv fn Cluster.take_connection(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
-    let conn = c.take_pooled(target)?
+    let conn = c.take_or_open(target)?
+    if c.awaits(target) {
+        return conn
+    }
     c.reauthenticate_if_due(move conn)?
 }
 
@@ -825,16 +1003,33 @@ priv fn Cluster.reauthenticate_if_due(mut c: Cluster, move conn: Link) -> Link n
     conn
 }
 
+/// Takes the pooled connection for `target` out of the pool, if there is one.
+priv fn Cluster.take_pooled(mut c: Cluster, target: Target) -> Option<Link> {
+    for i in 0..c.conns.len_linear() {
+        let l = c.conns.view_linear()[i]
+        let serves = match target {
+            .Node(node) => l.node == .Some(node)
+            .Bootstrap(index) => match c.bootstrap.get_view(index) {
+                .Some(addr) => l.node.is_none() && l.host == addr.host && l.port == addr.port
+                .None => false
+            }
+        }
+        if serves {
+            let conn = c.conns.swap_remove(i) catch { std.NotFound {} => return .None }
+            return .Some(conn)
+        }
+    }
+    .None
+}
+
 /// Takes the connection for `target` out of the pool, opening one if there is none.
-priv fn Cluster.take_pooled(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
+priv fn Cluster.take_or_open(mut c: Cluster, target: Target) -> Link needs { Network, std.sys.Clock } fails { ClientError } {
+    let pooled = c.take_pooled(target)
+    if move pooled is .Some(conn) {
+        return conn
+    }
     match target {
         .Node(node) => {
-            for i in 0..c.conns.len_linear() {
-                if c.conns.view_linear()[i].node == .Some(node) {
-                    let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
-                    return conn
-                }
-            }
             let .Some(addr) = c.brokers.get_view(node) else {
                 fail ClientError.Connection { error: .Resolve { host: "broker ${node.to_i32()}", reason: "the cluster metadata doesn't list it" } }
             }
@@ -843,13 +1038,6 @@ priv fn Cluster.take_pooled(mut c: Cluster, target: Target) -> Link needs { Netw
         .Bootstrap(index) => {
             let .Some(addr) = c.bootstrap.get_view(index) else {
                 fail ClientError.Config { error: ConfigError { reason: "no bootstrap server $index" } }
-            }
-            for i in 0..c.conns.len_linear() {
-                let l = c.conns.view_linear()[i]
-                if l.node.is_none() && l.host == addr.host && l.port == addr.port {
-                    let conn = c.conns.swap_remove(i) catch { std.NotFound {} => break }
-                    return conn
-                }
             }
             c.open(addr.host, addr.port, .None)?
         }

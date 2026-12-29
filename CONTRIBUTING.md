@@ -55,7 +55,7 @@ A failure prints a `bt1_` token: `blood test --replay <token>` repeats it.
 
 ### Model tests
 
-Four tests in `kafka/client/` run random action sequences against the real client on the memory broker
+Six tests in `kafka/client/` run random action sequences against the real client on the memory broker
 (`verify.check` over a `std.Tape`), check invariants after every step, and end with a drain that must
 deliver everything:
 
@@ -63,7 +63,7 @@ deliver everything:
 |---|---|---|
 | `model: group` (`group_model_tests.blood`) | one `GroupConsumer`: polls ended by `done`, `done_through` or `release` and handed back by `commit`, `accept`, `retry` or after a superseding poll; `commit_accepted`, `tick`, `keep_alive`; a ghost member joining, leaving and committing its own partitions; expired sessions; drops and error codes on JoinGroup, SyncGroup, Heartbeat, OffsetCommit, OffsetFetch and Fetch; clock moves | committed offsets never go down nor pass what was processed; `Committed` means the broker holds it; stale progress is refused; every record is delivered at least once and committed |
 | `model: exactly` (`txn_model_tests.blood`) | consume-transform-produce through `transaction_with`: bodies that abort, fences by `expire_transaction` or a second producer with the same transactional id, lost AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit, EndTxn and Produce requests or replies (EndTxn faults queue up, so a commit's retries fail too), error codes, superseded progress; a restart after a fence or an outcome in doubt | the group's offsets move exactly when the transaction commits (in doubt: either way, as the restarted instance finds them); a read_committed read of the output holds each input once |
-| `model: idempotent` (`idempotent_model_tests.blood`) | sends to two partitions after lost replies, dropped requests, replies after the request timeout or the delivery deadline, retriable and fatal codes; resending what came back `unsent` | each record at most once; every record reported written is there at its offset; nothing `unsent` is there; send order kept; `in_doubt` may be either |
+| `model: idempotent` (`idempotent_model_tests.blood`, twice: default batches, and a batch per record so several of a partition are in flight) | sends to two partitions after lost replies, dropped requests, replies after the request timeout or the delivery deadline, retriable and fatal codes, on the first request of a send or the second; resending what came back `unsent` | each record at most once; every record reported written is there at its offset; nothing `unsent` is there; send order kept; `in_doubt` may be either |
 | `model: two members` (`two_members_tests.blood`) | two real `GroupConsumer`s interleaved: polls, commits, heartbeats, 50 s clock moves (a session expires), a member leaving and a new one joining; with the range assignor, and again with cooperative rebalancing, the sticky and the round robin assignor | no partition has two owners in the current generation; offsets as above; the drain splits the partitions and commits everything |
 
 A failure prints the violated invariant and the shrunk sequence of steps that led to it (verify shrinks the

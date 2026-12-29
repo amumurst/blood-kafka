@@ -107,8 +107,10 @@ and choices are enums.
   `Processed` the code made. `accept` plus `commit_accepted` (or `close`) batches commits instead.
 - **Callbacks and futures** (`send(record, callback)`, `ConsumerRebalanceListener`). The send result and the rebalance
   are values returned to the caller.
-- **`buffer.memory`, `max.in.flight.requests.per.connection`.** Nothing is buffered beyond the call, and a partition's
-  batches go out one per request, in order.
+- **`buffer.memory`, `max.in.flight.requests.per.connection`.** Nothing is buffered beyond the call. In flight, a
+  partition has one batch without idempotence (Java's setting of 1, which keeps order across retries) and up to five
+  with it (Java's default; see [Producing](producing.md#concurrent-requests)); requests to different brokers always
+  overlap.
 - **`key.serializer`, `value.serializer` as classes.** The topic's types pick the formats at compile time.
 - **Regular expressions in `subscribe(Pattern)` and custom assignor classes.** A `TopicPattern` is a closed set of
   matchers, and the assignors are the four built-in ones (without rack awareness).

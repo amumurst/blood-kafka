@@ -88,8 +88,9 @@ failed `send` fails the transaction, and the abort hides whatever part of it was
 
 A send cuts each partition's records into batches of at most `batch_size` bytes, measured as the records are encoded
 before compression (a record bigger than that gets a batch of its own), and puts each leader's batches into Produce
-requests of at most `max_request_size` bytes. A partition's batches go out one after another, one per request, as the
-broker requires, so their order holds and the idempotent sequences number them in order.
+requests of at most `max_request_size` bytes, at most one batch per partition per request, as the broker requires.
+Every leader's requests go out before any response is read, so the leaders write at the same time and a send to
+several of them takes about as long as the slowest (see [Concurrent requests](#concurrent-requests)).
 
 <!-- from: examples/docs/producing.blood#sizes -->
 ```blood
@@ -111,3 +112,24 @@ priv fn produce_big(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka
 
 There is no linger or background accumulator: a send writes what it was given, now, and returns when the broker has
 answered (or, with `FireAndForget`, when the request is sent). To batch more, send more records at once.
+
+## Concurrent requests
+
+The client has no threads: overlap comes from writing every request before reading any response. A send writes one
+Produce request to each leader (more if `max_request_size` cuts them), then reads the responses in the order it sent
+the requests. Each response is waited for until the request's own deadline, the client's `request_timeout` from when
+the request went out, so a slow broker delays reading the others' responses but not their arrival, and no request
+waits longer than its timeout.
+
+A partition's batches keep their order:
+
+- Without idempotence, a partition has one batch in flight at a time (Java's `max.in.flight.requests.per.connection=1`),
+  so a retry can't overtake the batch behind it. Batches of other partitions on the same leader go out with it.
+- An idempotent producer (and a transactional one) has up to five batches of a partition in flight on the leader's
+  connection, in successive requests, as Java's idempotent producer does. The broker writes a connection's requests in
+  order and refuses a batch whose sequence would leave a gap (`OUT_OF_ORDER_SEQUENCE_NUMBER`). A batch refused only
+  because the one ahead of it wasn't written follows that batch: sent again behind it (not in doubt), or handed back in
+  `unsent` with it. A partition's first batch of an epoch goes alone, because a broker that doesn't know the producer
+  yet takes any sequence (Kafka 2.5 and newer) and could write a later batch first.
+- A connection that breaks fails every request in flight on it: their batches are in doubt and retried with the same
+  sequences, so the broker drops what it already wrote.

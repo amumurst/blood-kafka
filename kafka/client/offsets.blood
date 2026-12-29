@@ -132,6 +132,7 @@ priv fn query_offsets(partitions: [TopicPartition], timestamp: i64, isolation: I
                 }
             }
         }
+        let requests: Vec<Vec<kafka.protocol.ListOffsetsTopic>> = []
         for node in nodes {
             let topics: Vec<str> = []
             let parts: Vec<kafka.protocol.ListOffsetsPartition> = []
@@ -142,9 +143,14 @@ priv fn query_offsets(partitions: [TopicPartition], timestamp: i64, isolation: I
                     parts.push(kafka.protocol.ListOffsetsPartition { partition: tp.partition, timestamp })
                 }
             }
-            let request = group_by_topic(topics, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
-            let code = isolation_code(isolation)
-            let called = try call(node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, code, request) }
+            requests.push(group_by_topic(topics, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } })
+        }
+        let code = isolation_code(isolation)
+        let replies = call_each(nodes, default_options()) { i, h => kafka.protocol.encode_list_offsets_request(h, code, requests[i]) }
+        let at: u64 = 0
+        for called in move replies {
+            let node = nodes[at]
+            at += 1
             let reply = match move called {
                 .Ok(r) => r
                 .Err(e) => {

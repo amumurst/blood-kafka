@@ -91,9 +91,12 @@ fn produce_fault(f: u64) -> str needs { MemoryControl } {
                 MemoryControl.delay_next(produce, std.time.seconds(31))
             }
         }
+        // The second request of the send: with several batches of a partition in flight, one behind the first.
+        13 => MemoryControl.fault_after(produce, 1, .Error { code: .NotEnoughReplicas })
+        14 => MemoryControl.fault_after(produce, 1, .DropReply)
         _ => return ""
     }
-    let names: Vec<str> = ["", "lost reply", "dropped request", "reply after 31 s", "reply after 130 s", "NOT_LEADER_OR_FOLLOWER", "REQUEST_TIMED_OUT", "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "MESSAGE_TOO_LARGE", "OUT_OF_ORDER_SEQUENCE_NUMBER", "UNKNOWN_PRODUCER_ID", "two lost replies", "every reply too late"]
+    let names: Vec<str> = ["", "lost reply", "dropped request", "reply after 31 s", "reply after 130 s", "NOT_LEADER_OR_FOLLOWER", "REQUEST_TIMED_OUT", "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "MESSAGE_TOO_LARGE", "OUT_OF_ORDER_SEQUENCE_NUMBER", "UNKNOWN_PRODUCER_ID", "two lost replies", "every reply too late", "NOT_ENOUGH_REPLICAS on the second request", "lost reply to the second request"]
     "${names[f]}, "
 }
 
@@ -266,9 +269,9 @@ fn partition_log(partition: i32) -> Vec<str> needs { Kafka } fails { ClientError
     found
 }
 
-fn run_idempotent_model(steps: [SendStep]) -> IdempotentModel needs { Kafka, MemoryControl, std.sys.Clock } {
+fn run_idempotent_model(steps: [SendStep], batch_size: ByteCount) -> IdempotentModel needs { Kafka, MemoryControl, std.sys.Clock } {
     let m = IdempotentModel {}
-    let made = try Producer.new(ProducerConfig {})
+    let made = try Producer.new(ProducerConfig { batch_size })
     let p = match move made {
         .Ok(p) => p
         .Err(e) => {
@@ -286,9 +289,9 @@ fn run_idempotent_model(steps: [SendStep]) -> IdempotentModel needs { Kafka, Mem
     m
 }
 
-fn idempotent_model_on_memory(steps: [SendStep]) -> IdempotentModel needs { Network, MemoryControl, std.sys.Clock } {
+fn idempotent_model_on_memory(steps: [SendStep], batch_size: ByteCount) -> IdempotentModel needs { Network, MemoryControl, std.sys.Clock } {
     MemoryControl.create_topic("t", IDEMPOTENT_MODEL_PARTITIONS)
-    let ran = try { provide { Kafka.Live(memory_config()) } { run_idempotent_model(steps) } }
+    let ran = try { provide { Kafka.Live(memory_config()) } { run_idempotent_model(steps, batch_size) } }
     match move ran {
         .Ok(m) => m
         .Err(e) => {
@@ -302,7 +305,17 @@ fn idempotent_model_on_memory(steps: [SendStep]) -> IdempotentModel needs { Netw
 test "model: idempotent producer writes each record at most once, in order, and keeps its promises" (seed: u64) {
     let proof = verify.check(verify.TrialOptions { seed: seed * 15_485_863 + 5, trials: IDEMPOTENT_MODEL_TRIALS, name: "idempotent model" }) { mut t =>
         let steps = t.vec<SendStep>(IDEMPOTENT_MODEL_STEPS) { mut t => draw_send_step(mut t) }
-        let m = provide { std.sys.Clock.Test, Network.Memory } { idempotent_model_on_memory(steps) }
+        let m = provide { std.sys.Clock.Test, Network.Memory } { idempotent_model_on_memory(steps, BATCH_SIZE) }
+        report_trial(mut t, m.violation, m.log)
+    }
+    check_model(proof)
+}
+
+test "model: idempotent producer with a batch per record keeps order with several batches of a partition in flight" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { seed: seed * 32_452_843 + 11, trials: IDEMPOTENT_MODEL_TRIALS, name: "idempotent model, batches in flight" }) { mut t =>
+        let steps = t.vec<SendStep>(IDEMPOTENT_MODEL_STEPS) { mut t => draw_send_step(mut t) }
+        // Every record is bigger than one byte, so each gets a batch of its own.
+        let m = provide { std.sys.Clock.Test, Network.Memory } { idempotent_model_on_memory(steps, 1) }
         report_trial(mut t, m.violation, m.log)
     }
     check_model(proof)

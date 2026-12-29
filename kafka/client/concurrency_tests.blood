@@ -1,0 +1,278 @@
+namespace kafka
+
+// Requests to several brokers overlap: the client writes a request to every broker first, then reads the
+// responses. Each test delays every broker's reply by `SLOW` (of test clock time) and measures how long
+// the client took. One broker at a time would take `NODES * SLOW`; overlapped it takes `SLOW`.
+
+/// How long each broker takes to answer.
+const SLOW_MS: u64 = 200
+/// How many brokers lead a partition of `t`.
+const NODES: u64 = 3
+
+/// Topic `t` with one partition per node: partition `i` led by the `i`-th node.
+fn spread_topic() needs { MemoryControl } {
+    MemoryControl.create_topic("t", NODES.to_i32())
+    for i in 1..NODES {
+        let node = MemoryControl.add_node()
+        MemoryControl.move_leader("t", i.to_i32(), node)
+    }
+}
+
+/// The next `NODES` requests for `api_key` each take `SLOW_MS` to answer.
+fn slow_brokers(api_key: i16) needs { MemoryControl } {
+    for _ in 0..NODES {
+        MemoryControl.delay_next(api_key, std.time.millis(SLOW_MS.to_i64()))
+    }
+}
+
+/// Test clock milliseconds since `started`, printed with `what`.
+fn elapsed_ms(started: u64, what: str) -> u64 needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    test_log("$what: $ms ms with $NODES brokers each answering in $SLOW_MS ms")
+    ms
+}
+
+/// One record for each partition of `t`.
+fn one_per_partition(tag: str) -> Vec<ProducerRecord> {
+    [ProducerRecord { topic: "t", partition: .Some(i.to_i32()), value: .Some(std.bytes.of_str("$tag-$i")) } for i in 0..NODES]
+}
+
+test "memory: a send to several leaders waits for the slowest, not for each in turn" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        spread_topic()
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            let _ = p.send(one_per_partition("warm"))?
+            slow_brokers(kafka.protocol.PRODUCE.key)
+            let started = std.sys.Clock.now()
+            let sent = p.send(one_per_partition("slow"))?
+            assert elapsed_ms(started, "produce") < 2 * SLOW_MS
+            assert sent.len() == NODES && (sent.all { m => m.offset == 1 })
+        }
+    }
+}
+
+test "memory: a poll fetches from every leader at once" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        spread_topic()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, one_per_partition("r"))?
+            let c = Consumer.new(ConsumerConfig {})
+            c.assign("t", .None, .Earliest)?
+            let first = c.poll()?
+            assert first.len() == NODES
+            let _ = send_records(ProducerConfig {}, one_per_partition("s"))?
+            slow_brokers(kafka.protocol.FETCH.key)
+            let started = std.sys.Clock.now()
+            let got = c.poll()?
+            assert elapsed_ms(started, "fetch") < 2 * SLOW_MS
+            assert got.len() == NODES
+        }
+    }
+}
+
+test "memory: positions on several leaders are looked up at once" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        spread_topic()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, one_per_partition("r"))?
+            let c = Consumer.new(ConsumerConfig {})
+            c.assign("t", .None, .Latest)?
+            slow_brokers(kafka.protocol.LIST_OFFSETS.key)
+            let started = std.sys.Clock.now()
+            let _ = c.poll()?
+            assert elapsed_ms(started, "list offsets") < 2 * SLOW_MS
+            for i in 0..NODES {
+                assert c.position("t", i.to_i32()) == .Some(1)
+            }
+        }
+    }
+}
+
+test "memory: end offsets on several leaders are asked for at once" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        spread_topic()
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_records(ProducerConfig {}, one_per_partition("r"))?
+            let partitions = [TopicPartition { topic: "t", partition: i.to_i32() } for i in 0..NODES]
+            slow_brokers(kafka.protocol.LIST_OFFSETS.key)
+            let started = std.sys.Clock.now()
+            let ends = end_offsets(partitions)?
+            assert elapsed_ms(started, "end offsets") < 2 * SLOW_MS
+            assert ends.all { e => e.offset == 1 }
+        }
+    }
+}
+
+// Several batches of one partition in flight on one connection (an idempotent producer, up to five).
+
+test "memory: an idempotent producer sends a partition's batches without waiting for each reply" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            let _ = p.send(sized_records("t", 1, 10))?
+            // Three batches of four records, each reply taking SLOW_MS.
+            for _ in 0..3 {
+                MemoryControl.delay_next(kafka.protocol.PRODUCE.key, std.time.millis(SLOW_MS.to_i64()))
+            }
+            let started = std.sys.Clock.now()
+            let sent = p.send(sized_records("t", 12, 200))?
+            assert elapsed_ms(started, "three batches of one partition") < 2 * SLOW_MS
+            assert consecutive(sent, 1)
+            assert MemoryControl.batch_count("t", 0) == 4
+        }
+    }
+}
+
+test "memory: a producer without idempotence keeps one batch of a partition in flight, so a retry can't reorder" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotEnoughReplicas)
+            let sent = send_records(ProducerConfig { delivery: .AllReplicas, batch_size: 1_000 }, sized_records("t", 12, 200))?
+            assert consecutive(sent, 0)
+            // The refused first batch, its retry, then the other two one at a time.
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 4
+        }
+    }
+}
+
+test "memory: batches in flight behind one the broker refused for now follow it, in order, with no epoch bump" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            let _ = p.send(sized_records("t", 1, 10))?
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotEnoughReplicas)
+            let sent = p.send(sized_records("t", 12, 200))?
+            assert consecutive(sent, 1)
+            assert MemoryControl.batch_count("t", 0) == 4
+            // The warm-up, three at once (the second and third refused for the gap), then the three again.
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 7
+            assert p.epoch() == .Some(0)
+            let more = p.send(sized_records("t", 1, 10))?
+            assert consecutive(more, 13)
+        }
+    }
+}
+
+test "memory: a batch split for being too large keeps the batches in flight behind it in order" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.max_message_bytes(700)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_200 })?
+            // About 1200 bytes per batch of ten: every batch is split in halves.
+            let sent = p.send(sized_records("t", 30, 100))?
+            assert sent.len() == 30 && consecutive(sent, 0)
+            assert MemoryControl.batch_count("t", 0) == 6
+            assert p.epoch() == .Some(0)
+        }
+    }
+}
+
+test "memory: a connection lost with batches in flight leaves them in doubt, and the retry writes each once" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            let _ = p.send(sized_records("t", 1, 10))?
+            // The second of three batches is written, then the connection drops: the third is lost too.
+            MemoryControl.fault_after(kafka.protocol.PRODUCE.key, 1, .DropReply)
+            let sent = p.send(sized_records("t", 12, 200))?
+            assert consecutive(sent, 1)
+            assert MemoryControl.end_offset("t", 0) == 13
+        }
+    }
+}
+
+test "memory: an idempotent producer's first batch to a partition goes alone, since the broker takes any sequence from a producer it doesn't know" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig { batch_size: 1_000 })?
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .NotEnoughReplicas)
+            let sent = p.send(sized_records("t", 12, 200))?
+            // Had the second batch gone out with the first, the broker would have written it first.
+            assert consecutive(sent, 0)
+            // The first batch, its retry, then the other two at once.
+            assert MemoryControl.requests(kafka.protocol.PRODUCE.key) == 4
+        }
+    }
+}
+
+// The same over real sockets: several requests in flight on one connection, answered in order.
+
+@tag("it", "broker")
+test "broker: an idempotent send of many batches to every partition keeps each partition in order" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            it_topics(it_names())?
+            scenario_batches_in_flight_keep_order(it_names())?
+        }
+    }
+}
+
+test "memory: an idempotent send of many batches to every partition keeps each partition in order" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        provide { Kafka.Live(memory_config()) } {
+            it_topics(it_topics_for(""))?
+            scenario_batches_in_flight_keep_order(it_topics_for(""))?
+        }
+    }
+}
+
+/// Sends 40 records to each of the three partitions in batches of about four, twice (the second send
+/// has five batches of a partition in flight at a time), and reads every partition back in order.
+fn scenario_batches_in_flight_keep_order(t: ItTopics) needs { Kafka, std.sys.Clock } fails { ClientError } {
+    let marker = "flight-${std.sys.Clock.now()}"
+    let p = Producer.new(ProducerConfig { batch_size: 200 })?
+    let all: Vec<RecordMetadata> = []
+    for round in 0..2 {
+        let records: Vec<ProducerRecord> = []
+        for i in 0..60 {
+            records.push(ProducerRecord { topic: t.produce.clone(), partition: .Some((i % 3).to_i32()), key: bytes(marker), value: bytes("${round * 60 + i}") })
+        }
+        let sent = try p.send(records)
+        match move sent {
+            .Ok(meta) => {
+                for m in meta {
+                    all.push(m)
+                }
+            }
+            .Err(e) => fail e.cause
+        }
+    }
+    for partition in 0..3 {
+        let mine = [m for m in all if m.partition == partition.to_i32()]
+        let ordered = true
+        for i in 1..mine.len() {
+            if mine[i].offset != mine[i - 1].offset + 1 {
+                ordered = false
+            }
+        }
+        check(mine.len() == 40 && ordered, "partition $partition: 40 consecutive offsets")?
+        let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(200) })
+        cons.assign(t.produce, .Some([partition.to_i32()]), .Offset { offset: mine[0].offset })?
+        let seen: Vec<str> = []
+        let deadline = deadline_in(30)
+        while seen.len() < 40 && std.sys.Clock.now() < deadline {
+            let got = cons.poll()?
+            pause_if_idle(got.is_empty())
+            for r in got {
+                if text(r.key) == marker {
+                    seen.push(text(r.value))
+                }
+            }
+        }
+        let want: Vec<str> = []
+        for i in 0..120 {
+            if i % 3 == partition {
+                want.push("$i")
+            }
+        }
+        check(seen == want, "partition $partition read back in send order")?
+    }
+}
