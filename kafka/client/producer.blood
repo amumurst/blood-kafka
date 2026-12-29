@@ -725,7 +725,7 @@ fn assign_sequences(mut batches: Vec<PartitionBatch>, mut sequences: Map<str, i3
 /// between sends, so that its own retries, including those after a lost response, never write a record
 /// twice, and a failed send tells you exactly what to send again.
 pub struct Producer {
-    pub config: ProducerConfig
+    priv config: ProducerConfig
     priv identity: ProducerIdentity
     priv sequences: Map<str, i32>
 }

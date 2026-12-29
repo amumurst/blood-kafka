@@ -1,0 +1,43 @@
+/// Code that must not compile: each function writes a field `kafka` seals, which would bypass a
+/// guarantee. `tools/compile-fail/check.sh` expects `blood check` to refuse every one of them.
+namespace sealed
+
+/// Turning a transactional producer into a fire-and-forget one would send transactional records with acks=0.
+pub fn downgrade_delivery(mut p: kafka.TransactionalProducer) {
+    p.config.delivery = .FireAndForget
+}
+
+/// Renaming the transactional id would write under an id whose epoch the producer doesn't hold.
+pub fn rename_transactional_id(mut p: kafka.TransactionalProducer) {
+    p.transactional_id = "other"
+}
+
+pub fn stretch_transaction_timeout(mut p: kafka.TransactionalProducer) {
+    p.transaction_timeout_ms = 1
+}
+
+/// Seeking the inner consumer would skip the group's lease and offset bookkeeping.
+pub fn seek_behind_the_group(mut g: kafka.GroupConsumer) {
+    g.consumer.seek("t", 0, 0)
+}
+
+pub fn switch_group(mut g: kafka.GroupConsumer) {
+    g.group.group_id = "other"
+}
+
+pub fn resubscribe_quietly(mut g: kafka.GroupConsumer) {
+    g.topics.push("other")
+}
+
+/// Switching an idempotent producer off between sends.
+pub fn downgrade_producer(mut p: kafka.Producer) {
+    p.config.delivery = .Leader
+}
+
+pub fn move_positions(mut cons: kafka.Consumer) {
+    cons.positions.clear()
+}
+
+pub fn reconfigure_client(mut c: kafka.Client) {
+    c.config.client_id = "other"
+}

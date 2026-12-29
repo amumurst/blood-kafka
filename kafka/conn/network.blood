@@ -6,10 +6,11 @@ namespace kafka
 
 /// One connection to one broker, as handed out by a `Network` layer. Must go back to `Network.close`.
 pub linear struct Link {
-    pub host: str
-    pub port: u16
-    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known.
-    pub node_id: i32
+    priv host: str
+    priv port: u16
+    /// The broker's node id, or -1 for a bootstrap connection made before metadata is known. The client's
+    /// connection pool finds links by it.
+    priv node_id: i32
     priv live: Option<Connection> = .None
     /// For memory links: the id the memory broker knows this link by.
     priv memory_id: u64 = 0

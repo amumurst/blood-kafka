@@ -580,6 +580,14 @@ On older brokers, some features are missing:
 - Before Kafka 2.5, InitProducerId can't bump the epoch of a known producer id. A producer that has to recover
   starts again with a new id.
 
+## Sealed state
+
+Fields that hold a guarantee are `priv`: other packages can read them but can't write or borrow them mutably.
+So `p.config.delivery = .FireAndForget` on a `TransactionalProducer` (transactional records with acks=0),
+`g.consumer.seek(..)` on a `GroupConsumer` (around the group's lease and offset bookkeeping), or changing a
+`Producer`'s delivery, a `Consumer`'s positions or a `Client`'s configuration doesn't compile
+(`sealed_field_write`). `tools/compile-fail/check.sh` checks that each of these is refused, and CI runs it.
+
 ## Testing without a broker
 
 The client reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application

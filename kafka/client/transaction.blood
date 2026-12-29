@@ -53,11 +53,14 @@ pub linear struct Txn {
 
 /// A producer for one `transactional_id`, made ready by `init`. Starting another producer with the
 /// same id fences this one, so a restarted instance can't race with a zombie. Linear: `close` it.
+///
+/// Its fields are sealed: changing the delivery, the transactional id or the timeout of a producer the
+/// coordinator already knows would break the guarantees above.
 pub linear struct TransactionalProducer {
-    pub config: ProducerConfig
-    pub transactional_id: str
+    priv config: ProducerConfig
+    priv transactional_id: str
     /// The coordinator aborts a transaction left open longer than this.
-    pub transaction_timeout_ms: i32
+    priv transaction_timeout_ms: i32
     priv identity: ProducerIdentity = ProducerIdentity { producer_id: -1, epoch: -1 }
     priv sequences: Map<str, i32> = Map.new()
     priv coordinator: i32 = -1
@@ -92,6 +95,11 @@ pub fn TransactionalProducer.state(p: TransactionalProducer) -> TxnState {
 
 pub fn TransactionalProducer.producer_id(p: TransactionalProducer) -> i64 {
     p.identity.producer_id
+}
+
+/// The transactional id this producer registered with its coordinator.
+pub fn TransactionalProducer.transactional_id(p: TransactionalProducer) -> str {
+    p.transactional_id.clone()
 }
 
 /// Starts a transaction. If the previous one failed, aborts it first. Fails if the producer was fenced

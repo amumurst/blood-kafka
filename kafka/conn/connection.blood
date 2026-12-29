@@ -73,12 +73,12 @@ pub linear struct Connection {
     priv next_correlation_id: i32
     priv timeout_ms: u64
     priv raw_fd: i32
-    pub client_id: str
-    pub host: str
-    pub port: u16
+    priv client_id: str
+    priv host: str
+    priv port: u16
     /// The broker's node id, or -1 for a bootstrap connection made before metadata is known.
-    pub node_id: i32
-    pub is_tls: bool
+    priv node_id: i32
+    priv is_tls: bool
 }
 
 fn io_error(op: str, e: std.sys.IoError) -> ConnectionError {

@@ -93,8 +93,9 @@ struct Liveness {
 
 /// Records lent out by `GroupConsumer.poll`. Must end in `done`, `done_through` or `release`.
 pub linear struct Lease {
-    /// In offset order per partition. Borrowed from the consumer: no copies.
-    pub records: view Vec<ConsumerRecord>
+    /// In offset order per partition. Borrowed from the consumer: no copies. `done_through(i)` counts
+    /// positions in it, so it is sealed.
+    priv records: view Vec<ConsumerRecord>
     /// Set when this `poll` rejoined the group.
     pub rebalance: Option<Rebalance>
     priv seq: u64
@@ -108,10 +109,12 @@ pub linear struct Processed {
     priv live: Liveness
 }
 
+/// A member of a consumer group. Its fields are sealed: the consumer inside is driven only through the
+/// group's own `poll`, `seek`, `pause` and `resume`, which keep the leases and offsets in step.
 pub linear struct GroupConsumer {
-    pub group: GroupConfig
-    pub consumer: Consumer
-    pub topics: Vec<str>
+    priv group: GroupConfig
+    priv consumer: Consumer
+    priv topics: Vec<str>
     priv live: Liveness
     priv joined: bool = false
     /// Fetched, not yet lent out.

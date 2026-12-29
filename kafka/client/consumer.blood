@@ -48,9 +48,11 @@ pub struct Position {
     pub paused: bool = false
 }
 
+/// A consumer of manually assigned partitions. Its positions change only through `assign`, `seek`,
+/// `pause`, `resume` and `poll`.
 pub struct Consumer {
-    pub config: ConsumerConfig
-    pub positions: Vec<Position>
+    priv config: ConsumerConfig
+    priv positions: Vec<Position>
 }
 
 pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {

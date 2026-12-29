@@ -56,8 +56,10 @@ pub struct TopicInfo {
     pub partitions: Vec<PartitionInfo>
 }
 
+/// A client of one cluster: metadata cache and connection pool. Its configuration is fixed at `connect`,
+/// because changing it later would apply only to connections opened afterwards.
 pub linear struct Client {
-    pub config: ClientConfig
+    priv config: ClientConfig
     priv conns: Vec<Link>
     priv brokers: Map<i32, BrokerAddress>
     priv topics: Map<str, TopicInfo>
