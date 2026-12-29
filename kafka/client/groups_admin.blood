@@ -202,6 +202,7 @@ priv fn consumer_protocol_group(group_id: str) -> Option<GroupDescription> needs
         .Ok(d) => d
         .Err(ClientError.Broker { error: .GroupIdNotFound, .. }) => return .None
         .Err(ClientError.Unsupported { .. }) => return .None                 // before Kafka 4.0: there are none
+        .Err(ClientError.Broker { error: .UnsupportedVersion, .. }) => return .None   // the consumer protocol switched off, as in Kafka 3.x
         .Err(e) => fail e
     }
     let members: Vec<MemberDescription> = [MemberDescription {
@@ -437,7 +438,8 @@ priv fn described_partitions(ts: [kafka.protocol.DescribedTopicPartitions]) -> V
 
 /// Describes a group whose members speak the consumer group protocol (`GroupProtocol.Consumer`),
 /// with ConsumerGroupDescribe: its state, epochs, server assignor, and each member with what it owns
-/// and what it is meant to own. Needs Kafka 4.0 or newer (`ClientError.Unsupported` otherwise). A
+/// and what it is meant to own. Needs Kafka 4.0 or newer (`ClientError.Unsupported` otherwise; Kafka 3.x,
+/// or a broker with the consumer protocol switched off, may answer UNSUPPORTED_VERSION instead). A
 /// classic group, or none, fails with GROUP_ID_NOT_FOUND. `describe_groups` describes groups of
 /// either protocol, with less detail (no epochs or target assignments).
 pub fn describe_consumer_group(group_id: str) -> ConsumerGroupDescription needs { Kafka } fails { ClientError } {
