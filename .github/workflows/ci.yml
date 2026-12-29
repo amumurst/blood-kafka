@@ -68,3 +68,6 @@ jobs:
 
       - name: Code that must not compile doesn't (sealed, private, linear)
         run: tools/compile-fail/check.sh
+
+      - name: Documentation snippets match the code they quote
+        run: tools/check-snippets.sh
