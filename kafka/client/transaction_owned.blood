@@ -26,6 +26,7 @@ pub linear struct OwnedTxn {
 
 /// The result of `TransactionalProducer.open`.
 pub enum Opened {
+    /// The transaction is open; send in it with `txn`, then end it with `commit`, `commit_with` or `abort`.
     Open { txn: OwnedTxn }
     /// The transaction couldn't start (for example, aborting the previous failed one didn't get through).
     /// The producer is back, unchanged.
@@ -36,6 +37,7 @@ pub enum Opened {
 
 /// How an `OwnedTxn` ended.
 pub enum Ended {
+    /// Its records (and offsets) are visible; the producer is back for the next transaction.
     Committed { producer: TransactionalProducer }
     /// Rolled back: on request (`reason` is `.None`), or because the transaction failed (`reason` says
     /// why). If the abort itself didn't get through, the producer is `MustAbort` and the next `open`

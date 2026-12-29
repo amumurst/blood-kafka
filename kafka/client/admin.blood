@@ -6,6 +6,7 @@ namespace kafka
 pub enum Partitions {
     /// The broker's `num.partitions` (Kafka 2.4 or newer).
     BrokerDefault
+    /// Exactly this many.
     Count(PartitionCount)
 }
 
@@ -14,6 +15,7 @@ pub enum Partitions {
 pub enum Replication {
     /// The broker's `default.replication.factor` (Kafka 2.4 or newer).
     BrokerDefault
+    /// Exactly this many replicas, the leader included.
     Factor(ReplicaCount)
 }
 

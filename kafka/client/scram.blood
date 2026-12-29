@@ -2,6 +2,8 @@
 /// Kafka runs inside SaslAuthenticate. Channel binding is not used (`n,,`), as in Kafka.
 namespace kafka
 
+/// The SCRAM hash for `Sasl.Scram`: `SCRAM-SHA-256` or `SCRAM-SHA-512`, whichever the broker's
+/// listener has enabled for the user.
 @derive(Copy)
 pub enum ScramMechanism { Sha256, Sha512 }
 
@@ -13,6 +15,7 @@ pub fn ScramMechanism.name(m: ScramMechanism) -> str {
     }
 }
 
+/// A SCRAM exchange that went wrong. It reaches the caller as `ClientError.Auth`.
 pub struct ScramError {
     pub reason: str
 }

@@ -4,7 +4,10 @@
 /// stops answering fails the request with `TimedOut` instead of hanging the client.
 namespace kafka
 
+/// Why talking to a broker failed at the connection level. It reaches callers inside
+/// `ClientError.Connection`, and the client retries it.
 pub enum ConnectionError {
+    /// The host name didn't resolve.
     Resolve { host: str, reason: str }
     /// The operating system refused a socket operation; `kind` says how.
     Io { op: str, kind: std.sys.IoKind }
@@ -18,6 +21,7 @@ pub enum ConnectionError {
     Tls { reason: str }
 }
 
+/// The failure in one sentence. For `Closed` it suggests checking the TLS and SASL settings.
 pub fn ConnectionError.show(e: ConnectionError) -> str {
     match e {
         .Resolve { host, reason } => "resolving $host: $reason"

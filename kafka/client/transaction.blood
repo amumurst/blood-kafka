@@ -17,6 +17,7 @@ namespace kafka
 pub enum TxnState {
     /// Between transactions.
     Ready
+    /// A transaction is open.
     InTransaction
     /// A transaction failed and isn't aborted yet (or its abort didn't get through). The next transaction
     /// aborts it first.

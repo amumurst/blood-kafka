@@ -15,6 +15,8 @@
 /// record is a bug in the caller, not in the record, so it traps (`requires`).
 namespace kafka
 
+/// A topic name with the types of its keys and values. `writer` builds its records, `decode` turns a
+/// consumed record into a `TypedRecord<K, V>` or an `Undecodable`.
 pub struct Topic<K, V> {
     pub name: str
 }
@@ -53,6 +55,7 @@ pub struct Undecodable {
     pub error: kafka.format.Error
 }
 
+/// Where the record is, which part failed, and why, in one sentence.
 pub fn Undecodable.show(u: Undecodable) -> str {
     "${u.record.topic}-${u.record.partition}@${u.record.offset}: ${u.part.name()}: ${u.error.show()}"
 }

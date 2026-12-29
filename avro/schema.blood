@@ -2,11 +2,14 @@
 /// type used twice, or a record that contains itself, is one node referred to from several places.
 namespace avro
 
+/// An Avro schema, as built by `@derive(avro.Avro)`, by the constructors below, or by `Schema.parse`
+/// from JSON. The nodes are private; walk them with `root` and `node`.
 pub struct Schema {
     priv nodes: Vec<Node>
     priv root: u64
 }
 
+/// One node of a `Schema`. Nodes refer to their children by index; read them with `Schema.node`.
 pub enum Node {
     Null
     Boolean
@@ -29,6 +32,7 @@ pub enum Node {
     Logical { kind: Logical, base: u64 }
 }
 
+/// The unit of a timestamp or time of day: milliseconds, microseconds or nanoseconds.
 @derive(Copy, Eq, Show)
 pub enum Unit {
     Millis
@@ -70,6 +74,7 @@ pub fn Logical.name(l: Logical) -> str {
     }
 }
 
+/// A record field in a `Node.Record`: its name, the index of its schema node, its default and aliases.
 pub struct FieldDef {
     pub name: str
     /// Index of the field's schema node.
@@ -88,27 +93,39 @@ pub struct NamedSchema {
     pub aliases: Vec<str> = []
 }
 
+/// A schema of the one node `node`, which must not refer to other nodes.
 pub fn Schema.primitive(move node: Node) -> Schema {
     Schema { nodes: [node], root: 0 }
 }
 
+/// Avro's `null`.
 pub fn Schema.null() -> Schema { Schema.primitive(.Null) }
+/// Avro's `boolean`.
 pub fn Schema.boolean() -> Schema { Schema.primitive(.Boolean) }
+/// Avro's `int`: 32 bits.
 pub fn Schema.int() -> Schema { Schema.primitive(.Int) }
+/// Avro's `long`: 64 bits.
 pub fn Schema.long() -> Schema { Schema.primitive(.Long) }
+/// Avro's `float`: 32 bits.
 pub fn Schema.float() -> Schema { Schema.primitive(.Float) }
+/// Avro's `double`: 64 bits.
 pub fn Schema.double() -> Schema { Schema.primitive(.Double) }
+/// Avro's `bytes`.
 pub fn Schema.bytes() -> Schema { Schema.primitive(.Bytes) }
+/// Avro's `string`: UTF-8.
 pub fn Schema.string() -> Schema { Schema.primitive(.String) }
 
+/// An enum named `name` (its full name) with `symbols`.
 pub fn Schema.enumeration(name: str, symbols: Vec<str>) -> Schema {
     Schema.primitive(.Enum { name: name.clone(), symbols: symbols.clone() })
 }
 
+/// A fixed of `size` bytes named `name` (its full name).
 pub fn Schema.fixed(name: str, size: u64) -> Schema {
     Schema.primitive(.Fixed { name: name.clone(), size })
 }
 
+/// An array of `items`.
 pub fn Schema.array(items: Schema) -> Schema {
     let nodes: Vec<Node> = []
     let at = append(mut nodes, items)
@@ -116,6 +133,7 @@ pub fn Schema.array(items: Schema) -> Schema {
     Schema { nodes, root: nodes.len() - 1 }
 }
 
+/// A map from strings to `values`.
 pub fn Schema.map(values: Schema) -> Schema {
     let nodes: Vec<Node> = []
     let at = append(mut nodes, values)
@@ -123,6 +141,7 @@ pub fn Schema.map(values: Schema) -> Schema {
     Schema { nodes, root: nodes.len() - 1 }
 }
 
+/// A union of `branches`, in order. A value is written with the index of its branch.
 pub fn Schema.union(branches: Vec<Schema>) -> Schema {
     let nodes: Vec<Node> = []
     let at: Vec<u64> = []
@@ -133,6 +152,7 @@ pub fn Schema.union(branches: Vec<Schema>) -> Schema {
     Schema { nodes, root: nodes.len() - 1 }
 }
 
+/// A record named `name` (its full name, `shop.Order`) with `fields` in order.
 pub fn Schema.record(name: str, fields: Vec<NamedSchema>) -> Schema {
     let nodes: Vec<Node> = []
     let defs: Vec<FieldDef> = []
@@ -176,6 +196,7 @@ priv fn named_root(s: Schema) -> u64 {
     }
 }
 
+/// The logical type `kind` on `base`: the same bytes as `base`, read as a date, a decimal and so on.
 pub fn Schema.logical(kind: Logical, base: Schema) -> Schema {
     let nodes: Vec<Node> = []
     let at = append(mut nodes, base)
@@ -244,10 +265,12 @@ priv fn shifted(n: Node, by: u64) -> Node {
     }
 }
 
+/// The index of the schema's top node, to start a walk with `node`.
 pub fn Schema.root(s: Schema) -> u64 {
     s.root
 }
 
+/// The node at index `at`.
 pub fn Schema.node(s: Schema, at: u64) -> Node {
     s.nodes[at].clone()
 }

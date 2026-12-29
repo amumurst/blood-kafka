@@ -80,6 +80,7 @@ priv fn check_group(g: GroupConfig) fails { ClientError } {
 /// What a heartbeat tells the caller about group membership.
 @derive(Copy, Eq, Show)
 pub enum Membership {
+    /// The member is in the group and still owns its partitions.
     Stable
     /// A rebalance started or the member was removed. Commit what's done; the next `poll` rejoins.
     Rebalancing
@@ -88,6 +89,7 @@ pub enum Membership {
 /// The outcome of `commit`.
 @derive(Copy, Eq, Show)
 pub enum Commit {
+    /// The offsets are committed in the group.
     Committed
     /// The progress belongs to a lease a later `poll` superseded. Nothing was committed, and its records
     /// were or will be delivered again.
@@ -247,10 +249,14 @@ pub fn GroupConsumer.new(move group: GroupConfig) -> GroupConsumer fails { Clien
     GroupConsumer { group, consumer, live }
 }
 
+/// The id the group coordinator gave this member when it joined (the first `poll` joins). Empty while it
+/// has none: before joining, and after it was removed from the group.
 pub fn GroupConsumer.member_id(g: GroupConsumer) -> str {
     g.live.member.id()
 }
 
+/// The group generation this member's assignment belongs to; it goes up with every rebalance. -1 while
+/// the member has no assignment.
 pub fn GroupConsumer.generation_id(g: GroupConsumer) -> i32 {
     g.live.member.generation()
 }
@@ -513,6 +519,7 @@ pub fn GroupConsumer.pause(mut g: GroupConsumer, topic: str, partition: i32) {
     g.consumer.pause(topic, partition)
 }
 
+/// Fetches a paused partition again, from its position.
 pub fn GroupConsumer.resume(mut g: GroupConsumer, topic: str, partition: i32) {
     g.consumer.resume(topic, partition)
 }
@@ -563,6 +570,7 @@ pub fn Lease.len(l: Lease) -> u64 {
     l.records.len()
 }
 
+/// Whether the poll returned no records. An empty lease must still be handed back.
 pub fn Lease.is_empty(l: Lease) -> bool {
     l.records.is_empty()
 }

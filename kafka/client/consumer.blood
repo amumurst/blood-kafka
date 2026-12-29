@@ -19,8 +19,12 @@ pub enum StartFrom {
 /// What to do when a position is outside the partition's log (`auto.offset.reset`).
 @derive(Copy, Eq)
 pub enum OffsetReset {
+    /// Move to the log start (Java's `earliest`).
     Earliest
+    /// Move to the end of the log: only records written from now on (Java's `latest`).
     Latest
+    /// Fail the poll with `OFFSET_OUT_OF_RANGE` (Java's `none`). A group with no committed offset still
+    /// starts from the log start.
     Fail
 }
 
@@ -49,6 +53,8 @@ priv const FETCH_MAX_BYTES: ByteCount = 52_428_800
 priv const PARTITION_MAX_BYTES: ByteCount = 1_048_576
 priv const MAX_POLL_RECORDS: RecordCount = 500
 
+/// Fetch settings for a `Consumer`, and for the consumer inside a `GroupConsumer`. Every field has a
+/// default; all but `reset` match the Java client.
 pub struct ConsumerConfig {
     /// `fetch.max.wait.ms`: how long a broker may hold a fetch while it has less than `min_bytes`.
     pub max_wait: std.time.Duration = std.time.millis(500)
@@ -72,6 +78,8 @@ pub struct ConsumerConfig {
     pub rack: str = ""
 }
 
+/// A record as fetched: where it is (topic, partition, offset), its timestamp in milliseconds since the
+/// epoch, and its raw key, value and headers. Decode it with a `Topic<K, V>`.
 pub struct ConsumerRecord {
     pub topic: str
     pub partition: i32
@@ -109,6 +117,7 @@ pub struct Consumer {
     priv positions: Vec<Position>
 }
 
+/// A consumer with no partitions assigned. Nothing is fetched until `assign` and `poll`.
 pub fn Consumer.new(move config: ConsumerConfig) -> Consumer {
     Consumer { config, positions: [] }
 }
@@ -139,6 +148,7 @@ pub fn Consumer.assign(mut cons: Consumer, topic: str, partitions: Option<Vec<i3
     }
 }
 
+/// Stops consuming a partition and forgets its position.
 pub fn Consumer.unassign(mut cons: Consumer, topic: str, partition: i32) {
     cons.positions.retain { p => !(p.topic == topic && p.partition == partition) }
 }
@@ -153,6 +163,7 @@ pub fn Consumer.position(cons: Consumer, topic: str, partition: i32) -> Option<i
     .None
 }
 
+/// Continues an assigned partition from `offset`. A partition that isn't assigned is left alone.
 pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64) {
     for p in mut cons.positions {
         if p.topic == topic && p.partition == partition {
@@ -180,6 +191,7 @@ pub fn Consumer.pause(mut cons: Consumer, topic: str, partition: i32) {
     cons.set_paused(topic, partition, true)
 }
 
+/// Fetches a paused partition again, from where it stopped.
 pub fn Consumer.resume(mut cons: Consumer, topic: str, partition: i32) {
     cons.set_paused(topic, partition, false)
 }

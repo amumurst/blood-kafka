@@ -2,6 +2,8 @@
 /// the encoder writes. A union has no value of its own: it holds whichever branch's value it holds.
 namespace avro
 
+/// An Avro value without a Blood type, read with or written for a `Schema`. `Avro.to_avro` and
+/// `from_avro` convert a typed value to and from it.
 @derive(Eq)
 pub enum Value {
     Null
@@ -29,12 +31,14 @@ pub enum Value {
     Decimal { unscaled: i64, scale: u32 }
 }
 
+/// One field of a `Value.Record`.
 @derive(Eq)
 pub struct FieldValue {
     pub name: str
     pub value: Value
 }
 
+/// One entry of a `Value.Map`.
 @derive(Eq)
 pub struct MapEntry {
     pub key: str

@@ -21,6 +21,8 @@ pub linear struct Link {
     priv versions: kafka.protocol.Versions = kafka.protocol.Versions.none()
 }
 
+/// How the client reaches brokers. Provide `Network.Live` for real brokers or `Network.Memory` for the
+/// in-process test broker, next to `Kafka.Live`. Application code never calls it directly.
 pub service Network {
     /// Connects to `node` at `host`:`port`; `node` is `.None` for a bootstrap server.
     fn open(host: str, port: u16, node: Option<kafka.protocol.NodeId>, options: ConnectOptions) -> Link fails { ConnectionError };

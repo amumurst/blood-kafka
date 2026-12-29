@@ -2,12 +2,14 @@
 /// client equivalent; durations are `std.time.Duration` and turn into milliseconds only on the wire.
 namespace kafka
 
+/// A broker's host and port, as in a bootstrap list.
 @derive(Eq)
 pub struct BrokerAddress {
     pub host: str
     pub port: u16
 }
 
+/// `host:port`.
 pub fn BrokerAddress.show(a: BrokerAddress) -> str {
     "${a.host}:${a.port}"
 }
@@ -55,6 +57,8 @@ pub enum Sasl {
     Scram { mechanism: ScramMechanism, username: str, password: std.Redacted<str> }
 }
 
+/// How to reach one cluster: the bootstrap servers, timeouts, TLS and SASL, and retries. Give it to
+/// `Kafka.Live`; only `bootstrap` is required. `ClientConfig.from_env` reads it from environment variables.
 pub struct ClientConfig {
     /// `bootstrap.servers`: `host:port[,host:port...]`, parsed when `Kafka.Live` starts.
     pub bootstrap: str

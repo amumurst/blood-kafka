@@ -1,19 +1,23 @@
 /// The "range" partition assignor, matching the Java client's `RangeAssignor` (without rack awareness).
 namespace kafka
 
+/// The assignor's protocol name in JoinGroup, the same as the Java client's, so both can share a group.
 pub const RANGE: str = "range"
 
+/// A group member and the topics it subscribes to, as `range_assign` takes it.
 pub struct MemberSubscription {
     pub member_id: str
     pub group_instance_id: Option<str>
     pub topics: Vec<str>
 }
 
+/// The partitions `range_assign` gives one member.
 pub struct MemberAssignment {
     pub member_id: str
     pub partitions: Vec<kafka.protocol.TopicPartitions>
 }
 
+/// How many partitions a topic has, as `range_assign` takes it.
 pub struct TopicPartitionCount {
     pub topic: str
     pub partitions: u32

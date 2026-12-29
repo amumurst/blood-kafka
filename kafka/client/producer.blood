@@ -1,6 +1,8 @@
 /// Producing: partitioning, batches and requests by size, retries until a delivery deadline.
 namespace kafka
 
+/// A record to send: its topic, and optionally a partition, key, value, headers and timestamp. A record
+/// with a key and no value is a tombstone on a compacted topic.
 pub struct ProducerRecord {
     pub topic: str
     /// `.None` lets the partitioner choose: by key hash like the Java client, or round-robin without a key.
@@ -124,6 +126,7 @@ priv fn produce_config(config: ProducerConfig) -> ProduceConfig {
     }
 }
 
+/// Where `Producer.send` wrote a record: its partition, offset and timestamp.
 @derive(Copy, Eq, Show)
 pub struct RecordMetadata {
     pub partition: i32
@@ -152,6 +155,7 @@ pub struct SendError {
     pub in_doubt: Vec<ProducerRecord>
 }
 
+/// How many records were written, how many weren't, how many are in doubt, and why, in one sentence.
 pub fn SendError.show(e: SendError) -> str {
     let written: u64 = 0
     for w in e.written {

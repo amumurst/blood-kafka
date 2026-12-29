@@ -44,8 +44,11 @@ pub enum Event {
 /// How a transaction ended, for `Event.TransactionEnded`.
 @derive(Copy, Eq, Show)
 pub enum TxnEnd {
+    /// Its records and offsets are visible (`TxnOutcome.Committed`).
     Committed
+    /// Rolled back (`TxnOutcome.Aborted`).
     Aborted
+    /// Another producer took over the transactional id (`TxnOutcome.Fenced`).
     Fenced
     /// The commit's result couldn't be learned (`TxnOutcome.InDoubt`).
     InDoubt

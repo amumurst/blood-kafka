@@ -3,24 +3,33 @@
 /// Producers, consumers and admin calls say `needs { Kafka }` and never see a connection.
 namespace kafka
 
+/// Why a client call failed. Each kind of failure is a variant, so match it to react instead of parsing
+/// a message; `show()` says it in a sentence and `is_retriable()` whether trying again may help.
 pub enum ClientError {
+    /// The socket, DNS, TLS or framing failed. Retriable: the client retries after a metadata refresh.
     Connection { error: ConnectionError }
     /// A broker answered with an error code.
     Broker { context: str, error: kafka.protocol.ErrorCode, message: Option<str> }
     /// A broker's response could not be decoded.
     Decode { context: str, error: kafka.wire.Error }
+    /// A fetched record batch is corrupt (CRC, lengths, compression). Fetching again returns the same bytes.
     Records { error: kafka.records.Error }
+    /// A setting that can't work, such as a bootstrap list that doesn't parse; `error.reason` says which.
     Config { error: ConfigError }
+    /// The cluster doesn't list the topic (yet). Retriable: a producer waits up to `max_block` for it.
     UnknownTopic { topic: str }
     /// The broker and the client have no version of an API in common (Kafka 2.1 or newer is required),
     /// or none new enough for a feature.
     Unsupported { error: kafka.protocol.Unsupported }
+    /// SASL failed: the broker refused the mechanism or the credentials, or the SCRAM server signature
+    /// didn't check out.
     Auth { reason: str }
     /// A record that can never be sent: as a batch of one it is `size` bytes, more than `limit`, the
     /// producer's `max_request_size`.
     RecordTooLarge { size: u64, limit: u64 }
 }
 
+/// The failure in one sentence, for logs and operators.
 pub fn ClientError.show(e: ClientError) -> str {
     match e {
         .Connection { error } => error.show()
@@ -48,6 +57,7 @@ pub fn ClientError.is_retriable(e: ClientError) -> bool {
     }
 }
 
+/// One partition in the cluster metadata: its number, its leader and the leader's epoch.
 @derive(Copy, Eq)
 pub struct PartitionInfo {
     pub partition: i32
@@ -56,6 +66,7 @@ pub struct PartitionInfo {
     pub leader_epoch: i32
 }
 
+/// A topic in the cluster metadata, with its partitions, as `Kafka.topic` and `list_topics` give it.
 pub struct TopicInfo {
     pub name: str
     /// Sorted by partition number; index `i` is partition `i`.

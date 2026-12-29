@@ -4,6 +4,8 @@
 /// registry does by default, for tests.
 namespace kafka.avro
 
+/// Why a schema registry call failed. A registry failure is about the registry, not a record: retry
+/// `Unreachable`, and fix the schema or the setup for the rest.
 pub enum RegistryError {
     /// The registry couldn't be reached or answered with a server error. Worth retrying.
     Unreachable { reason: str }
@@ -17,6 +19,7 @@ pub enum RegistryError {
     Unusable { reason: str }
 }
 
+/// The failure in one sentence.
 pub fn RegistryError.show(e: RegistryError) -> str {
     match e {
         .Unreachable { reason } => "schema registry unreachable: $reason"
@@ -58,6 +61,8 @@ pub struct SubjectVersion {
     pub references: Vec<SchemaReference> = []
 }
 
+/// A Confluent-compatible schema registry. Provide `Registry.Live(url)` for a real one or
+/// `Registry.Memory` for tests; `kafka.avro.writer` and `kafka.avro.decode` use it.
 pub service Registry {
     /// The id of `schema` under `subject`, registering it as the subject's next version if it isn't
     /// one yet (`POST /subjects/{subject}/versions`). Fails with `Rejected` if the subject's

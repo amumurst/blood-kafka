@@ -98,6 +98,10 @@ pub struct AvroAttrs {
     pub fallback: bool = false
 }
 
+/// A type with an Avro schema and an encoding in it. `@derive(avro.Avro)` writes it for structs and
+/// enums (see `AvroAttrs` for the attributes); hand-write it only for a type the derive can't describe.
+/// `avro_schema` is the schema, `to_avro`/`from_avro` convert through a `Value`, and `write_avro`/
+/// `read_avro` encode straight to and from bytes.
 @deriver(avro.derive_avro, attrs: avro.AvroAttrs, outputs: ["default", "const {T}_AVRO_SCHEMA", "const {T}_AVRO_DEFAULTS_FIT"], uses: [avro.Schema, avro.internal.field_schema, avro.internal.field_schema_with, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol, avro.internal.defaults_fit, avro.internal.field_opts, avro.internal.write_field, avro.internal.read_field, avro.internal.put_index, avro.internal.get_index])
 pub trait Avro {
     fn avro_schema() -> Schema;

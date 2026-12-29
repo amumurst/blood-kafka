@@ -27,7 +27,9 @@ namespace kafka
 
 /// The memory broker's first node: its id, host and port. Node `n` listens on `MEMORY_PORT + n - 1`.
 pub const MEMORY_NODE: kafka.protocol.NodeId = kafka.protocol.NodeId.new(1)
+/// The host name every memory broker node answers to.
 pub const MEMORY_HOST: str = "memory"
+/// The first memory node's port; node `n` listens on `MEMORY_PORT + n - 1`.
 pub const MEMORY_PORT: u16 = 9092
 
 /// The memory broker's first node as a bootstrap list, for a client over `Network.Memory`:
