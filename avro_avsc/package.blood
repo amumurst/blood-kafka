@@ -1,0 +1,7 @@
+/// `avro.avsc`: `.avsc` files both ways. Out: write and check the schemas of derived types. In:
+/// Blood source from `.avsc` files. The command line is the `avsc` package.
+Package {
+    name: "avro.avsc"
+    version: "0.1.0"
+    deps: [Dep { name: "avro", source: .Path { path: "../avro" } }]
+}

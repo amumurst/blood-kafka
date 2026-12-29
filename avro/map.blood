@@ -1,0 +1,31 @@
+/// Avro maps as `std.Map<str, V>`. Avro map keys are always strings. Entries are written in the
+/// map's order, and read in the order they were written.
+namespace avro
+
+impl<V: Avro> Avro for std.Map<str, V> {
+    fn avro_schema() -> Schema { Schema.map(V.avro_schema()) }
+    fn to_avro(x: std.Map<str, V>) -> Value {
+        let keys = x.keys_view()
+        let values = x.values_view()
+        let entries: Vec<MapEntry> = []
+        for i in 0u64..keys.len() {
+            entries.push(MapEntry { key: keys[i].clone(), value: V.to_avro(values[i]) })
+        }
+        .Map { entries }
+    }
+    fn from_avro(v: Value) -> std.Map<str, V> fails { AvroError } {
+        match v {
+            .Map { entries } => {
+                let out = std.Map.new<str, V>()
+                for e in entries {
+                    let value = try { V.from_avro(e.value)? } catch {
+                        bad => fail AvroError { reason: "[${e.key}]: ${bad.reason}" }
+                    }
+                    out.insert(e.key.clone(), value)
+                }
+                out
+            }
+            other => fail mismatch("map", other)
+        }
+    }
+}

@@ -1,0 +1,28 @@
+namespace avro
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Prices")
+pub struct Prices {
+    pub by_sku: std.Map<str, i64>
+    pub tags: Option<std.Map<str, Vec<str>>>
+}
+
+test "map: a std.Map<str, V> is an Avro map, and round trips in order" {
+    assert Prices.avro_schema().json() == "{\"name\":\"shop.Prices\",\"type\":\"record\",\"fields\":[{\"name\":\"by_sku\",\"type\":{\"type\":\"map\",\"values\":\"long\"}},{\"name\":\"tags\",\"type\":[\"null\",{\"type\":\"map\",\"values\":{\"type\":\"array\",\"items\":\"string\"}}],\"default\":null}]}"
+    let m = std.Map.new<str, i64>()
+    m.insert("b", 2)
+    m.insert("a", -1)
+    let tags = std.Map.new<str, Vec<str>>()
+    tags.insert("x", ["y", "z"])
+    let back = decode<Prices>(Prices.avro_schema(), encode(Prices { by_sku: m, tags: .Some(tags) })?)?
+    assert back.by_sku.keys() == ["b", "a"]
+    assert back.by_sku.get("a")? == -1 && back.by_sku.get("b")? == 2
+    let .Some(t) = back.tags else { assert false; return }
+    assert t.get("x")? == ["y", "z"]
+}
+
+test "map: a value that doesn't fit names its key" {
+    let s = Schema.parse("{\"type\":\"map\",\"values\":\"string\"}")?
+    let bad = try { let _ = decode<std.Map<str, i64>>(s, write(s, .Map { entries: [MapEntry { key: "k", value: .String { value: "v" } }] })?)?; "" } catch { e => e.reason }
+    assert bad == "[k]: expected long, got string"
+}

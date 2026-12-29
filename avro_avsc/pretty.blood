@@ -1,0 +1,204 @@
+/// `.avsc` text in the layout of Java's `Schema.toString(true)`: Jackson's pretty printer, short
+/// names with a `namespace` where it changes, and keys in Java's order.
+namespace avro.avsc
+
+/// What went wrong writing, checking or generating from `.avsc` files.
+pub struct AvscError {
+    pub reason: str
+}
+
+pub fn AvscError.show(e: AvscError) -> str {
+    e.reason.clone()
+}
+
+/// `s` as pretty JSON, laid out as Java's `Schema.toString(true)` lays it out, without a final
+/// newline. Fails if a field's default isn't JSON.
+pub fn pretty(s: avro.Schema) -> str fails { AvscError } {
+    let named: Vec<str> = []
+    let v = to_value(s, s.root(), "", mut named)?
+    let out = std.text.Builder.new()
+    print(mut out, v, 0)
+    out.to_str()
+}
+
+/// The contents of `s`'s `.avsc` file: `pretty(s)` and a newline.
+pub fn avsc_text(s: avro.Schema) -> str fails { AvscError } {
+    "${pretty(s)?}\n"
+}
+
+priv fn text(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+/// The part of a full name after the last dot: `Order` for `shop.Order`.
+pub fn short_name(full: str) -> str {
+    let i = try { full.rfind(".")? } catch { std.NotFound { .. } => return full.clone() }
+    full[i + 1..full.len()].clone()
+}
+
+/// The part of a full name before the last dot: `shop` for `shop.Order`, `""` for `Order`.
+pub fn namespace_of(full: str) -> str {
+    let i = try { full.rfind(".")? } catch { std.NotFound { .. } => return "" }
+    full[0..i].clone()
+}
+
+/// A reference to a named type already written: its short name inside its own namespace.
+priv fn reference(full: str, space: str) -> std.json.Value {
+    if namespace_of(full) == space { text(short_name(full)) } else { text(full) }
+}
+
+/// Writes `name` and, where it differs from the enclosing one, `namespace`; returns the namespace.
+priv fn push_name(mut o: std.json.ObjectBuilder, full: str, space: str) -> str {
+    let ns = namespace_of(full)
+    o.push("name", text(short_name(full)))
+    if ns != space {
+        o.push("namespace", text(ns))
+    }
+    ns
+}
+
+priv fn seen(mut named: Vec<str>, name: str) -> bool {
+    for n in named {
+        if n == name { return true }
+    }
+    named.push(name.clone())
+    false
+}
+
+priv fn push_logical(mut o: std.json.ObjectBuilder, kind: avro.Logical) {
+    o.push("logicalType", text(kind.name()))
+    if kind is .Decimal { precision, scale } {
+        o.push("precision", std.json.Value.from_u64(precision.to_u64()))
+        o.push("scale", std.json.Value.from_u64(scale.to_u64()))
+    }
+}
+
+priv fn default_value(d: str, record: str, field: str) -> std.json.Value fails { AvscError } {
+    try { std.json.Value.parse(d)? } catch {
+        std.json.Bad { .. } => fail AvscError { reason: "the default of $record.$field isn't JSON" }
+    }
+}
+
+priv fn to_value(s: avro.Schema, at: u64, space: str, mut named: Vec<str>) -> std.json.Value fails { AvscError } {
+    match s.node(at) {
+        .Null => text("null")
+        .Boolean => text("boolean")
+        .Int => text("int")
+        .Long => text("long")
+        .Float => text("float")
+        .Double => text("double")
+        .Bytes => text("bytes")
+        .String => text("string")
+        .Record { name, fields } => {
+            if seen(mut named, name) { return reference(name, space) }
+            let o = std.json.object()
+            o.push("type", text("record"))
+            let inner = push_name(mut o, name, space)
+            let list = std.buf.new<std.json.Value>()
+            for f in fields {
+                let fo = std.json.object()
+                fo.push("name", text(f.name))
+                fo.push("type", to_value(s, f.node, inner, mut named)?)
+                if f.default is .Some { value: d } {
+                    fo.push("default", default_value(d, name, f.name)?)
+                }
+                std.buf.push(mut list, fo.finish())
+            }
+            o.push("fields", .List { items: list })
+            o.finish()
+        }
+        .Enum { name, symbols } => {
+            if seen(mut named, name) { return reference(name, space) }
+            let o = std.json.object()
+            o.push("type", text("enum"))
+            let _ = push_name(mut o, name, space)
+            let list = std.buf.new<std.json.Value>()
+            for sym in symbols { std.buf.push(mut list, text(sym)) }
+            o.push("symbols", .List { items: list })
+            o.finish()
+        }
+        .Fixed { name, size } => {
+            if seen(mut named, name) { return reference(name, space) }
+            let o = std.json.object()
+            o.push("type", text("fixed"))
+            let _ = push_name(mut o, name, space)
+            o.push("size", std.json.Value.from_u64(size))
+            o.finish()
+        }
+        .Array { items } => {
+            let o = std.json.object()
+            o.push("type", text("array"))
+            o.push("items", to_value(s, items, space, mut named)?)
+            o.finish()
+        }
+        .Map { values } => {
+            let o = std.json.object()
+            o.push("type", text("map"))
+            o.push("values", to_value(s, values, space, mut named)?)
+            o.finish()
+        }
+        .Union { branches } => {
+            let list = std.buf.new<std.json.Value>()
+            for b in branches { std.buf.push(mut list, to_value(s, b, space, mut named)?) }
+            .List { items: list }
+        }
+        .Logical { kind, base } => {
+            let o = std.json.object()
+            match s.node(base) {
+                .Fixed { name, size } => {
+                    if seen(mut named, name) { return reference(name, space) }
+                    o.push("type", text("fixed"))
+                    let _ = push_name(mut o, name, space)
+                    o.push("size", std.json.Value.from_u64(size))
+                }
+                _ => o.push("type", to_value(s, base, space, mut named)?)
+            }
+            push_logical(mut o, kind)
+            o.finish()
+        }
+    }
+}
+
+priv fn indent(mut out: std.text.Builder, level: u64) {
+    for _ in 0u64..level { out.push_str("  ") }
+}
+
+/// Jackson's default pretty printer: objects one entry per line, `"key" : value`, two-space
+/// indents; arrays on one line as `[ a, b ]`, an object in one opening on the same line.
+priv fn print(mut out: std.text.Builder, v: std.json.Value, level: u64) {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            if n == 0 {
+                out.push_str("{ }")
+                return
+            }
+            out.push_str("{")
+            for i in 0u64..n {
+                if i > 0 { out.push_str(",") }
+                out.push_str("\n")
+                indent(mut out, level + 1)
+                out.push_str(std.json.encode(std.buf.get(keys, i)))
+                out.push_str(" : ")
+                print(mut out, std.buf.get(values, i), level + 1)
+            }
+            out.push_str("\n")
+            indent(mut out, level)
+            out.push_str("}")
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            if n == 0 {
+                out.push_str("[ ]")
+                return
+            }
+            out.push_str("[ ")
+            for i in 0u64..n {
+                if i > 0 { out.push_str(", ") }
+                print(mut out, std.buf.get(items, i), level)
+            }
+            out.push_str(" ]")
+        }
+        other => out.push_str(other.encode())
+    }
+}

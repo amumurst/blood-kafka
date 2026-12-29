@@ -1,0 +1,157 @@
+{
+  "type" : "record",
+  "name" : "Order",
+  "namespace" : "shop",
+  "fields" : [ {
+    "name" : "id",
+    "type" : "long"
+  }, {
+    "name" : "customerId",
+    "type" : "string"
+  }, {
+    "name" : "type",
+    "type" : "string"
+  }, {
+    "name" : "status",
+    "type" : {
+      "type" : "enum",
+      "name" : "Status",
+      "symbols" : [ "PLACED", "IN_TRANSIT", "Delivered" ]
+    }
+  }, {
+    "name" : "previous",
+    "type" : [ "null", "Status" ],
+    "default" : null
+  }, {
+    "name" : "lines",
+    "type" : {
+      "type" : "array",
+      "items" : {
+        "type" : "record",
+        "name" : "Line",
+        "fields" : [ {
+          "name" : "sku",
+          "type" : "string"
+        }, {
+          "name" : "quantity",
+          "type" : "int"
+        }, {
+          "name" : "price",
+          "type" : {
+            "type" : "bytes",
+            "logicalType" : "decimal",
+            "precision" : 9,
+            "scale" : 2
+          }
+        }, {
+          "name" : "tags",
+          "type" : {
+            "type" : "map",
+            "values" : "string"
+          }
+        } ]
+      }
+    }
+  }, {
+    "name" : "note",
+    "type" : [ "null", "string" ],
+    "default" : null
+  }, {
+    "name" : "placedAt",
+    "type" : {
+      "type" : "long",
+      "logicalType" : "timestamp-millis"
+    }
+  }, {
+    "name" : "shippedAt",
+    "type" : [ "null", {
+      "type" : "long",
+      "logicalType" : "timestamp-micros"
+    } ],
+    "default" : null
+  }, {
+    "name" : "day",
+    "type" : {
+      "type" : "int",
+      "logicalType" : "date"
+    }
+  }, {
+    "name" : "localTime",
+    "type" : {
+      "type" : "long",
+      "logicalType" : "local-timestamp-nanos"
+    }
+  }, {
+    "name" : "clock",
+    "type" : {
+      "type" : "long",
+      "logicalType" : "time-micros"
+    }
+  }, {
+    "name" : "ref",
+    "type" : {
+      "type" : "string",
+      "logicalType" : "uuid"
+    }
+  }, {
+    "name" : "payload",
+    "type" : "bytes"
+  }, {
+    "name" : "billing",
+    "type" : {
+      "type" : "record",
+      "name" : "Address",
+      "namespace" : "billing",
+      "fields" : [ {
+        "name" : "street",
+        "type" : "string"
+      }, {
+        "name" : "zip",
+        "type" : [ "null", "string" ],
+        "default" : null
+      } ]
+    }
+  }, {
+    "name" : "shipping",
+    "type" : [ "null", "billing.Address" ],
+    "default" : null
+  }, {
+    "name" : "discounts",
+    "type" : {
+      "type" : "array",
+      "items" : {
+        "type" : "bytes",
+        "logicalType" : "decimal",
+        "precision" : 5,
+        "scale" : 2
+      }
+    }
+  }, {
+    "name" : "weights",
+    "type" : {
+      "type" : "array",
+      "items" : "double"
+    }
+  }, {
+    "name" : "gift",
+    "type" : "boolean"
+  }, {
+    "name" : "ratio",
+    "type" : "float"
+  }, {
+    "name" : "counts",
+    "type" : {
+      "type" : "map",
+      "values" : "long"
+    }
+  }, {
+    "name" : "grid",
+    "type" : {
+      "type" : "array",
+      "items" : {
+        "type" : "array",
+        "items" : "int"
+      }
+    }
+  } ]
+}

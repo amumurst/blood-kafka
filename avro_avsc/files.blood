@@ -1,0 +1,159 @@
+/// A directory of `.avsc` files kept in step with Blood types: `write` writes one file per schema,
+/// `check` fails when a file has drifted from its type, and `sync` does one or the other.
+namespace avro.avsc
+
+/// The variable that makes `sync` write files instead of checking them.
+pub const WRITE_VAR: str = "AVRO_AVSC_WRITE"
+
+/// The file `s` goes in: `<full name>.avsc`, such as `shop.Order.avsc`.
+pub fn file_name(s: avro.Schema) -> str fails { AvscError } {
+    match s.node(s.root()) {
+        .Record { name, .. } | .Enum { name, .. } | .Fixed { name, .. } => "$name.avsc"
+        .Logical { base, .. } => match s.node(base) {
+            .Fixed { name, .. } => "$name.avsc"
+            _ => fail AvscError { reason: "only a record, an enum or a fixed has a name to give its file" }
+        }
+        _ => fail AvscError { reason: "only a record, an enum or a fixed has a name to give its file" }
+    }
+}
+
+priv struct Planned {
+    name: str
+    text: str
+}
+
+/// One file per schema. The same schema listed twice is one file; two different schemas with
+/// the same name fail.
+priv fn plan_files(schemas: Vec<avro.Schema>) -> Vec<Planned> fails { AvscError } {
+    let out: Vec<Planned> = []
+    for s in schemas {
+        let name = file_name(s)?
+        let text = avsc_text(s)?
+        let same: Option<bool> = for p in out {
+            if p.name == name { break .Some(p.text == text) }
+        } else { .None }
+        match same {
+            .Some(true) => {}
+            .Some(false) => fail AvscError { reason: "two different schemas both go in $name" }
+            .None => out.push(Planned { name, text })
+        }
+    }
+    out
+}
+
+priv fn io(e: std.sys.IoError) -> AvscError {
+    AvscError { reason: "${e.path}: ${e.kind.message()}" }
+}
+
+/// The `.avsc` files in `dir`, or none if it doesn't exist.
+priv fn existing(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return out }
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".avsc") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn planned_has(files: Vec<Planned>, name: str) -> bool {
+    for p in files {
+        if p.name == name { return true }
+    }
+    false
+}
+
+/// Writes each schema to `dir/<full name>.avsc` (see `pretty`), leaving files that already match
+/// untouched, and removes other `.avsc` files from `dir`: the directory belongs to these schemas.
+pub fn write(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { AvscError } {
+    let files = plan_files(schemas)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for name in existing(dir)? {
+            if !planned_has(files, name) { std.sys.Fs.remove(std.path.join(dir, name))? }
+        }
+        for f in files {
+            let path = std.path.join(dir, f.name)
+            let current: Option<str> = if std.sys.Fs.exists(path)? { .Some(std.bytes.to_str(std.sys.Fs.read(path)?) ?? "") } else { .None }
+            if current != .Some(f.text.clone()) { std.sys.write_text(path, f.text)? }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io(std.sys.IoError { kind, path })
+    }
+}
+
+/// Fails, listing every difference, unless `dir` holds exactly the files `write` would write:
+/// a file per schema with the same bytes, and no other `.avsc` files.
+pub fn check(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs } fails { AvscError } {
+    let files = plan_files(schemas)?
+    let problems: Vec<str> = []
+    try {
+        let present = existing(dir)?
+        for f in files {
+            let path = std.path.join(dir, f.name)
+            if !present.contains(f.name) {
+                problems.push("$path is missing")
+                continue
+            }
+            let found = std.bytes.to_str(std.sys.Fs.read(path)?) ?? ""
+            if found != f.text {
+                problems.push("$path ${difference(f.text, found)}")
+            }
+        }
+        for name in present {
+            if !planned_has(files, name) { problems.push("${std.path.join(dir, name)} has no type") }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io(std.sys.IoError { kind, path })
+    }
+    if problems.len() > 0 {
+        let list = std.text.join(problems, "\n  ")
+        fail AvscError { reason: "the .avsc files in $dir don't match the types (write them again with $WRITE_VAR=1):\n  $list" }
+    }
+}
+
+/// `write` if the environment variable `AVRO_AVSC_WRITE` is set to anything but `""` or `0`,
+/// otherwise `check`. Called from a test, `blood test` checks the files and
+/// `AVRO_AVSC_WRITE=1 blood test` rewrites them.
+pub fn sync(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs, std.sys.Env } fails { AvscError } {
+    let flag = std.sys.Env.var(WRITE_VAR) ?? ""
+    if flag != "" && flag != "0" {
+        write(dir, schemas)?
+    } else {
+        check(dir, schemas)?
+    }
+}
+
+/// How `found` differs from `want`, the text the type gives: whether the schema itself changed
+/// (another canonical form, so other bytes) and the first line that differs.
+priv fn difference(want: str, found: str) -> str {
+    let kind = try {
+        let a = avro.Schema.parse(want)?
+        let b = avro.Schema.parse(found)?
+        if a.canonical() == b.canonical() { "has the same canonical form, but defaults, logical types or layout differ" } else { "describes another schema (its canonical form differs)" }
+    } catch {
+        avro.AvroError { reason } => "doesn't parse ($reason)"
+    }
+    "$kind; ${first_difference(want, found)}"
+}
+
+/// The first line where `found` differs from `want`.
+pub fn first_difference(want: str, found: str) -> str {
+    let w = want.lines()
+    let f = found.lines()
+    let n = std.num.min(w.len(), f.len())
+    let at: u64 = for i in 0u64..n {
+        if w[i] != f[i] { break i }
+    } else { n }
+    let expected = if at < w.len() { w[at].trim() } else { "the end of the file" }
+    let got = if at < f.len() { f[at].trim() } else { "the end of the file" }
+    "line ${at + 1} should be `$expected`, not `$got`"
+}
+
+/// `sync` as a test assertion: a file that has drifted from its type fails the test, with `sync`'s
+/// message saying which file and how.
+pub fn assert_synced(dir: str, schemas: Vec<avro.Schema>) needs { std.sys.Fs, std.sys.Env, std.r#test.Asserts } {
+    try { sync(dir, schemas)? } catch {
+        AvscError { reason } => std.r#test.fail_msg(reason)
+    }
+}

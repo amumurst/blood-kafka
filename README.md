@@ -27,8 +27,8 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Admin: create and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: aliases, field
-defaults other than `null`, and `.avsc` files (see "To look into" below).
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: aliases and field
+defaults other than `null` (see "To look into" below).
 
 ## Consuming in a group
 
@@ -151,6 +151,7 @@ What the types and services enforce:
 | `avro.Bytes` | `bytes` (a `Vec<u8>` is an `array`, like any other `Vec`) |
 | `Option<T>` | `["null", T]`, default `null` |
 | `Vec<T>` | `array` |
+| `std.Map<str, V>` | `map` (entries in the map's order) |
 | a struct or payload-free enum with `@derive(avro.Avro)` | `record`, `enum` |
 | `std.time.Date` | `date` |
 | `std.time.Timestamp` | `timestamp-millis`; `@avro.Avro(unit: "micros")` or `"nanos"` for others |
@@ -207,13 +208,74 @@ values, so `AvroKeyTopic<i64, V>` reads `"int"` keys too. `kafka_avro/permutatio
 for data without a Blood type. Values go through `avro.Value` on the way to bytes, which costs an allocation per
 field. Writing straight from the type would be faster.
 
+### `.avsc` files
+
+Two more packages, both in Blood: `avro.avsc` is the library, `avsc` its command line.
+
+**Out, from types to `.avsc`.** `avro.avsc.write(dir, schemas)` writes each schema to `<dir>/<full name>.avsc`,
+laid out byte for byte as Java's `Schema.toString(true)` does (`avro.avsc.pretty`). `avro.avsc.check(dir, schemas)`
+fails when the directory doesn't hold exactly those files: one missing, one that differs, or an extra `.avsc` file
+nothing writes (the directory belongs to these schemas). Each difference says whether the canonical form changed
+(other bytes on the wire) or only defaults, logical types or layout, and shows the first line that differs. Put the
+check in a test, so CI fails when a committed `.avsc` drifts from its Blood type:
+
+```blood
+test "schemas/ matches the Avro types" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        avro.avsc.assert_synced("schemas", [Order.avro_schema(), Invoice.avro_schema()])
+    }
+}
+```
+
+```sh
+blood test -k schemas/                       # check: fails, naming each file that drifted
+AVRO_AVSC_WRITE=1 blood test -k schemas/     # write the files again
+```
+
+`assert_synced` is `avro.avsc.sync` as a test assertion: it checks, or writes when `AVRO_AVSC_WRITE` is set. Test
+paths are relative to the workspace root. The package depends on `avro.avsc` (a test dependency is enough).
+
+**In, from `.avsc` to Blood.** From the workspace root:
+
+```sh
+blood run avsc.main -- gen --namespace shop.schema --out shop/schema.blood schemas/shop.Order.avsc schemas/shop.Invoice.avsc
+blood run avsc.main -- check --namespace shop.schema --out shop/schema.blood schemas/shop.Order.avsc schemas/shop.Invoice.avsc
+blood run avsc.main -- pretty some.avsc      # print a schema in the layout `write` uses
+```
+
+`gen` writes the Blood source (to stdout without `--out`), and `check` exits 1 when the file isn't what `gen` would
+write, for CI. Each record becomes a `@derive(avro.Avro)` struct and each enum a payload-free enum, both with
+`@avro.Avro(name: "<full name>")`. Types come in the order the schemas first define them, and a named type shared
+by several files must be the same in each. The output depends only on the arguments, so it can be checked in.
+
+| Avro | Blood |
+|---|---|
+| `boolean`, `int`, `long`, `float`, `double`, `string` | `bool`, `i32`, `i64`, `f32`, `f64`, `str` |
+| `bytes` | `avro.Bytes` |
+| `["null", T]` | `Option<T>` |
+| `array`, `map` | `Vec<T>`, `std.Map<str, T>` |
+| `record`, `enum` | a struct, an enum, named by the Avro name without its namespace |
+| `date`, `uuid` (on a `string`) | `std.time.Date`, `std.Uuid` |
+| `timestamp-*`, `local-timestamp-*` | `std.time.Timestamp`, `std.time.DateTime`, with `unit` unless millis |
+| `time-millis`, `time-micros` | `std.time.TimeOfDay`, with `unit: "micros"` for micros |
+| `decimal` (on `bytes`) | `avro.Decimal` with `precision` and `scale` |
+
+Names: a type becomes PascalCase (`order_line` gives `OrderLine`), a field snake_case (`customerId` gives
+`customer_id`) and an enum symbol PascalCase (`IN_TRANSIT` gives `InTransit`), with `@avro.Avro(name: ..)` keeping the
+Avro name wherever it differs. A field named like a Blood keyword is written `r#type`. Namespaces are dropped from
+Blood type names, so two types with the same short name (`a.Address`, `b.Address`) fail instead of clashing.
+
+The generated types' schemas have the input's canonical form, and the same JSON when the input is in the form the
+derive writes. `avsc/testdata/shop.Order.avsc` covers every row: it generates `avsc/fixture/shop.blood`, and the
+types there write the file back byte for byte (`avsc/main_tests.blood`). What the derive can't express fails,
+naming the field: unions other than `["null", T]`, including `[T, "null"]` (null second reads other bytes), a
+`fixed` (also as a uuid or a decimal), a decimal above precision 38, and a record that contains itself. An `Option`
+field always has default `null`, so an input `["null", T]` without one gets it; other defaults are dropped, and kept
+in a doc comment, until the derive carries them. Docs and aliases in the input aren't carried over. Each file must be
+whole: a file that only refers to a type defined in another file doesn't parse.
+
 ### To look into
 
-- **Generating to and from `.avsc` files.** Out: write `T.avro_schema().json()` for every derived type into
-  `.avsc` files at build time, so other teams and tools get the schema without running the code. In: generate Blood
-  types from `.avsc` files. That would be a generator written in Blood, or a deriver that reads a schema file. That
-  way a schema owned elsewhere (a shared repo, the registry) becomes a type here, and a mismatch shows up at compile
-  time.
 - Aliases (renaming a field or type across versions) and field defaults other than `null`.
 
 ## Transactions
@@ -329,6 +391,8 @@ the layer can close a live link if one is ever handed to it; it opens no sockets
 | `kafka/partition.blood` | Key to partition mapping |
 | `kafka/memory/` | `Network.Memory`, an in-process broker for tests, and `MemoryControl` |
 | `avro/` | Package `avro`: schemas (parse, canonical form, compatibility), binary encoding, `@derive(avro.Avro)` |
+| `avro_avsc/` | Package `avro.avsc`: `.avsc` files both ways: the Java pretty layout, writing and drift checks, Blood source from schemas |
+| `avsc/` | Package `avsc`: the command line for `avro.avsc` (`blood run avsc.main -- gen`), and its generated fixture |
 | `kafka_avro/` | Package `kafka.avro`: the `Registry` service (`Live` over HTTP, `Memory`), Confluent framing, `AvroTopic` |
 
 ## Tests
@@ -405,6 +469,7 @@ scala tools/java-reference/records.scala    # murmur2 and record batches for eve
 scala tools/java-reference/messages.scala   # protocol requests and responses
 scala tools/java-reference/avro.scala       # Avro binary and canonical form (Apache Avro 1.12)
 scala tools/java-reference/avro-logical.scala   # logical types: dates, timestamps, times, uuid, decimal
+scala tools/java-reference/avsc-pretty.scala -- avro_avsc/testdata/java/layout.json   # Schema.toString(true)
 ```
 
 `read-ours.scala` goes the other way: it decodes batches this library wrote (`ours.txt`, one `BATCH <codec> <hex>` per

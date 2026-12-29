@@ -1,0 +1,11 @@
+/// `avsc`: the command line for `.avsc` files: Blood types from them (`gen`, `check`) and the pretty
+/// layout (`pretty`). Run it from the workspace root with `blood run avsc.main -- ...`.
+Package {
+    name: "avsc"
+    version: "0.1.0"
+    entry: "avsc.main"
+    deps: [
+        Dep { name: "avro", source: .Path { path: "../avro" } }
+        Dep { name: "avro.avsc", source: .Path { path: "../avro_avsc" } }
+    ]
+}
