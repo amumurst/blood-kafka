@@ -3,7 +3,7 @@ namespace avro
 
 priv struct Uses {
     field_schema: std.meta.Def
-    logical_field_schema: std.meta.Def
+    field_schema_with: std.meta.Def
     record_schema: std.meta.Def
     field_value: std.meta.Def
     record_value: std.meta.Def
@@ -12,12 +12,13 @@ priv struct Uses {
     symbol: std.meta.Def
     symbol_of: std.meta.Def
     unknown_symbol: std.meta.Def
+    defaults_fit: std.meta.Def
 }
 
 priv fn uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
     Uses {
         field_schema: std.meta.declared_use(s, "avro.internal.field_schema")?
-        logical_field_schema: std.meta.declared_use(s, "avro.internal.logical_field_schema")?
+        field_schema_with: std.meta.declared_use(s, "avro.internal.field_schema_with")?
         record_schema: std.meta.declared_use(s, "avro.internal.record_schema")?
         field_value: std.meta.declared_use(s, "avro.internal.field_value")?
         record_value: std.meta.declared_use(s, "avro.internal.record_value")?
@@ -26,14 +27,27 @@ priv fn uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
         symbol: std.meta.declared_use(s, "avro.internal.symbol")?
         symbol_of: std.meta.declared_use(s, "avro.internal.symbol_of")?
         unknown_symbol: std.meta.declared_use(s, "avro.internal.unknown_symbol")?
+        defaults_fit: std.meta.declared_use(s, "avro.internal.defaults_fit")?
     }
 }
 
-/// The `name` attribute, or `fallback`. Only fields may also set `precision`, `scale` and `unit`.
-priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str, field: bool) -> str fails { std.meta.Refused } {
+/// Where an `@avro.Avro(..)` sits, which decides the attributes it may set.
+@derive(Copy, Eq)
+priv enum Site {
+    Type
+    Field
+    Variant
+}
+
+/// The `name` attribute, or `fallback`, after checking that every attribute belongs on `site`.
+priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str, site: Site) -> str fails { std.meta.Refused } {
     for a in attrs {
-        let logical = a.key == "precision" || a.key == "scale" || a.key == "unit"
-        if a.key != "name" && !(field && logical) {
+        let allowed = match site {
+            .Type => a.key == "name" || a.key == "aliases"
+            .Field => a.key == "name" || a.key == "aliases" || a.key == "default" || a.key == "precision" || a.key == "scale" || a.key == "unit"
+            .Variant => a.key == "name" || a.key == "fallback"
+        }
+        if !allowed {
             fail std.meta.Refused { field: what.clone(), reason: "unknown @avro.Avro attribute `${a.key}`" }
         }
     }
@@ -42,34 +56,36 @@ priv fn name_attr(attrs: Vec<std.meta.AttrArg>, what: str, fallback: str, field:
 }
 
 priv fn check_avro_name(name: str, what: str) fails { std.meta.Refused } {
-    let bytes: [u8] = name
-    let start = true
-    let dot: u8 = '.'
-    let under: u8 = '_'
-    let a: u8 = 'a'
-    let z: u8 = 'z'
-    let big_a: u8 = 'A'
-    let big_z: u8 = 'Z'
-    let zero: u8 = '0'
-    let nine: u8 = '9'
-    for b in bytes {
-        let letter = (b >= a && b <= z) || (b >= big_a && b <= big_z) || b == under
-        let digit = b >= zero && b <= nine
-        if b == dot && !start {
-            start = true
-            continue
-        }
-        if !(letter || (digit && !start)) {
-            fail std.meta.Refused { field: what.clone(), reason: "`$name` isn't a valid Avro name; set one with @avro.Avro(name: ..)" }
-        }
-        start = false
-    }
-    if start {
+    if !valid_name(name, true) {
         fail std.meta.Refused { field: what.clone(), reason: "`$name` isn't a valid Avro name; set one with @avro.Avro(name: ..)" }
     }
 }
 
-priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+/// The `aliases` attribute: comma-separated names. A type's (`ns` is its namespace) may have dots,
+/// and those without are put in `ns`; a field's are plain names.
+priv fn aliases_attr(attrs: Vec<std.meta.AttrArg>, what: str, ns: str, dotted: bool) -> Vec<str> fails { std.meta.Refused } {
+    let text = std.meta.attr_str(attrs, "aliases", "")?
+    let out: Vec<str> = []
+    if text == "" { return out }
+    for part in text.split(",") {
+        let name = part.trim()
+        if !valid_name(name, dotted) {
+            fail std.meta.Refused { field: what.clone(), reason: "alias `$name` isn't a valid Avro name; aliases are comma-separated names" }
+        }
+        out.push(if dotted { full_name(name, ns) } else { name.clone() })
+    }
+    out
+}
+
+priv fn str_list(mut b: std.meta.Builder, names: Vec<str>) -> Vec<std.meta.Expr> {
+    let out: Vec<std.meta.Expr> = []
+    for n in names {
+        out.push(quote { $n })
+    }
+    out
+}
+
+priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, type_aliases: Vec<str>, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let schemas: Vec<std.meta.Expr> = []
     let values: Vec<std.meta.Expr> = []
@@ -77,7 +93,7 @@ priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<s
     let x = std.meta.param(mut b, 0u32)
     let names: Vec<str> = []
     for f in fields {
-        let name = name_attr(f.attrs, f.name, f.name, true)?
+        let name = name_attr(f.attrs, f.name, f.name, .Field)?
         check_avro_name(name, f.name)?
         for n in names {
             if n == name {
@@ -90,28 +106,51 @@ priv fn derive_record(s: std.meta.Schema, u: Uses, type_name: str, fields: Vec<s
         values.push(quote { $(u.field_value)::<$(f.ty)>($name, $x.$fname) })
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(u.take_field)::<$(f.ty)>($x, $name)? } })
     }
-    let schema_body: std.meta.Expr = quote { $(u.record_schema)($type_name, [..$schemas]) }
+    let aliases = str_list(mut b, type_aliases)
+    let schema_body: std.meta.Expr = quote { $(u.record_schema)($type_name, [..$schemas], [..$aliases]) }
     let to_body: std.meta.Expr = quote { $(u.record_value)($type_name, [..$values]) }
     let from_body: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
-    std.meta.emit(b, [
-        std.meta.ImplFn { name: "avro_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
-        std.meta.ImplFn { name: "to_avro", overflow: std.meta.OverflowMode.Default, body: to_body },
-        std.meta.ImplFn { name: "from_avro", overflow: std.meta.OverflowMode.Default, body: from_body },
+    plan_items(s, u, mut b, schema_body, to_body, from_body)
+}
+
+/// The impl, and the constant `<T>_AVRO_DEFAULTS_FIT` that checks the schema's defaults while
+/// compiling. Reading a value reads the constant, so the check runs wherever the type is read.
+priv fn plan_items(s: std.meta.Schema, u: Uses, mut b: std.meta.Builder, schema_body: std.meta.Expr, to_body: std.meta.Expr, from_body: std.meta.Expr) -> std.meta.DerivePlan {
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let bool_ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool)
+    let fit: std.meta.Expr = quote { $(u.defaults_fit)::<$target_ty>() }
+    let checked = std.meta.push_expr(mut b, std.meta.ExprNode.Def { target: std.meta.emitted_def(0u64) })
+    let checked_from = std.meta.let_expr(mut b, "_defaults_fit", bool_ty, checked, from_body)
+    let info = std.meta.def_info(s, s.target)
+    std.meta.items(b, [
+        std.meta.Item.Const { name: "${info.name}_AVRO_DEFAULTS_FIT", ty: bool_ty, value: fit },
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [
+            std.meta.ImplFn { name: "avro_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
+            std.meta.ImplFn { name: "to_avro", overflow: std.meta.OverflowMode.Default, body: to_body },
+            std.meta.ImplFn { name: "from_avro", overflow: std.meta.OverflowMode.Default, body: checked_from },
+        ] },
     ])
 }
 
-priv fn derive_enum(s: std.meta.Schema, u: Uses, type_name: str, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn derive_enum(s: std.meta.Schema, u: Uses, type_name: str, type_aliases: Vec<str>, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let symbols: Vec<std.meta.Expr> = []
     let to_arms: Vec<std.meta.MatchArm> = []
     let from_arms: Vec<std.meta.MatchArm> = []
     let none: Vec<std.meta.Field> = []
+    let fallback = ""
     for v in variants {
         if v.fields.len() != 0 {
             fail std.meta.Refused { field: v.name.clone(), reason: "an Avro enum's variants can't carry fields" }
         }
-        let symbol = name_attr(v.attrs, v.name, v.name, false)?
+        let symbol = name_attr(v.attrs, v.name, v.name, .Variant)?
         check_avro_name(symbol, v.name)?
+        if std.meta.attr_bool(v.attrs, "fallback")? {
+            if fallback != "" {
+                fail std.meta.Refused { field: v.name.clone(), reason: "only one variant can be the fallback; $fallback already is" }
+            }
+            fallback = symbol.clone()
+        }
         symbols.push(quote { $symbol })
         let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", none)
         to_arms.push(std.meta.arm(mut b, pat, quote { $(u.symbol)($symbol) }))
@@ -123,14 +162,11 @@ priv fn derive_enum(s: std.meta.Schema, u: Uses, type_name: str, variants: Vec<s
     let other_pat = std.meta.bind_pat(mut b, "other_symbol")
     let other = std.meta.local(mut b, "other_symbol")
     from_arms.push(std.meta.arm(mut b, other_pat, quote { fail $(u.unknown_symbol)($other) }))
-    let schema_body: std.meta.Expr = quote { $(u.enum_schema)($type_name, [..$symbols]) }
+    let aliases = str_list(mut b, type_aliases)
+    let schema_body: std.meta.Expr = quote { $(u.enum_schema)($type_name, [..$symbols], $fallback, [..$aliases]) }
     let to_body: std.meta.Expr = quote { match $x { ..$to_arms } }
     let from_body: std.meta.Expr = quote { match $(u.symbol_of)($x)? { ..$from_arms } }
-    std.meta.emit(b, [
-        std.meta.ImplFn { name: "avro_schema", overflow: std.meta.OverflowMode.Default, body: schema_body },
-        std.meta.ImplFn { name: "to_avro", overflow: std.meta.OverflowMode.Default, body: to_body },
-        std.meta.ImplFn { name: "from_avro", overflow: std.meta.OverflowMode.Default, body: from_body },
-    ])
+    plan_items(s, u, mut b, schema_body, to_body, from_body)
 }
 
 priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -141,12 +177,14 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
     if std.meta.recursive(s) {
         fail std.meta.Refused { field: "", reason: "avro.Avro can't be derived for a type that contains itself" }
     }
-    let type_name = name_attr(std.meta.def_attrs(s, s.target), "", info.path, false)?
+    let attrs = std.meta.def_attrs(s, s.target)
+    let type_name = name_attr(attrs, "", info.path, .Type)?
     check_avro_name(type_name, "")?
+    let type_aliases = aliases_attr(attrs, "", namespace_of(type_name), true)?
     let u = uses(s)?
     match info.shape {
-        std.meta.DefShape.Struct { linear: false, fields } => derive_record(s, u, type_name, fields)?
-        std.meta.DefShape.Enum { linear: false, variants } => derive_enum(s, u, type_name, variants)?
+        std.meta.DefShape.Struct { linear: false, fields } => derive_record(s, u, type_name, type_aliases, fields)?
+        std.meta.DefShape.Enum { linear: false, variants } => derive_enum(s, u, type_name, type_aliases, variants)?
         _ => fail std.meta.Refused { field: "", reason: "avro.Avro is derived for a struct or a payload-free enum" }
     }
 }
@@ -198,10 +236,77 @@ priv fn field_schema(s: std.meta.Schema, u: Uses, mut b: std.meta.Builder, f: st
     if unit != "" && !timed {
         fail std.meta.Refused { field: f.name.clone(), reason: "unit is for timestamp and time of day fields" }
     }
-    if precision == 0 && unit == "" {
+    let default = std.meta.attr_str(f.attrs, "default", "")?
+    let aliases = aliases_attr(f.attrs, f.name, "", false)?
+    if default != "" {
+        check_default(s, f, default, precision, scale, unit)?
+    }
+    if precision == 0 && unit == "" && default == "" && aliases.len() == 0 {
         return quote { $(u.field_schema)::<$(f.ty)>($name) }
     }
     let p = std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value: precision })
     let sc = std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value: scale })
-    quote { $(u.logical_field_schema)::<$(f.ty)>($name, $p, $sc, $unit) }
+    let names = str_list(mut b, aliases)
+    quote { $(u.field_schema_with)::<$(f.ty)>($name, $p, $sc, $unit, $default, [..$names]) }
+}
+
+/// Checks a field's default while deriving: that it's JSON, and that it fits the field's schema if
+/// the field's type is one whose schema the deriver knows. Others (other derived types, hand-written
+/// impls) are checked by `<T>_AVRO_DEFAULTS_FIT` once the schema can be built.
+priv fn check_default(s: std.meta.Schema, f: std.meta.Field, default: str, precision: i64, scale: i64, unit: str) fails { std.meta.Refused } {
+    let src: [u8] = default
+    let json_ok = try {
+        let c = std.json.Cursor.new(src)
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !json_ok {
+        fail std.meta.Refused { field: f.name.clone(), reason: "the default `$default` isn't JSON; a string default is quoted: \"\\\"text\\\"\"" }
+    }
+    let known = static_schema(s, f.ty, 0)
+    let .Some(base) = known else { return }
+    let schema = null_last(refined(base, precision, scale, unit), default)
+    let _ = try { default_value(schema, schema.root, default, .Strict)? } catch {
+        AvroError { reason } => fail std.meta.Refused { field: f.name.clone(), reason: "the default `$default` doesn't fit the field: $reason" }
+    }
+}
+
+/// The schema of type `t` when it's one of the types this package maps itself (numbers, strings,
+/// `Option`, `Vec`, the logical types), the same as its `avro_schema()`; `.None` for other types.
+priv fn static_schema(s: std.meta.Schema, t: std.meta.Ty, depth: u64) -> Option<Schema> {
+    if depth > 32 || t.id >= s.types.len() { return .None }
+    match s.types[t.id] {
+        std.meta.TyNode.Bool => .Some(Schema.boolean())
+        std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => .Some(Schema.string())
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.I32 => .Some(Schema.int())
+            std.meta.Scalar.I64 => .Some(Schema.long())
+            std.meta.Scalar.F32 => .Some(Schema.float())
+            std.meta.Scalar.F64 => .Some(Schema.double())
+            _ => .None
+        }
+        std.meta.TyNode.Named { def, args } => {
+            let path = std.meta.def_info(s, def).path
+            if args.len() == 1 {
+                let inner = static_schema(s, args[0], depth + 1)
+                let .Some(item) = inner else { return .None }
+                return match path {
+                    "std.Option" => .Some(Schema.union([Schema.null(), item]))
+                    "std.Vec" => .Some(Schema.array(item))
+                    _ => .None
+                }
+            }
+            match path {
+                "avro.Bytes" => .Some(Schema.bytes())
+                "avro.Decimal" => .Some(Schema.logical(.Decimal { precision: 18, scale: 0 }, Schema.bytes()))
+                "std.Uuid" => .Some(Schema.logical(.Uuid, Schema.string()))
+                "std.time.Date" => .Some(Schema.logical(.Date, Schema.int()))
+                "std.time.Timestamp" => .Some(Schema.logical(.Timestamp { unit: .Millis, local: false }, Schema.long()))
+                "std.time.DateTime" => .Some(Schema.logical(.Timestamp { unit: .Millis, local: true }, Schema.long()))
+                "std.time.TimeOfDay" => .Some(Schema.logical(.Time { unit: .Millis }, Schema.int()))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
 }

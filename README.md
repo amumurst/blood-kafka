@@ -27,8 +27,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
 - Admin: create, validate and delete topics.
 - Non-blocking sockets with deadlines: a silent broker fails the request with a timeout instead of hanging.
 
-Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing. For Avro: aliases and field
-defaults other than `null` (see "To look into" below).
+Not yet: TLS 1.2, mutual TLS, the KIP-848 group protocol, cooperative rebalancing.
 
 ## Consuming in a group
 
@@ -133,8 +132,9 @@ What the types and services enforce:
   can carry a schema id the registry doesn't know. A schema the registry rejects as incompatible fails at `writer()`,
   at startup, not in the middle of producing.
 - **Consuming:** decoding looks up the writer's schema by the id in the record (cached) and resolves it against your
-  type. Data written with an older or newer compatible version still reads: fields are matched by name, unknown ones
-  are skipped, missing `Option` fields read as `.None`, and numbers widen (`int` to `long`, and so on).
+  type. Data written with an older or newer compatible version still reads: fields are matched by name or alias,
+  unknown ones are skipped, missing fields read as their defaults (`Option` fields: `.None`), and numbers widen (`int`
+  to `long`, and so on). See "Evolving a schema" below.
 - **Failures:** a record that isn't framed, has an id the registry doesn't know, or doesn't read as your type comes back
   as `Undecodable`, for a dead-letter topic. A registry that can't be reached fails the call instead, because that's
   not the record's fault: retry, don't park it.
@@ -168,6 +168,66 @@ Unlike plain Avro, units are converted when reading. Data written as `timestamp-
 another scale keeps its value, and writing rescales to the schema's scale but refuses to round. A plain `long` and a
 timestamp don't read as each other, and `check_reads` says so. `avro.Decimal` holds an `i64` unscaled value, so 18
 digits at most.
+
+### Evolving a schema: aliases and defaults
+
+A field added in a new version needs a default, so data written before it still reads. `Option` fields default to
+`null` by themselves; others say it as JSON, in the form the Avro spec gives for the field's type. Renaming a field or
+a type keeps the old name as an alias, so data written under it still reads. An enum can name a fallback variant,
+which a symbol it doesn't know (added by a newer writer) reads as:
+
+```blood
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Purchase", aliases: "Order")  // was shop.Order; comma-separated, short names in the namespace
+struct Purchase {
+    id: i64
+    @avro.Avro(aliases: "customer_id")             // the field's old name
+    customer: str
+    @avro.Avro(default: "1")                        // JSON: a number
+    quantity: i32
+    @avro.Avro(default: "\"pcs\"")                  // a string, quoted
+    unit: str
+    @avro.Avro(default: "{\"sku\":\"x\",\"quantity\":1}")
+    line: Line                                      // a record as an object; its own defaults fill the gaps
+    @avro.Avro(default: "\"s\"")
+    pick: Option<str>                               // ["string", "null"]: the default's branch goes first
+    @avro.Avro(precision: 9, scale: 2, default: "\"\\u0001\\u00e2\"")
+    price: avro.Decimal                             // bytes as a string, one character per byte: 4.82
+}
+
+@derive(avro.Avro)
+enum State {
+    @avro.Avro(fallback: true)                      // the enum's Avro "default"
+    Placed
+    Shipped
+}
+```
+
+Blood attributes take a string, a number, a bool, a function or a variant, not a list, so `aliases` is one
+comma-separated string. A logical type's default is written as its base: a `date` as days, a timestamp as a number in
+its unit, a decimal as its bytes.
+
+The derive checks a default while compiling. When the field's type is one this package maps itself (numbers,
+strings, `Option`, `Vec`, the logical types), a default that isn't JSON or doesn't fit is a compile error naming the
+field:
+
+```
+rejected derive_attr: n: the default `"x"` doesn't fit the field: expected a long, got "x"
+```
+
+For a field of another derived type or a hand-written impl, the deriver can't see the schema, so the derive also emits a constant, `<T>_AVRO_DEFAULTS_FIT`,
+that checks every default against the real schema when the code is built: a bad one stops the build (`blood test`,
+`blood build`; not `blood check`, which doesn't evaluate constants) with `invalid_const_expression:
+assertion_failed (...Purchase_AVRO_DEFAULTS_FIT)`, pointing at the `@derive`.
+
+Resolution follows the spec, checked against Apache Avro 1.12 (`avro/resolve_tests.blood`):
+- Fields match by name, then by the reader's aliases. Named types (records, enums, fixed) match by name without
+  namespace or by an alias that is the writer's full name, as Java's `SchemaCompatibility` does. A record renamed
+  without an alias doesn't read, and `check_reads` says so.
+- A symbol the reader's enum lacks reads as its default, and fails without one.
+- A union default may fit any branch, as in Avro 1.12; the first it fits is used.
+- `Schema.parse` checks defaults as Java's parser does, so it takes any schema a registry holds. Java doesn't check an
+  enum default's symbol or a fixed default's size there; those fail when a reader needs the default, saying why.
 
 ### Avro keys
 
@@ -204,8 +264,8 @@ values, so `AvroKeyTopic<i64, V>` reads `"int"` keys too. `kafka_avro/permutatio
 ### On its own
 
 `avro` also works without Kafka: `avro.encode`/`avro.decode` for plain Avro binary, `Schema.parse` and
-`Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, and `avro.Value`
-for data without a Blood type. Values go through `avro.Value` on the way to bytes, which costs an allocation per
+`Schema.canonical` (Parsing Canonical Form), `avro.check_reads(reader, writer)` for compatibility, `avro.Value`
+for data without a Blood type, and `avro.read_as(reader, writer, bytes)` to resolve such data against another schema. Values go through `avro.Value` on the way to bytes, which costs an allocation per
 field. Writing straight from the type would be faster.
 
 ### `.avsc` files
@@ -273,10 +333,6 @@ naming the field: unions other than `["null", T]`, including `[T, "null"]` (null
 field always has default `null`, so an input `["null", T]` without one gets it; other defaults are dropped, and kept
 in a doc comment, until the derive carries them. Docs and aliases in the input aren't carried over. Each file must be
 whole: a file that only refers to a type defined in another file doesn't parse.
-
-### To look into
-
-- Aliases (renaming a field or type across versions) and field defaults other than `null`.
 
 ## Transactions
 

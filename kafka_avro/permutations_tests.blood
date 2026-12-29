@@ -11,7 +11,7 @@ pub struct Tag {
 }
 
 @derive(avro.Avro)
-@avro.Avro(name: "shop.KeyV2")
+@avro.Avro(name: "shop.KeyV2", aliases: "InvoiceKey")
 pub struct KeyV2 {
     pub country: str
     pub number: i64
@@ -304,7 +304,7 @@ test "wrong layout: plain keys read as registry keys, and registry keys read as 
         let framed_key = as_consumed(rw.record(42, order())?)
         assert plain_problem(plain_int, framed_key)? == "key: an i32 is 4 bytes, not 6"
         assert plain_problem(plain_long, framed_key)? == "key: an i64 is 8 bytes, not 6"
-        assert keyed_problem(registry_string, framed_key)? == "key: expected string, got int"
+        assert keyed_problem(registry_string, framed_key)? == "key: the writer's int doesn't read as the reader's string"
     }
 }
 
@@ -313,7 +313,7 @@ test "wrong layout: a value read with the wrong type, a value that isn't framed,
         let orders: AvroTopic<str, Order> = AvroTopic { name: "orders" }
         let longs: AvroTopic<str, i64> = AvroTopic { name: "orders" }
         let r = as_consumed(longs.writer()?.record("k", 5)?)
-        assert plain_problem(orders, r)? == "value: expected record, got long"
+        assert plain_problem(orders, r)? == "value: the writer's long doesn't read as the reader's record shop.Order"
         let raw = consumed("orders", .None, .Some([0x2a]))
         assert plain_problem(orders, raw)? == "value: 1 bytes are too short for a schema registry frame"
         let other = consumed("payments", .None, .None)

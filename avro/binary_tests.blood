@@ -69,6 +69,7 @@ pub struct OrderV1 {
 }
 
 @derive(avro.Avro)
+@avro.Avro(name: "avro.Line")
 pub struct NeedsNote {
     pub note: str
 }

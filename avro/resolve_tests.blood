@@ -1,0 +1,188 @@
+// Schema resolution: aliases and defaults. Vectors from Apache Avro 1.12.0
+// (tools/java-reference/avro-resolve.scala).
+namespace avro
+
+priv const WRITER_SCHEMA: str = "{\"type\":\"record\",\"name\":\"shop.Order\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"customer_id\",\"type\":\"string\"},{\"name\":\"status\",\"type\":{\"type\":\"enum\",\"name\":\"avro.Status\",\"symbols\":[\"Placed\",\"Shipped\",\"Lost\"]}}]}"
+priv const READER_SCHEMA: str = "{\"type\":\"record\",\"name\":\"shop.Purchase\",\"aliases\":[\"shop.Order\"],\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"customer\",\"type\":\"string\",\"aliases\":[\"customer_id\"]},{\"name\":\"status\",\"type\":{\"type\":\"enum\",\"name\":\"avro.State\",\"aliases\":[\"avro.Status\"],\"symbols\":[\"Placed\",\"Shipped\"],\"default\":\"Placed\"}},{\"name\":\"n_int\",\"type\":\"int\",\"default\":42},{\"name\":\"n_long\",\"type\":\"long\",\"default\":-1},{\"name\":\"n_float\",\"type\":\"float\",\"default\":1.5},{\"name\":\"n_double\",\"type\":\"double\",\"default\":2},{\"name\":\"flag\",\"type\":\"boolean\",\"default\":true},{\"name\":\"label\",\"type\":\"string\",\"default\":\"hi\"},{\"name\":\"raw\",\"type\":\"bytes\",\"default\":\"\\u00ff\\u0001\"},{\"name\":\"hash\",\"type\":{\"type\":\"fixed\",\"name\":\"Hash\",\"size\":2},\"default\":\"\\u0000\\u00ff\"},{\"name\":\"tags\",\"type\":{\"type\":\"array\",\"items\":\"int\"},\"default\":[1,2]},{\"name\":\"attrs\",\"type\":{\"type\":\"map\",\"values\":\"long\"},\"default\":{\"a\":1}},{\"name\":\"line\",\"type\":{\"type\":\"record\",\"name\":\"avro.Line\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"unit\",\"type\":\"string\",\"default\":\"pcs\"}]},\"default\":{\"sku\":\"x\",\"quantity\":3}},{\"name\":\"maybe\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"pick\",\"type\":[\"string\",\"null\"],\"default\":\"s\"},{\"name\":\"second\",\"type\":[\"null\",\"string\"],\"default\":\"x\"},{\"name\":\"day\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"},\"default\":20000},{\"name\":\"at\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-millis\"},\"default\":1700000000000},{\"name\":\"price\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2},\"default\":\"\\u0001\\u00e2\"},{\"name\":\"uid\",\"type\":{\"type\":\"string\",\"logicalType\":\"uuid\"},\"default\":\"0190e9a3-4b4c-7d2e-9f10-123456789abc\"},{\"name\":\"kind\",\"type\":{\"type\":\"enum\",\"name\":\"avro.Kind\",\"symbols\":[\"A\",\"B\"]},\"default\":\"B\"}]}"
+priv const READER_CANONICAL: str = "{\"name\":\"shop.Purchase\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"customer\",\"type\":\"string\"},{\"name\":\"status\",\"type\":{\"name\":\"avro.State\",\"type\":\"enum\",\"symbols\":[\"Placed\",\"Shipped\"]}},{\"name\":\"n_int\",\"type\":\"int\"},{\"name\":\"n_long\",\"type\":\"long\"},{\"name\":\"n_float\",\"type\":\"float\"},{\"name\":\"n_double\",\"type\":\"double\"},{\"name\":\"flag\",\"type\":\"boolean\"},{\"name\":\"label\",\"type\":\"string\"},{\"name\":\"raw\",\"type\":\"bytes\"},{\"name\":\"hash\",\"type\":{\"name\":\"shop.Hash\",\"type\":\"fixed\",\"size\":2}},{\"name\":\"tags\",\"type\":{\"type\":\"array\",\"items\":\"int\"}},{\"name\":\"attrs\",\"type\":{\"type\":\"map\",\"values\":\"long\"}},{\"name\":\"line\",\"type\":{\"name\":\"avro.Line\",\"type\":\"record\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"unit\",\"type\":\"string\"}]}},{\"name\":\"maybe\",\"type\":[\"null\",\"string\"]},{\"name\":\"pick\",\"type\":[\"string\",\"null\"]},{\"name\":\"second\",\"type\":[\"null\",\"string\"]},{\"name\":\"day\",\"type\":\"int\"},{\"name\":\"at\",\"type\":\"long\"},{\"name\":\"price\",\"type\":\"bytes\"},{\"name\":\"uid\",\"type\":\"string\"},{\"name\":\"kind\",\"type\":{\"name\":\"avro.Kind\",\"type\":\"enum\",\"symbols\":[\"A\",\"B\"]}}]}"
+/// `Purchase.avro_schema().json()`, which Java parses and reads with.
+priv const PURCHASE_SCHEMA: str = "{\"name\":\"shop.Purchase\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"customer\",\"type\":\"string\",\"aliases\":[\"customer_id\"]},{\"name\":\"status\",\"type\":{\"name\":\"avro.State\",\"type\":\"enum\",\"symbols\":[\"Placed\",\"Shipped\"],\"default\":\"Placed\",\"aliases\":[\"avro.Status\"]}},{\"name\":\"n_int\",\"type\":\"int\",\"default\":42},{\"name\":\"n_long\",\"type\":\"long\",\"default\":-1},{\"name\":\"n_float\",\"type\":\"float\",\"default\":1.5},{\"name\":\"n_double\",\"type\":\"double\",\"default\":2},{\"name\":\"flag\",\"type\":\"boolean\",\"default\":true},{\"name\":\"label\",\"type\":\"string\",\"default\":\"hi\"},{\"name\":\"raw\",\"type\":\"bytes\",\"default\":\"\\u00ff\\u0001\"},{\"name\":\"tags\",\"type\":{\"type\":\"array\",\"items\":\"int\"},\"default\":[1,2]},{\"name\":\"line\",\"type\":{\"name\":\"avro.Line\",\"type\":\"record\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"unit\",\"type\":\"string\",\"default\":\"pcs\"}]},\"default\":{\"sku\":\"x\",\"quantity\":3}},{\"name\":\"maybe\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"pick\",\"type\":[\"string\",\"null\"],\"default\":\"s\"},{\"name\":\"day\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"},\"default\":20000},{\"name\":\"at\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-millis\"},\"default\":1700000000000},{\"name\":\"price\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2},\"default\":\"\\u0001\\u00e2\"},{\"name\":\"uid\",\"type\":{\"type\":\"string\",\"logicalType\":\"uuid\"},\"default\":\"0190e9a3-4b4c-7d2e-9f10-123456789abc\"},{\"name\":\"kind\",\"type\":{\"name\":\"avro.Kind\",\"type\":\"enum\",\"symbols\":[\"A\",\"B\"]},\"default\":\"B\"}],\"aliases\":[\"shop.Order\"]}"
+/// Order 7 for customer c-1, status `Lost`, which the reader's enum doesn't have.
+priv const WRITER_JAVA: str = "0e06632d3104"
+/// The same with status `Shipped`.
+priv const WRITER_SHIPPED_JAVA: str = "0e06632d3102"
+/// What Java reads with `READER_SCHEMA`, written again with it.
+priv const READ_JAVA: str = "0e06632d310054010000c03f00000000000000400104686904ff0100ff0402040002026102000278060670637300000273020278c0b80280a0abfef9620401e24830313930653961332d346234632d376432652d396631302d31323334353637383961626302"
+priv const READ_SHIPPED_JAVA: str = "0e06632d310254010000c03f00000000000000400104686904ff0100ff0402040002026102000278060670637300000273020278c0b80280a0abfef9620401e24830313930653961332d346234632d376432652d396631302d31323334353637383961626302"
+/// What Java reads with `PURCHASE_SCHEMA`, written again with it.
+priv const PURCHASE_JAVA: str = "0e06632d310054010000c03f00000000000000400104686904ff01040204000278060670637300000273c0b80280a0abfef9620401e24830313930653961332d346234632d376432652d396631302d31323334353637383961626302"
+
+@derive(avro.Avro, Copy, Eq)
+@avro.Avro(name: "avro.State", aliases: "Status")
+pub enum State {
+    @avro.Avro(fallback: true)
+    Placed
+    Shipped
+}
+
+@derive(avro.Avro, Copy, Eq)
+pub enum Kind {
+    A
+    B
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "avro.Line")
+pub struct LineV2 {
+    pub sku: str
+    pub quantity: i32
+    @avro.Avro(default: "\"pcs\"")
+    pub unit: str
+}
+
+/// The Java reader below as a Blood type, without the fixed, the map and the union whose default
+/// isn't its first branch, which a derived type doesn't make.
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Purchase", aliases: "Order")
+pub struct Purchase {
+    pub id: i64
+    @avro.Avro(aliases: "customer_id")
+    pub customer: str
+    pub status: State
+    @avro.Avro(default: "42")
+    pub n_int: i32
+    @avro.Avro(default: "-1")
+    pub n_long: i64
+    @avro.Avro(default: "1.5")
+    pub n_float: f32
+    @avro.Avro(default: "2")
+    pub n_double: f64
+    @avro.Avro(default: "true")
+    pub flag: bool
+    @avro.Avro(default: "\"hi\"")
+    pub label: str
+    @avro.Avro(default: "\"\\u00ff\\u0001\"")
+    pub raw: Bytes
+    @avro.Avro(default: "[1,2]")
+    pub tags: Vec<i32>
+    @avro.Avro(default: "{\"sku\":\"x\",\"quantity\":3}")
+    pub line: LineV2
+    pub maybe: Option<str>
+    @avro.Avro(default: "\"s\"")
+    pub pick: Option<str>
+    @avro.Avro(default: "20000")
+    pub day: std.time.Date
+    @avro.Avro(default: "1700000000000")
+    pub at: std.time.Timestamp
+    @avro.Avro(precision: 9, scale: 2, default: "\"\\u0001\\u00e2\"")
+    pub price: Decimal
+    @avro.Avro(default: "\"0190e9a3-4b4c-7d2e-9f10-123456789abc\"")
+    pub uid: std.Uuid
+    @avro.Avro(default: "\"B\"")
+    pub kind: Kind
+}
+
+test "resolution: Java's reader reads Java's writer through aliases, every kind of default and an enum's default" {
+    let w = Schema.parse(WRITER_SCHEMA)?
+    let r = Schema.parse(READER_SCHEMA)?
+    check_reads(r, w)?
+    assert write(r, read_as(r, w, unhex(WRITER_JAVA))?)? == unhex(READ_JAVA)
+    assert write(r, read_as(r, w, unhex(WRITER_SHIPPED_JAVA))?)? == unhex(READ_SHIPPED_JAVA)
+}
+
+test "resolution: canonical form drops aliases and defaults, the JSON keeps them" {
+    let r = Schema.parse(READER_SCHEMA)?
+    assert r.canonical() == READER_CANONICAL
+    let again = Schema.parse(r.json())?
+    assert again.json() == r.json()
+    assert r.json().contains("\"aliases\":[\"shop.Order\"]") && r.json().contains("\"default\":\"Placed\"")
+}
+
+test "resolution: a derived type with aliases and defaults reads Java's writer as Java does" {
+    assert Purchase.avro_schema().json() == PURCHASE_SCHEMA
+    let w = Schema.parse(WRITER_SCHEMA)?
+    check_reads(Purchase.avro_schema(), w)?
+    let p = decode<Purchase>(w, unhex(WRITER_JAVA))?
+    assert p.id == 7 && p.customer == "c-1" && p.status == .Placed
+    assert p.n_int == 42 && p.n_long == -1 && p.n_float == 1.5 && p.n_double == 2.0 && p.flag && p.label == "hi"
+    assert p.raw.data == [0xff, 0x01] && p.tags == [1, 2]
+    assert p.line.sku == "x" && p.line.quantity == 3 && p.line.unit == "pcs"
+    assert p.maybe == .None && p.pick == .Some("s")
+    assert std.time.days_from_civil(p.day) == 20000 && p.at.ns == 1_700_000_000_000_000_000
+    assert p.price == Decimal { unscaled: 482, scale: 2 }
+    assert p.uid.text() == "0190e9a3-4b4c-7d2e-9f10-123456789abc" && p.kind == .B
+    assert encode(p)? == unhex(PURCHASE_JAVA)
+    assert decode<Purchase>(w, unhex(WRITER_SHIPPED_JAVA))?.status == .Shipped
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Purchase")
+pub struct Unaliased {
+    pub id: i64
+    pub customer: str
+}
+
+@derive(avro.Avro)
+@avro.Avro(name: "shop.Order")
+pub struct Renamed {
+    pub id: i64
+    pub customer: str
+}
+
+test "resolution: without an alias, a renamed record or field doesn't read" {
+    let w = Schema.parse(WRITER_SCHEMA)?
+    let bytes = unhex(WRITER_JAVA)
+    let record = try { check_reads(Unaliased.avro_schema(), w)?; "" } catch { e => e.reason }
+    assert record == "the root: the writer's record shop.Order doesn't read as the reader's record shop.Purchase"
+    let decoded = try { let _ = decode<Unaliased>(w, bytes)?; "" } catch { e => e.reason }
+    assert decoded == "the writer's record shop.Order doesn't read as the reader's record shop.Purchase"
+    let field = try { check_reads(Renamed.avro_schema(), w)?; "" } catch { e => e.reason }
+    assert field == "customer: the writer doesn't have it and it has no default"
+    let missing = try { let _ = decode<Renamed>(w, bytes)?; "" } catch { e => e.reason }
+    assert missing == "customer: missing, and it has no default"
+    // Another namespace is the same name.
+    check_reads(Schema.parse("{\"type\":\"record\",\"name\":\"x.Order\",\"fields\":[]}")?, w)?
+}
+
+test "resolution: an enum without a default can't read a symbol it lacks" {
+    let w = Schema.parse(WRITER_SCHEMA)?
+    let lost = try { let _ = decode<Order>(w, unhex(WRITER_JAVA))?; "" } catch { e => e.reason }
+    assert lost == "status: Lost is not a symbol of avro.Status, and it has no default"
+    let compat = try { check_reads(Order.avro_schema(), w)?; "" } catch { e => e.reason }
+    assert compat == "status: the reader's avro.Status has no symbol Lost and no default"
+}
+
+priv fn parse_error(json: str) -> str {
+    try { let _ = Schema.parse(json)?; "" } catch { e => e.reason }
+}
+
+priv fn record_with(field_type: str, default: str) -> str {
+    "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"f\",\"type\":$field_type,\"default\":$default}]}"
+}
+
+test "parse: a default must fit its field, as Java checks it" {
+    assert parse_error(record_with("\"int\"", "\"x\"")) == "schema: the default of R.f doesn't fit its type: expected an int, got \"x\""
+    assert parse_error(record_with("\"int\"", "3000000000")) == "schema: the default of R.f doesn't fit its type: expected an int, got 3000000000"
+    assert parse_error(record_with("\"long\"", "1.5")) == "schema: the default of R.f doesn't fit its type: expected a long, got 1.5"
+    assert parse_error(record_with("{\"type\":\"int\",\"logicalType\":\"date\"}", "\"2024-01-01\"")) == "schema: the default of R.f doesn't fit its type: expected an int, got \"2024-01-01\""
+    assert parse_error(record_with("{\"type\":\"record\",\"name\":\"S\",\"fields\":[{\"name\":\"a\",\"type\":\"int\"},{\"name\":\"b\",\"type\":\"int\",\"default\":2}]}", "{\"b\":1}")) == "schema: the default of R.f doesn't fit its type: a: missing, and it has no default"
+    assert parse_error("{\"type\":\"enum\",\"name\":\"E\",\"symbols\":[\"A\"],\"default\":\"B\"}") == "schema: the default of enum E, B, isn't one of its symbols"
+    assert parse_error("{\"type\":\"record\",\"name\":\"R\",\"aliases\":[\"1x\"],\"fields\":[]}") == "schema: record R has an alias `1x` that isn't a name"
+    // Java accepts these, so a registry may hold them: a union default of a later branch (Avro
+    // 1.12), a float default that's an int, and NaN.
+    assert parse_error(record_with("[\"null\",\"string\"]", "\"x\"")) == ""
+    assert parse_error(record_with("\"float\"", "1")) == ""
+    assert parse_error(record_with("\"double\"", "\"NaN\"")) == ""
+}
+
+test "resolution: a default that Java parses but can't be used fails when it's needed" {
+    let w = Schema.parse("{\"type\":\"record\",\"name\":\"R\",\"fields\":[]}")?
+    let bad_enum = Schema.parse(record_with("{\"type\":\"enum\",\"name\":\"E\",\"symbols\":[\"A\"]}", "\"B\""))?
+    let e = try { let _ = read_as(bad_enum, w, [])?; "" } catch { e => e.reason }
+    assert e == "f: the default doesn't fit its type: B is not a symbol of E"
+    let bad_fixed = Schema.parse(record_with("{\"type\":\"fixed\",\"name\":\"F\",\"size\":2}", "\"abc\""))?
+    let f = try { let _ = read_as(bad_fixed, w, [])?; "" } catch { e => e.reason }
+    assert f == "f: the default doesn't fit its type: F is 2 bytes, not 3"
+    let later = Schema.parse(record_with("[\"null\",\"string\"]", "\"x\""))?
+    assert read_as(later, w, [])?.field("f") == .Some(.String { value: "x" })
+}

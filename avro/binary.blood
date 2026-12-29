@@ -7,9 +7,10 @@ pub fn encode<T: Avro>(x: T) -> Vec<u8> fails { AvroError } {
     write(T.avro_schema(), T.to_avro(x))?
 }
 
-/// Bytes written with schema `writer`, read as a `T`.
+/// Bytes written with schema `writer`, read as a `T`: resolved against `T`'s schema first, so
+/// fields are matched by name or alias and those the writer didn't have read as their defaults.
 pub fn decode<T: Avro>(writer: Schema, bytes: [u8]) -> T fails { AvroError } {
-    T.from_avro(read(writer, bytes)?)?
+    T.from_avro(read_as(T.avro_schema(), writer, bytes)?)?
 }
 
 /// `v` as Avro binary with schema `s`; fails if `v` doesn't fit `s`.
@@ -484,7 +485,11 @@ priv fn write_logical(s: Schema, kind: Logical, base: u64, v: Value, mut out: st
 }
 
 priv fn read_logical(s: Schema, kind: Logical, base: u64, bytes: [u8], mut at: u64, depth: u64) -> Value fails { AvroError } {
-    let raw = read_node(s, base, bytes, mut at, depth + 1)?
+    logical_value(kind, read_node(s, base, bytes, mut at, depth + 1)?)?
+}
+
+/// `raw`, a value of a logical type's base, as the logical type.
+priv fn logical_value(kind: Logical, raw: Value) -> Value fails { AvroError } {
     match (kind, raw) {
         (.Date, .Int { value }) => .Date { days: value.to_i64() }
         (.Time { unit }, .Int { value }) => .Time { value: value.to_i64(), unit }
@@ -501,6 +506,6 @@ priv fn read_logical(s: Schema, kind: Logical, base: u64, bytes: [u8], mut at: u
         (.Decimal { scale, .. }, .Bytes { value }) => .Decimal { unscaled: from_twos_complement(value)?, scale }
         (.Decimal { scale, .. }, .Fixed { value }) => .Decimal { unscaled: from_twos_complement(value)?, scale }
         // A logical type on a base it doesn't fit is ignored, as the spec says.
-        (_, other) => other
+        (_, other) => other.clone()
     }
 }

@@ -16,13 +16,15 @@ pub enum Node {
     Double
     Bytes
     String
-    /// `name` is the full name, with its namespace: `shop.Order`.
-    Record { name: str, fields: Vec<FieldDef> }
-    Enum { name: str, symbols: Vec<str> }
+    /// `name` is the full name, with its namespace: `shop.Order`. `aliases` are full names the
+    /// type had before, so data written under one of them still reads as this type.
+    Record { name: str, fields: Vec<FieldDef>, aliases: Vec<str> = [] }
+    /// `default` is the symbol that a symbol this enum doesn't have reads as.
+    Enum { name: str, symbols: Vec<str>, default: Option<str> = .None, aliases: Vec<str> = [] }
     Array { items: u64 }
     Map { values: u64 }
     Union { branches: Vec<u64> }
-    Fixed { name: str, size: u64 }
+    Fixed { name: str, size: u64, aliases: Vec<str> = [] }
     /// A logical type on top of node `base`: same bytes, read as a date, a decimal and so on.
     Logical { kind: Logical, base: u64 }
 }
@@ -74,6 +76,8 @@ pub struct FieldDef {
     pub node: u64
     /// The field's default, as JSON text, if it has one.
     pub default: Option<str> = .None
+    /// Names the field had before, so data written under one of them still reads into it.
+    pub aliases: Vec<str> = []
 }
 
 /// A schema made of other schemas: a record's field, an array's items.
@@ -81,6 +85,7 @@ pub struct NamedSchema {
     pub name: str
     pub schema: Schema
     pub default: Option<str> = .None
+    pub aliases: Vec<str> = []
 }
 
 pub fn Schema.primitive(move node: Node) -> Schema {
@@ -133,10 +138,42 @@ pub fn Schema.record(name: str, fields: Vec<NamedSchema>) -> Schema {
     let defs: Vec<FieldDef> = []
     for f in fields {
         let at = append(mut nodes, f.schema)
-        defs.push(FieldDef { name: f.name.clone(), node: at, default: f.default.clone() })
+        defs.push(FieldDef { name: f.name.clone(), node: at, default: f.default.clone(), aliases: f.aliases.clone() })
     }
     nodes.push(.Record { name: name.clone(), fields: defs })
     Schema { nodes, root: nodes.len() - 1 }
+}
+
+/// `s` with `aliases` on its root, a record, enum or fixed: full names it had before. Other roots
+/// have no names, and stay as they are.
+pub fn Schema.with_aliases(s: Schema, aliases: Vec<str>) -> Schema {
+    let nodes = s.nodes.clone()
+    let at = named_root(s)
+    match nodes[at].clone() {
+        .Record { name, fields, .. } => nodes[at] = .Record { name, fields, aliases: aliases.clone() }
+        .Enum { name, symbols, default, .. } => nodes[at] = .Enum { name, symbols, default, aliases: aliases.clone() }
+        .Fixed { name, size, .. } => nodes[at] = .Fixed { name, size, aliases: aliases.clone() }
+        _ => {}
+    }
+    Schema { nodes, root: s.root }
+}
+
+/// `s`, an enum, with `symbol` as its default: what a symbol it doesn't have reads as. Fails if
+/// `s` isn't an enum or `symbol` isn't one of its symbols.
+pub fn Schema.with_default_symbol(s: Schema, symbol: str) -> Schema fails { AvroError } {
+    let nodes = s.nodes.clone()
+    let .Enum { name, symbols, aliases, .. } = nodes[s.root].clone() else { fail AvroError { reason: "only an enum has a default symbol" } }
+    if !symbols.contains(symbol) { fail AvroError { reason: "$symbol is not a symbol of $name" } }
+    nodes[s.root] = .Enum { name, symbols, default: .Some(symbol.clone()), aliases }
+    Schema { nodes, root: s.root }
+}
+
+/// The node that carries the root's name: the root, or the fixed under a logical type.
+priv fn named_root(s: Schema) -> u64 {
+    match s.nodes[s.root] {
+        .Logical { base, .. } => base
+        _ => s.root
+    }
 }
 
 pub fn Schema.logical(kind: Logical, base: Schema) -> Schema {
@@ -195,12 +232,12 @@ priv fn shifted(n: Node, by: u64) -> Node {
             for b in branches { moved.push(b + by) }
             .Union { branches: moved }
         }
-        .Record { name, fields } => {
+        .Record { name, fields, aliases } => {
             let moved: Vec<FieldDef> = []
             for f in fields {
-                moved.push(FieldDef { name: f.name.clone(), node: f.node + by, default: f.default.clone() })
+                moved.push(FieldDef { name: f.name.clone(), node: f.node + by, default: f.default.clone(), aliases: f.aliases.clone() })
             }
-            .Record { name: name.clone(), fields: moved }
+            .Record { name: name.clone(), fields: moved, aliases: aliases.clone() }
         }
         .Logical { kind, base } => .Logical { kind, base: base + by }
         other => other.clone()
@@ -228,7 +265,8 @@ pub fn Schema.json(s: Schema) -> str {
     out.to_str()
 }
 
-/// Avro's Parsing Canonical Form: full names, no defaults or docs, fixed key order and no spaces.
+/// Avro's Parsing Canonical Form: full names, no defaults, aliases or docs, fixed key order and no
+/// spaces.
 /// Two schemas that read and write the same bytes have the same canonical form.
 pub fn Schema.canonical(s: Schema) -> str {
     let out = std.text.Builder.new()
@@ -247,7 +285,7 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
         .Double => out.push_str("\"double\"")
         .Bytes => out.push_str("\"bytes\"")
         .String => out.push_str("\"string\"")
-        .Record { name, fields } => {
+        .Record { name, fields, aliases } => {
             if seen(mut named, name) {
                 quoted(mut out, name)
                 return
@@ -267,12 +305,15 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
                         out.push_str(",\"default\":")
                         out.push_str(d)
                     }
+                    write_aliases(mut out, f.aliases)
                 }
                 out.push_str("}")
             }
-            out.push_str("]}")
+            out.push_str("]")
+            if !canonical { write_aliases(mut out, aliases) }
+            out.push_str("}")
         }
-        .Enum { name, symbols } => {
+        .Enum { name, symbols, default, aliases } => {
             if seen(mut named, name) {
                 quoted(mut out, name)
                 return
@@ -284,16 +325,26 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
                 if i > 0 { out.push_str(",") }
                 quoted(mut out, symbols[i])
             }
-            out.push_str("]}")
+            out.push_str("]")
+            if !canonical {
+                if default is .Some { value: d } {
+                    out.push_str(",\"default\":")
+                    quoted(mut out, d)
+                }
+                write_aliases(mut out, aliases)
+            }
+            out.push_str("}")
         }
-        .Fixed { name, size } => {
+        .Fixed { name, size, aliases } => {
             if seen(mut named, name) {
                 quoted(mut out, name)
                 return
             }
             out.push_str("{\"name\":")
             quoted(mut out, name)
-            out.push_str(",\"type\":\"fixed\",\"size\":$size}")
+            out.push_str(",\"type\":\"fixed\",\"size\":$size")
+            if !canonical { write_aliases(mut out, aliases) }
+            out.push_str("}")
         }
         .Array { items } => {
             out.push_str("{\"type\":\"array\",\"items\":")
@@ -315,7 +366,7 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
                 other => ",\"logicalType\":\"${other.name()}\""
             }
             match s.nodes[base] {
-                .Fixed { name, size } => {
+                .Fixed { name, size, aliases } => {
                     if seen(mut named, name) {
                         quoted(mut out, name)
                         return
@@ -323,6 +374,7 @@ priv fn write_json(s: Schema, at: u64, mut out: std.text.Builder, mut named: Vec
                     out.push_str("{\"name\":")
                     quoted(mut out, name)
                     out.push_str(",\"type\":\"fixed\",\"size\":$size")
+                    write_aliases(mut out, aliases)
                 }
                 _ => {
                     out.push_str("{\"type\":")
@@ -351,6 +403,29 @@ priv fn seen(mut named: Vec<str>, name: str) -> bool {
     }
     named.push(name.clone())
     false
+}
+
+priv fn write_aliases(mut out: std.text.Builder, aliases: Vec<str>) {
+    if aliases.len() == 0 { return }
+    out.push_str(",\"aliases\":[")
+    for i in 0u64..aliases.len() {
+        if i > 0 { out.push_str(",") }
+        quoted(mut out, aliases[i])
+    }
+    out.push_str("]")
+}
+
+/// A full name without its namespace: `Order` for `shop.Order`.
+priv fn short_name(full: str) -> str {
+    let i = try { full.rfind(".")? } catch { std.NotFound { .. } => return full.clone() }
+    full[i + 1..full.len()].clone()
+}
+
+/// Whether a reader's named type called `name`, with `aliases`, reads a writer's type called
+/// `writer`: the same name without namespaces, or an alias that is the writer's full name. This is
+/// the rule of Java's `SchemaCompatibility`.
+priv fn names_match(name: str, aliases: Vec<str>, writer: str) -> bool {
+    short_name(name) == short_name(writer) || aliases.contains(writer)
 }
 
 priv fn quoted(mut out: std.text.Builder, text: str) {

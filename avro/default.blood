@@ -1,0 +1,204 @@
+/// Field defaults: the JSON a schema gives for a field, read as the value a reader gets when the
+/// writer didn't have the field. The JSON follows the field's type as the spec says: `bytes` and
+/// `fixed` are strings of characters up to `ÿ`, one per byte; an enum is its symbol; a record
+/// or a map is an object; a union is whichever of its branches the JSON fits first; and a logical
+/// type is written as its base (a `date` as its days, a `decimal` as its bytes).
+namespace avro
+
+/// How closely a default is checked. Java's parser only checks the JSON's kind (a string, a
+/// number), and a registry may hold schemas that pass only that; a reader that uses a default needs
+/// all of it to be right.
+@derive(Copy, Eq)
+priv enum Check {
+    Lenient
+    Strict
+}
+
+/// Fails unless every field default and enum default in `s` fits its type.
+priv fn check_defaults(s: Schema, mode: Check) fails { AvroError } {
+    for at in 0u64..s.nodes.len() {
+        match s.nodes[at] {
+            .Record { name, fields, .. } => {
+                for f in fields {
+                    if f.default is .Some { value: d } {
+                        let _ = try { default_value(s, f.node, d, mode)? } catch {
+                            AvroError { reason } => fail AvroError { reason: "the default of $name.${f.name} doesn't fit its type: $reason" }
+                        }
+                    }
+                }
+            }
+            .Enum { name, symbols, default: .Some(d), .. } => {
+                if !symbols.contains(d) { fail AvroError { reason: "the default of enum $name, $d, isn't one of its symbols" } }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The default `text`, JSON, read as a value of node `at` of `s`.
+priv fn default_value(s: Schema, at: u64, text: str, mode: Check) -> Value fails { AvroError } {
+    let src: [u8] = text
+    let c = std.json.Cursor.new(src)
+    try {
+        let v = json_value(s, at, c, mode, "", 0)?
+        let rest = c
+        rest.skip_value()?
+        if !rest.at_end() { fail AvroError { reason: "there's more after the JSON value" } }
+        v
+    } catch {
+        std.json.Bad { at: pos, field, expected, found } => fail AvroError { reason: "it isn't JSON: ${std.json.Bad { at: pos, field, expected, found }.format_in(src)}" }
+        AvroError { reason } => fail AvroError { reason }
+    }
+}
+
+/// The JSON at `c`, shortened for an error message.
+priv fn shown(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = c.raw()?
+    let text = std.bytes.to_str(raw) ?? "something that isn't UTF-8"
+    if text.len() > 40 { "${text[0..37]}..." } else { text }
+}
+
+priv fn not_a(path: str, want: str, c: std.json.Cursor) -> AvroError fails { std.json.Bad } {
+    at_path(path, "expected $want, got ${shown(c)?}")
+}
+
+/// Whether a JSON number is written as an integer: no fraction and no exponent.
+priv fn integral(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(c.kind()? is .Number) { return false }
+    for b in c.raw()? {
+        if b == 0x2e || b == 0x65 || b == 0x45 { return false }
+    }
+    true
+}
+
+/// A string's characters as bytes, one per character, which must be up to `ÿ` (ISO-8859-1).
+priv fn latin1(path: str, text: str) -> Vec<u8> fails { AvroError } {
+    let out: Vec<u8> = []
+    for ch in std.text.chars(text) {
+        let code: u32 = ch
+        if code > 0xff { fail at_path(path, "bytes are written as characters up to \\u00ff, one per byte, and \"$text\" has others") }
+        out.push(code.to_u8())
+    }
+    out
+}
+
+priv fn json_value(s: Schema, at: u64, c: std.json.Cursor, mode: Check, path: str, depth: u64) -> Value fails { AvroError, std.json.Bad } {
+    if depth > MAX_SCHEMA_DEPTH { fail at_path(path, "nested deeper than $MAX_SCHEMA_DEPTH") }
+    let kind = c.kind()?
+    match s.nodes[at] {
+        .Null => if kind is .Null { .Null } else { fail not_a(path, "null", c)? }
+        .Boolean => if kind is .Bool { .Boolean { value: c.as_bool()? } } else { fail not_a(path, "a boolean", c)? }
+        .Int => {
+            if !integral(c)? { fail not_a(path, "an int", c)? }
+            let n = try { c.as_i64()? } catch { std.json.Bad { .. } => fail not_a(path, "an int", c)? }
+            if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail not_a(path, "an int", c)? }
+            .Int { value: n.to_i32() }
+        }
+        .Long => {
+            if !integral(c)? { fail not_a(path, "a long", c)? }
+            let n = try { c.as_i64()? } catch { std.json.Bad { .. } => fail not_a(path, "a long", c)? }
+            .Long { value: n }
+        }
+        .Float => .Float { value: json_float(c, path, "a float")?.to_f32() }
+        .Double => .Double { value: json_float(c, path, "a double")? }
+        .Bytes => {
+            if !(kind is .Str) { fail not_a(path, "bytes as a string", c)? }
+            let text = c.as_str()?
+            if mode == .Lenient { return .Bytes { value: std.bytes.of_str(text) } }
+            .Bytes { value: latin1(path, text)? }
+        }
+        .String => if kind is .Str { .String { value: c.as_str()? } } else { fail not_a(path, "a string", c)? }
+        .Enum { name, symbols, .. } => {
+            if !(kind is .Str) { fail not_a(path, "a symbol of $name", c)? }
+            let symbol = c.as_str()?
+            if mode == .Strict && !symbols.contains(symbol) { fail at_path(path, "$symbol is not a symbol of $name") }
+            .Enum { symbol }
+        }
+        .Fixed { name, size, .. } => {
+            if !(kind is .Str) { fail not_a(path, "fixed $name as a string", c)? }
+            let text = c.as_str()?
+            if mode == .Lenient { return .Fixed { value: std.bytes.of_str(text) } }
+            let b = latin1(path, text)?
+            if b.len() != size { fail at_path(path, "$name is $size bytes, not ${b.len()}") }
+            .Fixed { value: b }
+        }
+        .Array { items } => {
+            if !(kind is .Array) { fail not_a(path, "an array", c)? }
+            let out: Vec<Value> = []
+            let elems = c
+            loop {
+                let next = elems.next_elem()?
+                let .Some(e) = next else { break }
+                out.push(json_value(s, items, e, mode, "$path[${out.len()}]", depth + 1)?)
+            }
+            .Array { items: out }
+        }
+        .Map { values } => {
+            if !(kind is .Object) { fail not_a(path, "a map as an object", c)? }
+            let out: Vec<MapEntry> = []
+            let entries = c
+            loop {
+                let next = entries.next_field()?
+                let .Some(e) = next else { break }
+                let key = e.key_str()?
+                out.push(MapEntry { key: key.clone(), value: json_value(s, values, e.value, mode, "$path[$key]", depth + 1)? })
+            }
+            .Map { entries: out }
+        }
+        .Record { name, fields, .. } => {
+            if !(kind is .Object) { fail not_a(path, "record $name as an object", c)? }
+            let out: Vec<FieldValue> = []
+            for f in fields {
+                let inner = if path == "" { f.name.clone() } else { "$path.${f.name}" }
+                let v = match c.get_field(f.name)? {
+                    .Some(fc) => json_value(s, f.node, fc, mode, inner, depth + 1)?
+                    .None => match f.default {
+                        .Some(d) => nested_default(s, f.node, d, mode, inner, depth + 1)?
+                        .None => fail at_path(inner, "missing, and it has no default")
+                    }
+                }
+                out.push(FieldValue { name: f.name.clone(), value: v })
+            }
+            .Record { name: name.clone(), fields: out }
+        }
+        .Union { branches } => {
+            // Avro 1.12: the first branch the JSON fits, as Java reads it; older versions only
+            // allowed the first branch.
+            for b in branches {
+                let fits = try { json_value(s, b, c, mode, path, depth + 1)? } catch {
+                    AvroError { .. } => continue
+                    _ => ?
+                }
+                return fits
+            }
+            let kinds: Vec<str> = []
+            for b in branches { kinds.push(kind_of(s.nodes[b])) }
+            fail not_a(path, "one of ${std.text.join(kinds, ", ")}", c)?
+        }
+        .Logical { kind: lk, base } => {
+            let raw = json_value(s, base, c, mode, path, depth + 1)?
+            if mode == .Lenient { return raw }
+            try { logical_value(lk, raw)? } catch { AvroError { reason } => fail at_path(path, reason) }
+        }
+    }
+}
+
+/// A record field's own default, used inside an outer default that leaves the field out.
+priv fn nested_default(s: Schema, at: u64, text: str, mode: Check, path: str, depth: u64) -> Value fails { AvroError, std.json.Bad } {
+    let src: [u8] = text
+    json_value(s, at, std.json.Cursor.new(src), mode, path, depth)?
+}
+
+/// A float or double default: a number, or `"NaN"`, `"Infinity"` or `"-Infinity"` as Java writes them.
+priv fn json_float(c: std.json.Cursor, path: str, want: str) -> f64 fails { AvroError, std.json.Bad } {
+    match c.kind()? {
+        .Number => c.as_f64()?
+        .Str => match c.as_str()? {
+            "NaN" => std.f64.NAN
+            "Infinity" => std.f64.INFINITY
+            "-Infinity" => std.f64.NEG_INFINITY
+            _ => fail not_a(path, want, c)?
+        }
+        _ => fail not_a(path, want, c)?
+    }
+}

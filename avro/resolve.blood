@@ -1,0 +1,223 @@
+/// Schema resolution: bytes written with one schema read as another, under Avro's rules. Fields are
+/// matched by name or by one of the reader's aliases for them; fields only the writer has are
+/// skipped; fields only the reader has read as their defaults; named types match by name without
+/// namespace or by one of the reader's aliases; a symbol the reader's enum lacks reads as its
+/// default; and numbers, strings and bytes promote as the spec says.
+namespace avro
+
+/// One value written with schema `writer` from `bytes`, read as schema `reader`. The value has the
+/// reader's shape: its field names, its defaults and its enum symbols.
+pub fn read_as(reader: Schema, writer: Schema, bytes: [u8]) -> Value fails { AvroError } {
+    let at: u64 = 0
+    let v = resolve_node(reader, reader.root, writer, writer.root, bytes, mut at, 0, "")?
+    if at != bytes.len() {
+        fail AvroError { reason: "${bytes.len() - at} bytes left over after the value" }
+    }
+    v
+}
+
+/// Whether the reader's logical type reads the writer's: the same type, though units, scales and
+/// bases (int or long, string or fixed) may differ, since reading converts.
+priv fn same_logical(r: Logical, w: Logical) -> bool {
+    match (r, w) {
+        (.Date, .Date) | (.Time { .. }, .Time { .. }) | (.Uuid, .Uuid) | (.Decimal { .. }, .Decimal { .. }) => true
+        (.Timestamp { local: a, .. }, .Timestamp { local: b, .. }) => a == b
+        _ => false
+    }
+}
+
+/// Whether a writer's `w` promotes to a reader's `r` without being the same type.
+priv fn promotes_to(r: Node, w: Node) -> bool {
+    match (r, w) {
+        (.Long, .Int) | (.Float, .Int) | (.Float, .Long) | (.Double, .Int) | (.Double, .Long) | (.Double, .Float) => true
+        (.Bytes, .String) | (.String, .Bytes) => true
+        _ => false
+    }
+}
+
+/// The reader's union branch that reads the writer's node `wa`, as Java picks it: the same type
+/// (for a named type, the same full name or an alias), then a named type with the same name
+/// without namespace, then a type the writer's promotes to.
+priv fn reader_branch(r: Schema, branches: Vec<u64>, w: Schema, wa: u64) -> Option<u64> {
+    let wn = w.nodes[wa]
+    for i in 0u64..branches.len() {
+        let same = match (r.nodes[branches[i]], wn) {
+            (.Null, .Null) | (.Boolean, .Boolean) | (.Int, .Int) | (.Long, .Long) | (.Float, .Float) | (.Double, .Double) => true
+            (.Bytes, .Bytes) | (.String, .String) | (.Array { .. }, .Array { .. }) | (.Map { .. }, .Map { .. }) => true
+            (.Record { name, aliases, .. }, .Record { name: wname, .. }) => name == wname || aliases.contains(wname)
+            (.Enum { name, aliases, .. }, .Enum { name: wname, .. }) => name == wname || aliases.contains(wname)
+            (.Fixed { name, aliases, .. }, .Fixed { name: wname, .. }) => name == wname || aliases.contains(wname)
+            (.Logical { kind: rk, .. }, .Logical { kind: wk, .. }) => same_logical(rk, wk)
+            _ => false
+        }
+        if same { return .Some(i) }
+    }
+    for i in 0u64..branches.len() {
+        let near = match (r.nodes[branches[i]], wn) {
+            (.Record { name, .. }, .Record { name: wname, .. }) => short_name(name) == short_name(wname)
+            (.Enum { name, .. }, .Enum { name: wname, .. }) => short_name(name) == short_name(wname)
+            (.Fixed { name, .. }, .Fixed { name: wname, .. }) => short_name(name) == short_name(wname)
+            _ => false
+        }
+        if near { return .Some(i) }
+    }
+    for i in 0u64..branches.len() {
+        if promotes_to(r.nodes[branches[i]], wn) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn field_path(path: str, name: str) -> str {
+    if path == "" { name.clone() } else { "$path.$name" }
+}
+
+/// The reader's field that the writer's field `name` fills: the one with that name, else the
+/// first with it as an alias.
+priv fn reader_field(fields: Vec<FieldDef>, name: str) -> Option<u64> {
+    for i in 0u64..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    for i in 0u64..fields.len() {
+        if fields[i].aliases.contains(name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_node(r: Schema, ra: u64, w: Schema, wa: u64, bytes: [u8], mut at: u64, depth: u64, path: str) -> Value fails { AvroError } {
+    if depth > MAX_DEPTH { fail AvroError { reason: "values nest deeper than $MAX_DEPTH" } }
+    if w.nodes[wa] is .Union { branches } {
+        let i = get_long(bytes, mut at)?
+        if i < 0 || i.to_u64() >= branches.len() {
+            fail AvroError { reason: "$i is not a branch of a union of ${branches.len()}" }
+        }
+        return resolve_node(r, ra, w, branches[i.to_u64()], bytes, mut at, depth + 1, path)?
+    }
+    if r.nodes[ra] is .Union { branches } {
+        let pick = reader_branch(r, branches, w, wa)
+        let .Some(b) = pick else { fail at_path(path, "no branch of the reader's union reads the writer's ${kind_of(w.nodes[wa])}") }
+        return resolve_node(r, branches[b], w, wa, bytes, mut at, depth + 1, path)?
+    }
+    match (r.nodes[ra], w.nodes[wa]) {
+        // A logical type reads as written; its Blood type converts units and scales. A logical
+        // type and a plain one don't read as each other, which the Blood type reports.
+        (.Logical { .. }, _) | (_, .Logical { .. }) => read_node(w, wa, bytes, mut at, depth)?
+        (.Record { name, fields: rf, aliases }, .Record { name: wname, fields: wf, .. }) => {
+            if !names_match(name, aliases, wname) { fail at_path(path, "the writer's record $wname doesn't read as the reader's record $name") }
+            let got: Vec<Option<Value>> = []
+            for _ in rf { got.push(.None) }
+            for f in wf {
+                match reader_field(rf, f.name) {
+                    .Some(i) => {
+                        if got[i] is .None {
+                            got[i] = .Some(resolve_node(r, rf[i].node, w, f.node, bytes, mut at, depth + 1, field_path(path, rf[i].name))?)
+                        } else {
+                            let _ = read_node(w, f.node, bytes, mut at, depth + 1)?
+                        }
+                    }
+                    .None => {
+                        let _ = read_node(w, f.node, bytes, mut at, depth + 1)?
+                    }
+                }
+            }
+            let values: Vec<FieldValue> = []
+            for i in 0u64..rf.len() {
+                let f = rf[i]
+                let inner = field_path(path, f.name)
+                let v = match got[i] {
+                    .Some(v) => v.clone()
+                    .None => match f.default {
+                        .Some(d) => try { default_value(r, f.node, d, .Strict)? } catch {
+                            AvroError { reason } => fail at_path(inner, "the default doesn't fit its type: $reason")
+                        }
+                        .None => fail at_path(inner, "missing, and it has no default")
+                    }
+                }
+                values.push(FieldValue { name: f.name.clone(), value: v })
+            }
+            .Record { name: name.clone(), fields: values }
+        }
+        (.Enum { name, symbols: rs, default, aliases }, .Enum { name: wname, symbols: ws, .. }) => {
+            if !names_match(name, aliases, wname) { fail at_path(path, "the writer's enum $wname doesn't read as the reader's enum $name") }
+            let i = get_long(bytes, mut at)?
+            if i < 0 || i.to_u64() >= ws.len() {
+                fail AvroError { reason: "$i is not a symbol index of $wname" }
+            }
+            let symbol = ws[i.to_u64()]
+            if rs.contains(symbol) { return .Enum { symbol: symbol.clone() } }
+            match default {
+                .Some(d) => .Enum { symbol: d.clone() }
+                .None => fail at_path(path, "$symbol is not a symbol of $name, and it has no default")
+            }
+        }
+        (.Fixed { name, size, aliases }, .Fixed { name: wname, size: wsize, .. }) => {
+            if !names_match(name, aliases, wname) { fail at_path(path, "the writer's fixed $wname doesn't read as the reader's fixed $name") }
+            if size != wsize { fail at_path(path, "a fixed of $wsize bytes doesn't read as $size") }
+            read_node(w, wa, bytes, mut at, depth)?
+        }
+        (.Array { items: ri }, .Array { items: wi }) => {
+            let out: Vec<Value> = []
+            loop {
+                let n = get_block(bytes, mut at)?
+                if n == 0 { break }
+                if n > bytes.len() - at + 1024 { fail AvroError { reason: "an array block of $n items doesn't fit the bytes left" } }
+                for _ in 0u64..n {
+                    out.push(resolve_node(r, ri, w, wi, bytes, mut at, depth + 1, "$path[${out.len()}]")?)
+                }
+            }
+            .Array { items: out }
+        }
+        (.Map { values: rv }, .Map { values: wv }) => {
+            let out: Vec<MapEntry> = []
+            loop {
+                let n = get_block(bytes, mut at)?
+                if n == 0 { break }
+                if n > bytes.len() - at { fail AvroError { reason: "a map block of $n entries doesn't fit the bytes left" } }
+                for _ in 0u64..n {
+                    let raw = get_bytes(bytes, mut at)?
+                    let key = try { std.bytes.to_str(raw)? } catch {
+                        std.Malformed { .. } => fail AvroError { reason: "a map key isn't UTF-8" }
+                    }
+                    let v = resolve_node(r, rv, w, wv, bytes, mut at, depth + 1, "$path[$key]")?
+                    out.push(MapEntry { key, value: v })
+                }
+            }
+            .Map { entries: out }
+        }
+        (rn, wn) => {
+            let v = read_node(w, wa, bytes, mut at, depth)?
+            if same_kind(rn, wn) { return v }
+            if !promotes_to(rn, wn) {
+                fail at_path(path, "the writer's ${kind_of(wn)} doesn't read as the reader's ${kind_of(rn)}")
+            }
+            promoted(rn, v)?
+        }
+    }
+}
+
+priv fn same_kind(r: Node, w: Node) -> bool {
+    match (r, w) {
+        (.Null, .Null) | (.Boolean, .Boolean) | (.Int, .Int) | (.Long, .Long) | (.Float, .Float) | (.Double, .Double) => true
+        (.Bytes, .Bytes) | (.String, .String) => true
+        _ => false
+    }
+}
+
+/// `v` as the reader's primitive `r`, which the writer's type promotes to.
+priv fn promoted(r: Node, v: Value) -> Value fails { AvroError } {
+    match (r, v) {
+        (.Long, .Int { value }) => .Long { value: value.to_i64() }
+        (.Float, .Int { value }) => .Float { value: value.to_f32() }
+        (.Float, .Long { value }) => .Float { value: value.to_f32() }
+        (.Double, .Int { value }) => .Double { value: value.to_f64() }
+        (.Double, .Long { value }) => .Double { value: value.to_f64() }
+        (.Double, .Float { value }) => .Double { value: value.to_f64() }
+        (.Bytes, .String { value }) => .Bytes { value: std.bytes.of_str(value) }
+        (.String, .Bytes { value }) => {
+            let text = try { std.bytes.to_str(value)? } catch {
+                std.Malformed { .. } => fail AvroError { reason: "bytes read as a string aren't UTF-8" }
+            }
+            .String { value: text }
+        }
+        (_, other) => other.clone()
+    }
+}

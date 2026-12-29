@@ -101,7 +101,7 @@ test "decode: unframed bytes, an unknown schema id and a wrong type are undecoda
         let want: Vec<str> = [
             "value: not schema registry framed: the first byte is 123, not 0",
             "value: the schema registry has no schema with id 99",
-            "value: expected record, got string",
+            "value: the writer's string doesn't read as the reader's record shop.Order",
         ]
         assert reasons == want
         let gone = orders.decode(consumed("orders", .Some(std.bytes.of_str("o-1")), .None))?

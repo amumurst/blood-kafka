@@ -3,7 +3,8 @@
 namespace avro
 
 /// Fails, saying where, unless everything written with `writer` reads with `reader` under Avro's
-/// resolution rules. Record names aren't compared; aliases aren't supported.
+/// resolution rules. Named types match by name without namespace or by one of the reader's aliases,
+/// and fields by name or alias, as Java's `SchemaCompatibility` matches them.
 pub fn check_reads(reader: Schema, writer: Schema) fails { AvroError } {
     let seen: Vec<(u64, u64)> = []
     reads(reader, reader.root(), writer, writer.root(), mut seen, "")?
@@ -65,38 +66,50 @@ priv fn reads(r: Schema, ra: u64, w: Schema, wa: u64, mut seen: Vec<(u64, u64)>,
     }
     match (rn, wn) {
         (.Logical { kind: rk, .. }, .Logical { kind: wk, .. }) => {
-            let same = match (rk, wk) {
-                (.Date, .Date) | (.Time { .. }, .Time { .. }) | (.Uuid, .Uuid) | (.Decimal { .. }, .Decimal { .. }) => true
-                (.Timestamp { local: a, .. }, .Timestamp { local: b, .. }) => a == b
-                _ => false
-            }
-            if !same { fail AvroError { reason: "${where_(path)}: the writer's ${wk.name()} doesn't read as the reader's ${rk.name()}" } }
+            if !same_logical(rk, wk) { fail AvroError { reason: "${where_(path)}: the writer's ${wk.name()} doesn't read as the reader's ${rk.name()}" } }
             // Units, scales and bases (int or long, string or fixed) may differ: reading converts.
         }
         (.Logical { kind, .. }, other) => fail AvroError { reason: "${where_(path)}: the writer's ${kind_of(other)} doesn't read as the reader's ${kind.name()}" }
         (other, .Logical { kind, .. }) => fail AvroError { reason: "${where_(path)}: the writer's ${kind.name()} doesn't read as the reader's ${kind_of(other)}" }
-        (.Record { fields: rf, .. }, .Record { fields: wf, .. }) => {
+        (.Record { name, fields: rf, aliases }, .Record { name: wname, fields: wf, .. }) => {
+            if !names_match(name, aliases, wname) {
+                fail AvroError { reason: "${where_(path)}: the writer's record $wname doesn't read as the reader's record $name" }
+            }
             for f in rf {
-                let inner = if path == "" { f.name.clone() } else { "$path.${f.name}" }
-                let found = for g in wf {
-                    if g.name == f.name {
-                        reads(r, f.node, w, g.node, mut seen, inner)?
-                        break true
+                let inner = field_path(path, f.name)
+                let by_name: Option<u64> = for g in wf {
+                    if g.name == f.name { break .Some(g.node) }
+                } else { .None }
+                let writer_field: Option<u64> = match by_name {
+                    .Some(n) => .Some(n)
+                    .None => for g in wf {
+                        if f.aliases.contains(g.name) { break .Some(g.node) }
+                    } else { .None }
+                }
+                match writer_field {
+                    .Some(n) => reads(r, f.node, w, n, mut seen, inner)?
+                    .None => if f.default == .None {
+                        fail AvroError { reason: "$inner: the writer doesn't have it and it has no default" }
                     }
-                } else { false }
-                if !found && f.default == .None {
-                    fail AvroError { reason: "$inner: the writer doesn't have it and it has no default" }
                 }
             }
         }
-        (.Enum { symbols: rs, .. }, .Enum { symbols: ws, name }) => {
-            for s in ws {
-                if !rs.contains(s) {
-                    fail AvroError { reason: "${where_(path)}: the reader's $name has no symbol $s" }
+        (.Enum { name, symbols: rs, default, aliases }, .Enum { symbols: ws, name: wname, .. }) => {
+            if !names_match(name, aliases, wname) {
+                fail AvroError { reason: "${where_(path)}: the writer's enum $wname doesn't read as the reader's enum $name" }
+            }
+            if default is .None {
+                for s in ws {
+                    if !rs.contains(s) {
+                        fail AvroError { reason: "${where_(path)}: the reader's $name has no symbol $s and no default" }
+                    }
                 }
             }
         }
-        (.Fixed { size: rs, .. }, .Fixed { size: ws, .. }) => {
+        (.Fixed { name, size: rs, aliases }, .Fixed { name: wname, size: ws, .. }) => {
+            if !names_match(name, aliases, wname) {
+                fail AvroError { reason: "${where_(path)}: the writer's fixed $wname doesn't read as the reader's fixed $name" }
+            }
             if rs != ws { fail AvroError { reason: "${where_(path)}: a fixed of $ws bytes doesn't read as $rs" } }
         }
         (.Array { items: ri }, .Array { items: wi }) => reads(r, ri, w, wi, mut seen, "$path[]")?

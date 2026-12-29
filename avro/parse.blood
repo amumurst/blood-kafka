@@ -9,7 +9,9 @@ priv struct Parser {
 }
 
 /// The schema in `json`. Named types may be referred to by name once defined, including from
-/// inside themselves.
+/// inside themselves. Field defaults must fit their field's type, as Java checks them: a default
+/// that only goes wrong once it's used (an enum symbol the enum doesn't have, a fixed of the wrong
+/// size) fails when a reader needs it instead.
 pub fn Schema.parse(json: str) -> Schema fails { AvroError } {
     let src: [u8] = json
     let p = Parser {}
@@ -17,7 +19,51 @@ pub fn Schema.parse(json: str) -> Schema fails { AvroError } {
         std.json.Bad { at, field, expected, found } => fail AvroError { reason: "schema JSON: ${std.json.Bad { at, field, expected, found }.format_in(src)}" }
         AvroError { reason } => fail AvroError { reason: "schema: $reason" }
     }
-    Schema { nodes: p.nodes, root }
+    let s = Schema { nodes: p.nodes, root }
+    try { check_defaults(s, .Lenient)? } catch { AvroError { reason } => fail AvroError { reason: "schema: $reason" } }
+    s
+}
+
+/// The aliases of a named type: full names, the short ones in the type's namespace `ns`.
+priv fn type_aliases(c: std.json.Cursor, ns: str, what: str) -> Vec<str> fails { AvroError, std.json.Bad } {
+    let out: Vec<str> = []
+    for a in alias_list(c, what)? {
+        out.push(full_name(a, ns))
+    }
+    out
+}
+
+/// The `aliases` of an object, each checked to be a name.
+priv fn alias_list(c: std.json.Cursor, what: str) -> Vec<str> fails { AvroError, std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.get_field("aliases")? else { return out }
+    let items = list
+    loop {
+        let next = items.next_elem()?
+        let .Some(a) = next else { break }
+        let name = a.as_str()?
+        if !valid_name(name, true) { fail AvroError { reason: "$what has an alias `$name` that isn't a name" } }
+        out.push(name)
+    }
+    out
+}
+
+/// Whether `name` is an Avro name: letters, digits and `_`, not starting with a digit; with
+/// `dotted`, several of those joined by dots.
+priv fn valid_name(name: str, dotted: bool) -> bool {
+    let bytes: [u8] = name
+    let start = true
+    for b in bytes {
+        let letter = (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f
+        let digit = b >= 0x30 && b <= 0x39
+        if b == 0x2e && dotted && !start {
+            start = true
+            continue
+        }
+        if !(letter || (digit && !start)) { return false }
+        start = false
+    }
+    !start
 }
 
 priv fn primitive(name: str) -> Option<Node> {
@@ -120,6 +166,7 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             let name = required_str(c, "name", "a record")?
             let full = full_name(name, c.str_or("namespace", ns)?)
             let inner = namespace_of(full)
+            let aliases = type_aliases(c, inner, "record $full")?
             let at = push(mut p, .Record { name: full.clone(), fields: [] })
             define(mut p, full, at)?
             let .Some(list) = c.get_field("fields")? else { fail AvroError { reason: "record $full has no \"fields\"" } }
@@ -141,9 +188,10 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
                     }
                     .None => .None
                 }
-                fields.push(FieldDef { name: fname, node, default })
+                let faliases = alias_list(f, "field $full.$fname")?
+                fields.push(FieldDef { name: fname, node, default, aliases: faliases })
             }
-            p.nodes[at] = .Record { name: full, fields }
+            p.nodes[at] = .Record { name: full, fields, aliases }
             at
         }
         "enum" => {
@@ -157,7 +205,12 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
                 let .Some(s) = next else { break }
                 symbols.push(s.as_str()?)
             }
-            let at = push(mut p, .Enum { name: full.clone(), symbols })
+            let default = c.opt_str("default")?
+            if default is .Some { value: d } {
+                if !symbols.contains(d) { fail AvroError { reason: "the default of enum $full, $d, isn't one of its symbols" } }
+            }
+            let aliases = type_aliases(c, namespace_of(full), "enum $full")?
+            let at = push(mut p, .Enum { name: full.clone(), symbols, default, aliases })
             define(mut p, full, at)?
             at
         }
@@ -165,7 +218,8 @@ priv fn parse_object(mut p: Parser, c: std.json.Cursor, ns: str, depth: u64) -> 
             let name = required_str(c, "name", "a fixed")?
             let full = full_name(name, c.str_or("namespace", ns)?)
             let size = c.field("size")?.as_u64()?
-            let fixed: Node = .Fixed { name: full.clone(), size }
+            let aliases = type_aliases(c, namespace_of(full), "fixed $full")?
+            let fixed: Node = .Fixed { name: full.clone(), size, aliases }
             let logical = logical_of(c, fixed, size)?
             let base = push(mut p, fixed)
             // Later references by name get the logical type too, as in Java.

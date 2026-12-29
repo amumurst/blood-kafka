@@ -18,8 +18,9 @@
 /// | `avro.Decimal` | `decimal` (the field sets `precision` and `scale`) |
 ///
 /// Reading follows Avro's resolution rules, so data written with an older or newer version of a
-/// schema still reads: fields are matched by name, fields the reader doesn't know are skipped, a
-/// field the writer didn't have reads as its default (`Option` fields: `.None`), and an `int` reads
+/// schema still reads: fields are matched by name or alias, fields the reader doesn't know are
+/// skipped, a field the writer didn't have reads as its default (`Option` fields: `.None`), a symbol
+/// an enum doesn't have reads as its fallback variant, and an `int` reads
 /// as an `i64`, `f32` or `f64`, a `long` as an `f32` or `f64`, a `float` as an `f64`, and a `string`
 /// and `bytes` as each other.
 namespace avro
@@ -33,18 +34,31 @@ pub fn AvroError.show(e: AvroError) -> str {
     e.reason.clone()
 }
 
-/// What `@avro.Avro(..)` may set. On the type: `name`, the schema's full name when it isn't the
-/// Blood path. On a field: `name`, the field's name in the schema when it isn't the Blood name;
-/// `precision` and `scale` for an `avro.Decimal` field (required there); `unit` (`"millis"`,
-/// `"micros"` or `"nanos"`) for a timestamp or time of day field.
+/// What `@avro.Avro(..)` may set.
+///
+/// On the type: `name`, the schema's full name when it isn't the Blood path; `aliases`, the full
+/// names it had before, comma-separated (`"shop.Order,shop.Purchase"`; a name without a dot is in
+/// the type's namespace).
+///
+/// On a field: `name`, the field's name in the schema when it isn't the Blood name; `aliases`,
+/// names it had before, comma-separated; `default`, its default as JSON (`"0"`, `"\"none\""`,
+/// `"[]"`), what it reads as when the writer didn't have it; `precision` and `scale` for an
+/// `avro.Decimal` field (required there); `unit` (`"millis"`, `"micros"` or `"nanos"`) for a
+/// timestamp or time of day field.
+///
+/// On an enum's variant: `name`, its symbol when it isn't the Blood name; `fallback: true` for the
+/// enum's default, the symbol that a symbol the enum doesn't have reads as.
 pub struct AvroAttrs {
     pub name: str = ""
+    pub aliases: str = ""
+    pub default: str = ""
     pub precision: i64 = 0
     pub scale: i64 = 0
     pub unit: str = ""
+    pub fallback: bool = false
 }
 
-@deriver(avro.derive_avro, attrs: avro.AvroAttrs, uses: [avro.internal.field_schema, avro.internal.logical_field_schema, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol])
+@deriver(avro.derive_avro, attrs: avro.AvroAttrs, outputs: ["default", "const {T}_AVRO_DEFAULTS_FIT"], uses: [avro.internal.field_schema, avro.internal.field_schema_with, avro.internal.record_schema, avro.internal.field_value, avro.internal.record_value, avro.internal.take_field, avro.internal.enum_schema, avro.internal.symbol, avro.internal.symbol_of, avro.internal.unknown_symbol, avro.internal.defaults_fit])
 pub trait Avro {
     fn avro_schema() -> Schema;
     fn to_avro(x: Self) -> Value;
@@ -197,8 +211,8 @@ pub fn avro.internal.field_schema<T: Avro>(name: str) -> NamedSchema {
     NamedSchema { name: name.clone(), schema, default }
 }
 
-pub fn avro.internal.record_schema(name: str, fields: Vec<NamedSchema>) -> Schema {
-    Schema.record(name, fields)
+pub fn avro.internal.record_schema(name: str, fields: Vec<NamedSchema>, aliases: Vec<str>) -> Schema {
+    Schema.record(name, fields).with_aliases(aliases)
 }
 
 pub fn avro.internal.field_value<T: Avro>(name: str, x: T) -> FieldValue {
@@ -226,8 +240,20 @@ pub fn avro.internal.take_field<T: Avro>(v: Value, name: str) -> T fails { AvroE
     }
 }
 
-pub fn avro.internal.enum_schema(name: str, symbols: Vec<str>) -> Schema {
-    Schema.enumeration(name, symbols)
+/// An enum's schema; `fallback` is its default symbol, or "" for none.
+pub fn avro.internal.enum_schema(name: str, symbols: Vec<str>, fallback: str, aliases: Vec<str>) -> Schema {
+    let s = Schema.enumeration(name, symbols).with_aliases(aliases)
+    if fallback == "" { return s }
+    s.with_default_symbol(fallback) ?? s
+}
+
+/// Whether every default in `T`'s schema fits its type. A derived type evaluates this in a
+/// constant, `<T>_AVRO_DEFAULTS_FIT`, so a default that doesn't fit stops the build there; the
+/// deriver has already checked the defaults of fields whose types it knows, with a clearer message.
+pub fn avro.internal.defaults_fit<T: Avro>() -> bool {
+    let fits = try { check_defaults(T.avro_schema(), .Strict)?; true } catch { AvroError { .. } => false }
+    assert fits
+    fits
 }
 
 pub fn avro.internal.symbol(name: str) -> Value {
@@ -368,19 +394,39 @@ impl Avro for std.time.DateTime {
     }
 }
 
-/// A record field's schema with the field's `@avro.Avro(precision, scale, unit)` applied to the
-/// logical types in it (0 and "" for unset).
-pub fn avro.internal.logical_field_schema<T: Avro>(name: str, precision: i64, scale: i64, unit: str) -> NamedSchema {
+/// A record field's schema with the field's `@avro.Avro(..)` applied: `precision`, `scale` and
+/// `unit` to the logical types in it (0 and "" for unset), `default` (JSON, "" for none) and
+/// `aliases`.
+pub fn avro.internal.field_schema_with<T: Avro>(name: str, precision: i64, scale: i64, unit: str, default: str, aliases: Vec<str>) -> NamedSchema {
     let f = avro.internal.field_schema<T>(name)
-    let schema = f.schema
+    let schema = refined(f.schema, precision, scale, unit)
+    if default == "" {
+        return NamedSchema { name: f.name, schema, default: f.default, aliases: aliases.clone() }
+    }
+    NamedSchema { name: f.name, schema: null_last(schema, default), default: .Some(default.clone()), aliases: aliases.clone() }
+}
+
+/// `s` with a field's `precision`, `scale` and `unit` applied to its logical types.
+priv fn refined(s: Schema, precision: i64, scale: i64, unit: str) -> Schema {
+    let out = s.clone()
     if precision > 0 {
-        schema = schema.with_decimal(precision.to_u32(), scale.to_u32())
+        out = out.with_decimal(precision.to_u32(), scale.to_u32())
     }
     match unit {
-        "millis" => schema = schema.with_unit(.Millis)
-        "micros" => schema = schema.with_unit(.Micros)
-        "nanos" => schema = schema.with_unit(.Nanos)
-        _ => {}
+        "millis" => out.with_unit(.Millis)
+        "micros" => out.with_unit(.Micros)
+        "nanos" => out.with_unit(.Nanos)
+        _ => out
     }
-    NamedSchema { name: f.name, schema, default: f.default }
+}
+
+/// An `Option` field's `["null", T]` as `[T, "null"]` when its default isn't null: before Avro 1.12
+/// a union's default had to fit its first branch, and readers still on those check it.
+priv fn null_last(s: Schema, default: str) -> Schema {
+    if default == "null" { return s.clone() }
+    let .Union { branches } = s.nodes[s.root] else { return s.clone() }
+    if branches.len() != 2 || !(s.nodes[branches[0]] is .Null) { return s.clone() }
+    let nodes = s.nodes.clone()
+    nodes[s.root] = .Union { branches: [branches[1], branches[0]] }
+    Schema { nodes, root: s.root }
 }
