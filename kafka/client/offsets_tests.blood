@@ -1,0 +1,142 @@
+namespace kafka
+
+// Offsets by time, log starts and ends, and group lag, against the memory broker.
+
+/// A record for `partition` of topic `t` written at `ms` milliseconds after the epoch.
+fn timed_record(partition: i32, value: str, ms: i64) -> ProducerRecord {
+    ProducerRecord { topic: "t", partition: .Some(partition), value: .Some(std.bytes.of_str(value)), timestamp: .Some(ms) }
+}
+
+/// `ms` milliseconds after the epoch.
+fn at_ms(ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ms * 1_000_000 }
+}
+
+fn tp(partition: i32) -> TopicPartition {
+    TopicPartition { topic: "t", partition }
+}
+
+/// The values of what `cons` polls next, as text.
+fn polled_values(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
+    [text(r.value) for r in cons.poll()?]
+}
+
+test "memory: beginning_offsets and end_offsets give each partition's log start and end, in the order asked" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b"), memory_record(0, "c"), memory_record(1, "d")])?
+            let asked: Vec<TopicPartition> = [tp(1), tp(0)]
+            let starts = beginning_offsets(asked)?
+            let ends = end_offsets(asked)?
+            assert starts.len() == 2 && starts[0].offset == 0 && starts[1].offset == 0
+            assert ends[0].partition == 1 && ends[0].offset == 1
+            assert ends[1].partition == 0 && ends[1].offset == 3
+        }
+    }
+}
+
+test "memory: end_offsets with ReadCommitted stops before an open transaction" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b")])?
+            let p = TransactionalProducer.init(TxnConfig { transactional_id: "lso" })?
+            defer p.close()
+            let outcome = p.transaction { p, t => try {
+                let _ = p.send(t, [memory_record(0, "open")])?
+                let all = end_offsets([tp(0)])?
+                let stable = end_offsets([tp(0)], .ReadCommitted)?
+                check(all[0].offset == 3, "the high watermark counts the open transaction's record")?
+                check(stable[0].offset == 2, "the last stable offset stops before it")?
+            } }
+            assert outcome is .Committed
+            // The commit marker takes an offset too.
+            assert end_offsets([tp(0)], .ReadCommitted)?[0].offset == 4
+        }
+    }
+}
+
+test "memory: offsets_for_time finds the first record at or after a time, or none" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([timed_record(0, "a", 1_000), timed_record(0, "b", 2_000), timed_record(0, "c", 3_000)])?
+            let asked: Vec<TopicPartition> = [tp(0)]
+            assert offsets_for_time(asked, at_ms(0))?[0] is .Some(o) && o.offset == 0
+            assert offsets_for_time(asked, at_ms(1_500))?[0] is .Some(o) && o.offset == 1
+            assert offsets_for_time(asked, at_ms(3_000))?[0] is .Some(o) && o.offset == 2
+            assert offsets_for_time(asked, at_ms(3_001))?[0].is_none()
+        }
+    }
+}
+
+test "memory: a consumer starting from a time reads from the first record at or after it, or from the end" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([timed_record(0, "a", 1_000), timed_record(0, "b", 2_000), timed_record(0, "c", 3_000)])?
+            let cons = Consumer.new(ConsumerConfig {})
+            cons.assign("t", .Some([0]), .Timestamp(at_ms(2_000)))?
+            assert polled_values(mut cons)? == ["b", "c"]
+            // Later than every record: starts at the end, and reads what comes next.
+            cons.seek_to("t", 0, .Timestamp(at_ms(9_000)))
+            assert polled_values(mut cons)?.is_empty()
+            assert cons.position("t", 0) == .Some(3)
+            let _ = send_plain([timed_record(0, "d", 9_500)])?
+            assert polled_values(mut cons)? == ["d"]
+            cons.seek_to("t", 0, .Earliest)
+            assert polled_values(mut cons)?.len() == 4
+        }
+    }
+}
+
+test "memory: a group consumer seeks to a time" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([timed_record(0, "a", 1_000), timed_record(0, "b", 2_000), timed_record(0, "c", 3_000)])?
+            let g = joined_consumer("seeker")?
+            defer g.close()
+            g.seek_to("t", 0, .Timestamp(at_ms(2_500)))
+            let lease = g.poll()?
+            let values = [text(lease.records[i].value) for i in 0..lease.len()]
+            let _ = g.commit(lease.done())?
+            assert values == ["c"]
+            assert MemoryControl.committed("seeker", "t", 0) == 3
+        }
+    }
+}
+
+test "memory: group_lag compares each partition's commit with the end of its log" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a"), memory_record(0, "b"), memory_record(0, "c"), memory_record(1, "d")])?
+            let g = GroupConsumer.new(GroupConfig { group_id: "lagging", topics: ["t"], max_poll_records: 2 })?
+            defer g.close()
+            let lease = g.poll()?
+            let _ = g.commit(lease.done())?
+            let lag = group_lag("lagging", ["t"])?
+            assert lag.len() == 2
+            assert lag[0] == PartitionLag { topic: "t", partition: 0, committed: .Some(2), end: 3 }
+            assert lag[0].lag() == .Some(1)
+            assert lag[1].committed.is_none() && lag[1].end == 1 && lag[1].lag().is_none()
+            let unknown = group_lag("nobody", ["t"])?
+            assert unknown.all { l => l.committed.is_none() }
+        }
+    }
+}
+
+test "memory: an offsets query follows a leader that moved" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let _ = send_plain([memory_record(0, "a")])?
+            let node = MemoryControl.add_node()
+            MemoryControl.move_leader("t", 0, node)
+            assert end_offsets([tp(0)])?[0].offset == 1
+            assert MemoryControl.requests(kafka.protocol.LIST_OFFSETS.key) == 2
+        }
+    }
+}

@@ -18,7 +18,7 @@ An Apache Kafka® client for [Blood](https://github.com/anomalyco/blood), writte
   up hands back exactly the records it didn't write (see below).
   `TransactionalProducer` writes to several partitions and commits consumer offsets atomically (fencing,
   abort, consume-transform-produce with `transaction_with`), with the outcome as a value (see below).
-- Consumer with manual assignment: earliest/latest/offset start, offset reset, leader changes, and `read_committed`
+- Consumer with manual assignment: earliest/latest/offset/time start, offset reset, leader changes, and `read_committed`
   (aborted transactions are filtered out).
 - Consumer groups, classic protocol: join/sync/heartbeat/leave, range assignment identical to the Java client's,
   commits of processed offsets only (see below), pause/resume/seek. Works in the same group as Java consumers.
@@ -257,7 +257,48 @@ Other things to know:
 - **Long-running batches:** call `lease.keep_alive()` to heartbeat while processing. It returns `.Rebalancing`
   once the group starts moving: finish up and commit before `rebalance_timeout`.
 - **Between polls:** `tick` heartbeats; `pause`, `resume`, `seek` and `max_poll_records` behave as in the Java
-  client.
+  client. `seek_to(topic, partition, start)` moves to the log start, the end, an offset or a time (see below).
+
+## Offsets, times and lag
+
+A `StartFrom` says where a consumer starts: `.Earliest`, `.Latest`, `.Offset { offset }`, or `.Timestamp(at)`,
+the first record whose timestamp is `at` or later (Java's `offsetsForTimes` followed by `seek`). A time with no
+record that late yet starts at the end of the log. `Consumer.assign` takes one, and `Consumer.seek_to` and
+`GroupConsumer.seek_to` move an assigned partition to one; the offset is looked up on the next poll.
+
+Three queries answer without consuming, each for a list of partitions and in the order asked, and one
+compares a group's commits with them:
+
+```blood
+fn report(group_id: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientError } {
+    let parts: Vec<kafka.TopicPartition> = [kafka.TopicPartition { topic: "orders", partition: 0 }]
+    let start = kafka.beginning_offsets(parts)?[0].offset
+    let end = kafka.end_offsets(parts)?[0].offset                      // or end_offsets(parts, .ReadCommitted)
+    let december = std.time.Timestamp { ns: 1_796_083_200_000_000_000 }
+    let since = match kafka.offsets_for_time(parts, december)?[0] {
+        .Some(o) => "${end - o.offset} records since December"
+        .None => "nothing since December"                              // no record that late yet
+    }
+    let lines: Vec<str> = ["orders-0 holds offsets $start to $end", since]
+    for l in kafka.group_lag(group_id, ["orders"])? {
+        lines.push(match l.lag() {                                     // end - committed
+            .Some(n) => "${l.topic}-${l.partition}: $n behind"
+            .None => "${l.topic}-${l.partition}: nothing committed"
+        })
+    }
+    lines
+}
+```
+
+| Call | Java |
+|---|---|
+| `beginning_offsets(partitions)` | `Consumer.beginningOffsets` |
+| `end_offsets(partitions, isolation)` | `Consumer.endOffsets`: with `.ReadCommitted` the last stable offset, before any open transaction |
+| `offsets_for_time(partitions, at)` | `Consumer.offsetsForTimes` (`.None` where Java returns `null`) |
+| `group_lag(group_id, topics)` | `kafka-consumer-groups.sh --describe`: `PartitionLag { topic, partition, committed, end }` per partition of `topics`, and `lag()` |
+
+They ask each leader once, and ask again after a metadata refresh when a leader moved, up to
+`ClientConfig.retries` times.
 
 ## Typed keys and values
 

@@ -1,0 +1,199 @@
+/// Offsets of partitions: where their logs begin and end, which offset a time falls on, and how far a
+/// group's commits lag behind the end.
+namespace kafka
+
+/// Where each partition's log starts (Java's `beginningOffsets`), in the order given.
+pub fn beginning_offsets(partitions: [TopicPartition]) -> Vec<PartitionOffset> needs { Kafka } fails { ClientError } {
+    let found = query_offsets(partitions, kafka.protocol.EARLIEST_TIMESTAMP, .ReadUncommitted)?
+    [PartitionOffset { topic: partitions[i].topic.clone(), partition: partitions[i].partition, offset: found[i].offset } for i in 0..partitions.len()]
+}
+
+/// Where each partition's log ends, in the order given: the offset the next record gets, or with
+/// `.ReadCommitted` the last stable offset, before any open transaction (Java's `endOffsets`, which
+/// follows the consumer's `isolation.level`).
+pub fn end_offsets(partitions: [TopicPartition], isolation: Isolation = .ReadUncommitted) -> Vec<PartitionOffset> needs { Kafka } fails { ClientError } {
+    let found = query_offsets(partitions, kafka.protocol.LATEST_TIMESTAMP, isolation)?
+    [PartitionOffset { topic: partitions[i].topic.clone(), partition: partitions[i].partition, offset: found[i].offset } for i in 0..partitions.len()]
+}
+
+/// For each partition, in the order given, the first record whose timestamp is `at` or later (Java's
+/// `offsetsForTimes`): its offset, or `.None` if no record that late has been written yet.
+pub fn offsets_for_time(partitions: [TopicPartition], at: std.time.Timestamp) -> Vec<Option<PartitionOffset>> needs { Kafka } fails { ClientError } {
+    let found = query_offsets(partitions, at.ns / 1_000_000, .ReadUncommitted)?
+    let out: Vec<Option<PartitionOffset>> = []
+    for i in 0..partitions.len() {
+        if found[i].offset < 0 {
+            out.push(.None)
+        } else {
+            out.push(.Some(PartitionOffset { topic: partitions[i].topic.clone(), partition: partitions[i].partition, offset: found[i].offset }))
+        }
+    }
+    out
+}
+
+/// A partition's committed offset in a group next to the end of its log.
+@derive(Eq)
+pub struct PartitionLag {
+    pub topic: str
+    pub partition: i32
+    /// The offset the group committed, `.None` if it committed none.
+    pub committed: Option<i64>
+    /// The end of the log: the offset the next record gets.
+    pub end: i64
+}
+
+/// How many records the group has yet to commit past: `end - committed`, `.None` without a commit.
+pub fn PartitionLag.lag(l: PartitionLag) -> Option<i64> {
+    match l.committed {
+        .Some(c) => .Some(l.end - c)
+        .None => .None
+    }
+}
+
+/// The lag of `group_id` on every partition of `topics`, in partition order per topic: its committed
+/// offset next to the end of the log, as `kafka-consumer-groups.sh --describe` shows it. Offsets an open
+/// transaction committed don't count until it commits.
+pub fn group_lag(group_id: str, topics: [str]) -> Vec<PartitionLag> needs { Kafka } fails { ClientError } {
+    Kafka.ensure_topics(topics)?
+    let partitions: Vec<TopicPartition> = []
+    let fetch: Vec<kafka.protocol.OffsetFetchTopic> = []
+    for t in topics {
+        let .Some(info) = Kafka.topic(t) else { fail ClientError.UnknownTopic { topic: t.clone() } }
+        let numbers: Vec<i32> = []
+        for p in info.partitions {
+            partitions.push(TopicPartition { topic: t.clone(), partition: p.partition })
+            numbers.push(p.partition)
+        }
+        fetch.push(kafka.protocol.OffsetFetchTopic { topic: t.clone(), partitions: numbers })
+    }
+    let committed = group_offsets(group_id, fetch)?
+    let ends = query_offsets(partitions, kafka.protocol.LATEST_TIMESTAMP, .ReadUncommitted)?
+    let out: Vec<PartitionLag> = []
+    for i in 0..partitions.len() {
+        let tp = partitions[i]
+        let c = committed_in(committed, tp.topic, tp.partition)
+        out.push(PartitionLag { topic: tp.topic.clone(), partition: tp.partition, committed: if c >= 0 { .Some(c) } else { .None }, end: ends[i].offset })
+    }
+    out
+}
+
+/// The committed offsets of `group_id` for `fetch`, retrying while its coordinator moves or loads.
+priv fn group_offsets(group_id: str, fetch: [kafka.protocol.OffsetFetchTopic]) -> kafka.protocol.OffsetFetchResponse needs { Kafka } fails { ClientError } {
+    let attempt: u32 = 0
+    loop {
+        let coordinator = find_coordinator(group_id)?
+        let topics: Option<Vec<kafka.protocol.OffsetFetchTopic>> = .Some(fetch.to_vec())
+        let reply = call(coordinator, default_options()) { h => kafka.protocol.encode_offset_fetch_request(h, group_id, topics) }?
+        let r = try { kafka.protocol.decode_offset_fetch_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+            e => fail decode_error("offset fetch response", move e)
+        }
+        let .Some(error) = offset_fetch_error(r) else { return r }
+        if !error.is_retriable() || attempt >= Kafka.settings().retries {
+            fail ClientError.Broker { context: "fetch committed offsets of $group_id", error, message: .None }
+        }
+        attempt += 1
+        retry_wait(attempt)
+    }
+}
+
+/// ListOffsets at `timestamp` for each of `partitions`, one request per leader, in the order given. A
+/// partition whose leader moved or is being elected is asked again after a metadata refresh, up to
+/// `ClientConfig.retries` times.
+priv fn query_offsets(partitions: [TopicPartition], timestamp: i64, isolation: Isolation) -> Vec<kafka.protocol.ListOffsetsPartitionResponse> needs { Kafka } fails { ClientError } {
+    let names: Vec<str> = []
+    for tp in partitions {
+        if !names.contains(tp.topic) {
+            names.push(tp.topic.clone())
+        }
+    }
+    Kafka.ensure_topics(names)?
+    let found: Vec<Option<kafka.protocol.ListOffsetsPartitionResponse>> = Vec.filled(partitions.len(), .None)
+    let attempt: u32 = 0
+    loop {
+        let stale: Vec<str> = []
+        let last: Option<ClientError> = .None
+        let nodes: Vec<kafka.protocol.NodeId> = []
+        for i in 0..partitions.len() {
+            if found[i].is_some() {
+                continue
+            }
+            let tp = partitions[i]
+            match Kafka.leader_of(tp.topic, tp.partition) {
+                .Some(node) => {
+                    if !nodes.contains(node) {
+                        nodes.push(node)
+                    }
+                }
+                .None => {
+                    if !stale.contains(tp.topic) {
+                        stale.push(tp.topic.clone())
+                    }
+                    last = .Some(ClientError.Broker { context: "list offsets ${tp.topic}-${tp.partition}", error: .LeaderNotAvailable, message: .None })
+                }
+            }
+        }
+        for node in nodes {
+            let topics: Vec<str> = []
+            let parts: Vec<kafka.protocol.ListOffsetsPartition> = []
+            for i in 0..partitions.len() {
+                let tp = partitions[i]
+                if found[i].is_none() && Kafka.leader_of(tp.topic, tp.partition) == .Some(node) {
+                    topics.push(tp.topic.clone())
+                    parts.push(kafka.protocol.ListOffsetsPartition { partition: tp.partition, timestamp })
+                }
+            }
+            let request = group_by_topic(topics, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
+            let code = isolation_code(isolation)
+            let called = try call(node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, code, request) }
+            let reply = match move called {
+                .Ok(r) => r
+                .Err(e) => {
+                    if !e.is_retriable() {
+                        fail e
+                    }
+                    for tp in partitions {
+                        if Kafka.leader_of(tp.topic, tp.partition) == .Some(node) && !stale.contains(tp.topic) {
+                            stale.push(tp.topic.clone())
+                        }
+                    }
+                    last = .Some(e)
+                    continue
+                }
+            }
+            let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
+                e => fail decode_error("list offsets response", move e)
+            }
+            for t in resp.topics {
+                for lp in t.partitions {
+                    if lp.error is .Some(error) {
+                        let failure = ClientError.Broker { context: "list offsets ${t.topic}-${lp.partition}", error, message: .None }
+                        if !error.is_retriable() {
+                            fail failure
+                        }
+                        if !stale.contains(t.topic) {
+                            stale.push(t.topic.clone())
+                        }
+                        last = .Some(failure)
+                        continue
+                    }
+                    for i in 0..partitions.len() {
+                        if partitions[i].topic == t.topic && partitions[i].partition == lp.partition {
+                            found.items.set(i, .Some(lp))
+                        }
+                    }
+                }
+            }
+        }
+        if (found.all { f => f.is_some() }) {
+            return [f ?? kafka.protocol.ListOffsetsPartitionResponse { partition: -1, error: .None, timestamp: -1, offset: -1, leader_epoch: -1 } for f in found]
+        }
+        if attempt >= Kafka.settings().retries {
+            fail last ?? ClientError.Broker { context: "list offsets", error: .LeaderNotAvailable, message: .None }
+        }
+        attempt += 1
+        retry_wait(attempt)
+        if !stale.is_empty() {
+            Kafka.refresh_metadata(stale)?
+        }
+    }
+}

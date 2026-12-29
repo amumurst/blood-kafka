@@ -1380,16 +1380,23 @@ priv fn MemState.list_offsets(s: MemState, node: kafka.protocol.NodeId, req: kaf
         let parts: Vec<kafka.protocol.ListOffsetsPartitionResponse> = []
         for p in t.partitions {
             let led = s.leader_error(node, t.topic, p.partition)
-            let (code, offset): (Option<kafka.protocol.ErrorCode>, i64) = match s.partition_view(t.topic, p.partition) {
-                .Some(_) if err.is_some() => (err, -1)
-                .Some(_) if led.is_some() => (led, -1)
+            let (code, offset, timestamp): (Option<kafka.protocol.ErrorCode>, i64, i64) = match s.partition_view(t.topic, p.partition) {
+                .Some(_) if err.is_some() => (err, -1, -1)
+                .Some(_) if led.is_some() => (led, -1, -1)
                 .Some(mp) => {
                     let end = if req.isolation_level == kafka.protocol.READ_COMMITTED { mp.stable_offset() } else { mp.next_offset }
-                    (.None, if p.timestamp == kafka.protocol.LATEST_TIMESTAMP { end } else { 0 })
+                    if p.timestamp == kafka.protocol.LATEST_TIMESTAMP {
+                        (.None, end, -1)
+                    } else if p.timestamp == kafka.protocol.EARLIEST_TIMESTAMP {
+                        (.None, 0, -1)
+                    } else {
+                        let (at, ts) = offset_for_time(mp, p.timestamp, end)
+                        (.None, at, ts)
+                    }
                 }
-                .None => (.Some(.UnknownTopicOrPartition), -1)
+                .None => (.Some(.UnknownTopicOrPartition), -1, -1)
             }
-            parts.push(kafka.protocol.ListOffsetsPartitionResponse { partition: p.partition, error: code, timestamp: -1, offset, leader_epoch: 0 })
+            parts.push(kafka.protocol.ListOffsetsPartitionResponse { partition: p.partition, error: code, timestamp, offset, leader_epoch: 0 })
         }
         topics.push(kafka.protocol.ListOffsetsTopicResponse { topic: t.topic.clone(), partitions: parts })
     }
@@ -1919,4 +1926,22 @@ priv fn MemState.txn_produce_error(mut s: MemState, transactional_id: str, topic
     let held = t.holds(topic, partition)
     s.put_txn(t)
     if held { .None } else { .Some(.InvalidTxnState) }
+}
+
+/// The offset and timestamp of the partition's first record before `end` whose timestamp is `at` or
+/// later, as ListOffsets finds it for a time; (-1, -1) if there is none. Control batches don't count.
+priv fn offset_for_time(mp: MemPartition, at: i64, end: i64) -> (i64, i64) {
+    for raw in mp.batches {
+        let decoded = try kafka.records.decode_batch(raw)
+        let .Ok(b) = decoded else { continue }
+        if b.control {
+            continue
+        }
+        for r in b.records {
+            if r.offset < end && r.timestamp >= at {
+                return (r.offset, r.timestamp)
+            }
+        }
+    }
+    (-1, -1)
 }

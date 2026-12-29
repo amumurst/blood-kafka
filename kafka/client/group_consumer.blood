@@ -447,6 +447,14 @@ pub fn GroupConsumer.seek(mut g: GroupConsumer, topic: str, partition: i32, offs
     g.consumer.seek(topic, partition, offset)
 }
 
+/// `seek` to the log start, the end, an offset, or the first record at or after a time, as
+/// `Consumer.seek_to`. Like `seek`, it can't be called while a lease is out.
+pub fn GroupConsumer.seek_to(mut g: GroupConsumer, topic: str, partition: i32, start: StartFrom) {
+    g.settle()
+    g.unfetch(topic, partition)
+    g.consumer.seek_to(topic, partition, start)
+}
+
 /// Commits the accepted progress that isn't committed yet, then leaves the group so its partitions are
 /// reassigned right away instead of after the session timeout.
 ///

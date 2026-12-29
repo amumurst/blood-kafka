@@ -36,3 +36,48 @@ test "broker: a batch over the topic's max.message.bytes is split and written in
         }
     }
 }
+
+@tag("it", "broker")
+test "broker: offsets by time, log starts and ends, a consumer starting from a time, and group lag" {
+    provide { std.sys.Host, Network.Live } {
+        let config = it_config()?
+        provide { Kafka.Live(config) } {
+            let topic = it_topic("it-times")
+            create_topics([NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
+            let parts: Vec<TopicPartition> = [TopicPartition { topic: topic.clone(), partition: 0 }]
+            let base = end_offsets(parts)?[0].offset
+            // Timestamps in the past but after any earlier run's, one second apart.
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000
+            let records: Vec<ProducerRecord> = []
+            for i in 0..3 {
+                records.push(ProducerRecord { topic: topic.clone(), partition: .Some(0), value: bytes("t$i"), timestamp: .Some(now_ms - 3_000 + i.to_i64() * 1_000) })
+            }
+            let _ = send_records(ProducerConfig {}, records)?
+            assert beginning_offsets(parts)?[0].offset <= base
+            assert end_offsets(parts)?[0].offset == base + 3
+            let second = offsets_for_time(parts, std.time.Timestamp { ns: (now_ms - 2_500) * 1_000_000 })?
+            std.test.assert_msg(second[0] is .Some(o) && o.offset == base + 1, "the record a second after the first")
+            assert offsets_for_time(parts, std.time.Timestamp { ns: (now_ms + 60_000) * 1_000_000 })?[0].is_none()
+            let cons = Consumer.new(ConsumerConfig { max_wait: std.time.millis(200) })
+            cons.assign(topic, .Some([0]), .Timestamp(std.time.Timestamp { ns: (now_ms - 1_500) * 1_000_000 }))?
+            let got: Vec<ConsumerRecord> = []
+            let until = deadline_in(30)
+            while got.is_empty() && std.sys.Clock.now() < until {
+                got = cons.poll()?
+            }
+            std.test.assert_msg(got.len() == 1 && text(got[0].value) == "t2", "only the last record is at or after the time")
+            let group = "it-lag-${std.sys.Env.var("KAFKA_IT_RUN") ?? "0"}"
+            let g = GroupConsumer.new(GroupConfig { group_id: group.clone(), topics: [topic.clone()], max_poll_records: 1 })?
+            defer g.close()
+            let committed = false
+            while !committed && std.sys.Clock.now() < until {
+                let lease = g.poll()?
+                let some = lease.len() > 0
+                let _ = g.commit(lease.done())?
+                committed = some
+            }
+            let lag = group_lag(group, [topic.clone()])?
+            std.test.assert_msg(lag.len() == 1 && lag[0].end == base + 3 && lag[0].lag() is .Some(l) && l == base + 2, "one record committed past, the rest lagging")
+        }
+    }
+}

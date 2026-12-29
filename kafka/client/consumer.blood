@@ -11,6 +11,9 @@ pub enum StartFrom {
     Latest
     /// A given offset; one outside the log is handled by `ConsumerConfig.reset`.
     Offset { offset: i64 }
+    /// The first record whose timestamp is `at` or later (Java's `offsetsForTimes` and `seek`), or the end
+    /// of the log if there is none yet.
+    Timestamp { at: std.time.Timestamp }
 }
 
 /// What to do when a position is outside the partition's log (`auto.offset.reset`).
@@ -32,7 +35,7 @@ pub enum Isolation {
 }
 
 /// The code Fetch and ListOffsets carry.
-priv fn Isolation.code(i: Isolation) -> i8 {
+priv fn isolation_code(i: Isolation) -> i8 {
     match i {
         .ReadUncommitted => kafka.protocol.READ_UNCOMMITTED
         .ReadCommitted => kafka.protocol.READ_COMMITTED
@@ -117,7 +120,7 @@ pub fn Consumer.assign(mut cons: Consumer, topic: str, partitions: Option<Vec<i3
         cons.unassign(topic, p)
         let offset: Option<i64> = match start {
             .Offset { offset } => .Some(offset)
-            .Earliest | .Latest => .None
+            .Earliest | .Latest | .Timestamp { .. } => .None
         }
         cons.positions.push(Position { topic: topic.clone(), partition: p, offset, start })
     }
@@ -141,6 +144,20 @@ pub fn Consumer.seek(mut cons: Consumer, topic: str, partition: i32, offset: i64
     for p in mut cons.positions {
         if p.topic == topic && p.partition == partition {
             p.offset = .Some(offset)
+        }
+    }
+}
+
+/// Moves a partition's position to `start`: the log start, the end, an offset, or the first record at or
+/// after a time. A start other than an offset is looked up with ListOffsets on the next `poll`.
+pub fn Consumer.seek_to(mut cons: Consumer, topic: str, partition: i32, start: StartFrom) {
+    for p in mut cons.positions {
+        if p.topic == topic && p.partition == partition {
+            p.offset = match start {
+                .Offset { offset } => .Some(offset)
+                .Earliest | .Latest | .Timestamp { .. } => .None
+            }
+            p.start = start
         }
     }
 }
@@ -238,7 +255,7 @@ priv fn Consumer.fetch_from(mut cons: Consumer, node: kafka.protocol.NodeId, max
         max_wait_ms,
         min_bytes: cons.config.min_bytes.to_i32(),
         max_bytes: cons.config.max_bytes.to_i32(),
-        isolation_level: cons.config.isolation.code(),
+        isolation_level: isolation_code(cons.config.isolation),
         topics,
     }
     let reply = call(node, default_options()) { h => kafka.protocol.encode_fetch_request(h, req) }?
@@ -345,9 +362,26 @@ priv fn is_abort_marker(b: kafka.records.RecordBatch) -> bool {
 
 /// Resolves `.None` positions with ListOffsets, one request per leader. Returns topics whose metadata
 /// is stale: their positions stay unresolved until a later poll. Partitions without a leader are left
-/// for the caller, which refreshes their metadata.
+/// for the caller, which refreshes their metadata. A time with no record at or after it yet starts at
+/// the end of the log, looked up right away.
 priv fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka } fails { ClientError } {
+    let (stale, to_end) = cons.resolve_once()?
+    if !to_end {
+        return stale
+    }
+    let (more, _) = cons.resolve_once()?
+    for t in more {
+        if !stale.contains(t) {
+            stale.push(t.clone())
+        }
+    }
+    stale
+}
+
+/// One round of `resolve_positions`; also says whether a time fell back to the end of the log.
+priv fn Consumer.resolve_once(mut cons: Consumer) -> (Vec<str>, bool) needs { Kafka } fails { ClientError } {
     let stale: Vec<str> = []
+    let to_end = false
     let nodes: Vec<kafka.protocol.NodeId> = []
     for p in cons.positions {
         if p.offset.is_none() {
@@ -363,15 +397,11 @@ priv fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka
             if p.offset.is_some() || Kafka.leader_of(p.topic, p.partition) != .Some(node) {
                 continue
             }
-            let ts = match p.start {
-                .Latest => kafka.protocol.LATEST_TIMESTAMP
-                .Earliest | .Offset { .. } => kafka.protocol.EARLIEST_TIMESTAMP
-            }
             names.push(p.topic.clone())
-            parts.push(kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: ts })
+            parts.push(kafka.protocol.ListOffsetsPartition { partition: p.partition, timestamp: start_timestamp(p.start) })
         }
         let topics = group_by_topic(names, parts) { move topic, move partitions => kafka.protocol.ListOffsetsTopic { topic, partitions } }
-        let isolation = cons.config.isolation.code()
+        let isolation = isolation_code(cons.config.isolation)
         let reply = call(node, default_options()) { h => kafka.protocol.encode_list_offsets_request(h, isolation, topics) }?
         let resp = try { kafka.protocol.decode_list_offsets_response(mut kafka.wire.Decoder.new(reply.body), reply.version)? } catch {
             e => fail decode_error("list offsets response", move e)
@@ -379,7 +409,13 @@ priv fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka
         for t in resp.topics {
             for lp in t.partitions {
                 let .Some(error) = lp.error else {
-                    cons.seek(t.topic, lp.partition, lp.offset)
+                    if lp.offset >= 0 {
+                        cons.seek(t.topic, lp.partition, lp.offset)
+                    } else {
+                        // No record at or after the time yet.
+                        cons.seek_to(t.topic, lp.partition, .Latest)
+                        to_end = true
+                    }
                     continue
                 }
                 if !error.is_retriable() {
@@ -391,5 +427,14 @@ priv fn Consumer.resolve_positions(mut cons: Consumer) -> Vec<str> needs { Kafka
             }
         }
     }
-    stale
+    (stale, to_end)
+}
+
+/// The ListOffsets timestamp that finds `start`'s offset.
+priv fn start_timestamp(start: StartFrom) -> i64 {
+    match start {
+        .Latest => kafka.protocol.LATEST_TIMESTAMP
+        .Earliest | .Offset { .. } => kafka.protocol.EARLIEST_TIMESTAMP
+        .Timestamp { at } => at.ns / 1_000_000
+    }
 }
