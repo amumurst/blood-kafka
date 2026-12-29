@@ -186,3 +186,88 @@ test "memory: a transaction's send is split by batch_size too, and commits" {
         }
     }
 }
+
+/// Records for partition 0 of `topic` with values of the given sizes, each ending in its number.
+fn records_of_sizes(topic: str, sizes: [u64]) -> Vec<ProducerRecord> {
+    let out: Vec<ProducerRecord> = []
+    for i in 0..sizes.len() {
+        out.push(sized_records(topic, i + 1, sizes[i])[i].clone())
+    }
+    out
+}
+
+test "memory: when a split leaves one record the broker still refuses, the SendError counts the halves that were written" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.max_message_bytes(300)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            // One batch of about 640 bytes: halves [50, 50] (written) and [400, 50], whose halves are the
+            // 400-byte record, refused alone, and the record behind it, given up so the partition has no gap.
+            let sent = try p.send(records_of_sizes("t", [50, 50, 400, 50]))
+            let .Err(e) = sent else {
+                assert false
+                return
+            }
+            assert e.cause is ClientError.Broker { error: .MessageTooLarge, .. }
+            assert !e.is_retriable()
+            assert e.written.len() == 4
+            assert e.written[0].is_some() && e.written[1].is_some() && e.written[2].is_none() && e.written[3].is_none()
+            assert e.written[0] is .Some(RecordMetadata { offset: 0, .. }) && e.written[1] is .Some(RecordMetadata { offset: 1, .. })
+            assert e.unsent.len() == 2 && e.in_doubt.is_empty()
+            assert e.show() == "wrote 2 of 4 records (2 not written, 0 in doubt): produce to t-0: MESSAGE_TOO_LARGE"
+            assert MemoryControl.end_offset("t", 0) == 2
+            // Not written, so no gap: the same epoch, and the next send carries on at offset 2.
+            assert p.epoch() == .Some(0)
+            let more = p.send(sized_records("t", 1, 10))?
+            assert consecutive(more, 2)
+        }
+    }
+}
+
+test "memory: a split batch's other partitions are written alongside, and only the refused record comes back" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 2)
+        MemoryControl.max_message_bytes(300)
+        provide { Kafka.Live(memory_config()) } {
+            let records = records_of_sizes("t", [400, 50, 50])
+            records.push(ProducerRecord { topic: "t", partition: .Some(1), value: .Some(std.bytes.of_str("other")) })
+            let p = Producer.new(ProducerConfig {})?
+            let sent = try p.send(records)
+            let .Err(e) = sent else {
+                assert false
+                return
+            }
+            // The 400-byte record is first in partition 0, so the two behind it come back with it.
+            assert e.unsent.len() == 3 && e.in_doubt.is_empty()
+            assert e.written[3].is_some()
+            assert MemoryControl.end_offset("t", 1) == 1 && MemoryControl.end_offset("t", 0) == 0
+        }
+    }
+}
+
+test "memory: a producer without idempotence splits a batch the broker refuses as too large too" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        MemoryControl.max_message_bytes(700)
+        provide { Kafka.Live(memory_config()) } {
+            let sent = send_records(ProducerConfig { delivery: .Leader }, sized_records("t", 10, 100))?
+            assert sent.len() == 10 && consecutive(sent, 0)
+            assert MemoryControl.batch_count("t", 0) == 2
+        }
+    }
+}
+
+test "memory: RECORD_LIST_TOO_LARGE splits a batch as MESSAGE_TOO_LARGE does" {
+    provide { std.sys.Clock.Test, Network.Memory } {
+        MemoryControl.create_topic("t", 1)
+        provide { Kafka.Live(memory_config()) } {
+            let p = Producer.new(ProducerConfig {})?
+            MemoryControl.error_next(kafka.protocol.PRODUCE.key, .RecordListTooLarge)
+            let sent = p.send(sized_records("t", 4, 10))?
+            assert consecutive(sent, 0)
+            assert MemoryControl.batch_count("t", 0) == 2
+            assert p.epoch() == .Some(0)
+        }
+    }
+}

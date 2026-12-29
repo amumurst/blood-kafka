@@ -105,7 +105,10 @@ priv fn produce_big(move records: Vec<kafka.ProducerRecord>) needs { kafka.Kafka
   halves keep the batch's sequence range, so nothing moves the producer to another epoch. Java's `Sender` splits on
   `MESSAGE_TOO_LARGE` only, into batches of `batch.size`; halving also gets under a broker limit smaller than
   `batch_size`.
-- A single record the broker still refuses fails with the broker's error, in `unsent`.
+- A single record the broker still refuses fails with the broker's error, in `unsent`, and so do the records behind it
+  in its partition (writing them would leave a gap). Halves already written stay in `SendError.written`, with their
+  offsets, and nothing split is in doubt: the producer keeps its epoch, and the next send reuses the refused record's
+  sequence. Producers without idempotence split the same way.
 - A record that is bigger than `max_request_size` as a batch of one is never sent: it comes back in `unsent` with
   `ClientError.RecordTooLarge { size, limit }` (`a record of 1048700 bytes (as a batch of one) is larger than the
   producer's max_request_size of 1048576 bytes`), as Java's `RecordTooLargeException`. The other records go out.
