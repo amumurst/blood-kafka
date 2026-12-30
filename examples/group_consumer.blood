@@ -82,7 +82,7 @@ pub fn work(mut g: kafka.GroupConsumer, want: u64) -> Summary needs { kafka.Kafk
 pub fn main() fails { kafka.ClientError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
             let s = consume("orders-example", "orders", 100)?
             examples.say("processed ${s.processed.len()} records, ${s.rebalances} rebalances, ${s.retried} retries")
         }

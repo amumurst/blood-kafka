@@ -59,7 +59,7 @@ Wiring both services is one `provide`:
 <!-- from: examples/avro_registry.blood#wiring -->
 ```blood
 let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }   // HTTPS to public hosts only, by default
-provide { kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
+provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
     produce()?
     examples.say("read ${read_back()?.len()} orders")
 }
@@ -126,6 +126,7 @@ Credentials go on the HTTP client, as layers under `Registry.Live`. Basic auth, 
 let user = std.sys.Env.var("REGISTRY_USER") ?? ""
 let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
 provide {
+    tls.Unaudited,
     http.DnsLookup,
     http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
     http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),

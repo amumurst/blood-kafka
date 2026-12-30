@@ -13,7 +13,7 @@ connection argument:
 struct Order { id: i64, item: str }
 
 pub fn main() fails { kafka.ClientError } {
-    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
         publish(Order { id: 1, item: "lamp" })?
     }
 }
@@ -124,6 +124,12 @@ priv fn scram_over_tls(bootstrap: str, user: str, password: str, ca_pem: [u8]) -
 `kafka.trust_from_pem(pem)`) and name the host connected to. Only TLS 1.3 is spoken, and there is no client
 certificate (mutual TLS).
 
+The TLS code itself is a service, `tls.Tls`, which `kafka.Network.Live` needs and you provide beside it:
+`tls.Unaudited` (Blood's own TLS 1.3, no C, what the tests use) or `tls.awslc.Live` with `tls.awslc.Sys` (AWS-LC,
+linked statically; not tested here). `tls.Disabled` refuses every handshake, for a program that only talks to
+plaintext brokers; a TLS config then fails to connect with `ConnectionError.Tls` saying so. Your package lists
+`Dep { name: "tls", source: .Blood, caps: [.Fs] }` to name them.
+
 ### SASL/OAUTHBEARER
 
 `Sasl.OAuthBearer { extensions }` authenticates with a bearer token (KIP-255, RFC 7628), sent with the SASL extensions
@@ -160,7 +166,7 @@ layer kafka.TokenSource.File(move path: str): kafka.TokenSource needs { std.sys.
 /// tokens to the connections; `TokenSource.Static(token)` would do for a fixed one.
 priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
     let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
-    provide { kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+    provide { tls.Unaudited, kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
         kafka.Kafka.broker_ids().len()
     }
 }
@@ -189,7 +195,7 @@ priv fn oidc(client_secret: str) -> kafka.OidcConfig {
 /// and keeps each token until 80% of its lifetime has passed.
 priv fn brokers_with_oidc(bootstrap: str, move oidc: kafka.OidcConfig) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
     let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), tls.Unaudited, kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
         kafka.Kafka.broker_ids().len()
     }
 }

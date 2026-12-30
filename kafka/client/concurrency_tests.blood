@@ -206,7 +206,7 @@ test "memory: an idempotent producer's first batch to a partition goes alone, si
 
 @tag("it", "broker")
 test "broker: an idempotent send of many batches to every partition keeps each partition in order" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             // Its own topic: other broker tests write to it-produce at the same time, between its batches.

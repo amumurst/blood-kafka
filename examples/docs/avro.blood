@@ -114,6 +114,7 @@ priv fn with_auth() needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Ra
     let user = std.sys.Env.var("REGISTRY_USER") ?? ""
     let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
         http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),

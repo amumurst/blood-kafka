@@ -6,7 +6,7 @@ says how to run each of them, what conventions the code follows, and what a comm
 ## Setup
 
 Install the Blood toolchain CI uses (`BLOOD_VERSION` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
-0.0.26 now) and put it on the `PATH`:
+0.0.28 now) and put it on the `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

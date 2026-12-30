@@ -53,7 +53,7 @@ priv linear struct LiveLinks {
     slots: Vec<Option<Connection>>
 }
 
-priv fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { std.sys.Net, std.sys.Poll } {
+priv fn LiveLinks.put(mut links: LiveLinks, move conn: Connection) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let free = for i in 0..links.slots.len_linear() {
         if links.slots.view_linear()[i].is_none() {
             break Option<u64>.Some(i)
@@ -79,12 +79,12 @@ priv fn LiveLinks.take(mut links: LiveLinks, id: u64) -> Option<Connection> {
 
 /// Puts the connection of link `id` back after an operation took it out. The slot was emptied for
 /// the operation, so nothing is displaced.
-priv fn LiveLinks.put_back(mut links: LiveLinks, id: u64, move conn: Connection) needs { std.sys.Net, std.sys.Poll } {
+priv fn LiveLinks.put_back(mut links: LiveLinks, id: u64, move conn: Connection) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let empty = std.mem.replace(mut links.slots[id], .Some(conn))
     close_slot(move empty)
 }
 
-priv fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_slot(move slot: Option<Connection>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     match move slot {
         .Some(conn) => conn.close()
         .None => {}
@@ -92,7 +92,7 @@ priv fn close_slot(move slot: Option<Connection>) needs { std.sys.Net, std.sys.P
 }
 
 /// Closes every connection left when the `provide` that holds `Network.Live` ends.
-priv fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     std.sync.Shared.release_mutex_with(move links) { move l =>
         let LiveLinks { slots } = l
         Vec.drain_with(move slots) { move slot => close_slot(move slot) }
@@ -100,7 +100,7 @@ priv fn close_all(move links: std.sync.Shared<std.sync.Mutex<LiveLinks>>) needs 
 }
 
 /// Real brokers over TCP or TLS (`Connection`).
-pub layer Network.Live: Network needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+pub layer Network.Live: Network needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } {
     let links: std.sync.Shared<std.sync.Mutex<LiveLinks>> = std.sync.Shared.new_mutex(LiveLinks { slots: Vec.new_linear() })
     defer close_all(move links)
 

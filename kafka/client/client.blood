@@ -93,7 +93,7 @@ pub struct TopicInfo {
 /// an application provides the service once, next to the network:
 ///
 /// ```blood
-/// provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+/// provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
 ///     let p = kafka.Producer.new(kafka.ProducerConfig {})?
 ///     let _ = p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])?
 /// }

@@ -40,7 +40,7 @@ pub fn hello(topic: str) -> Vec<str> needs { kafka.Kafka } fails { kafka.ClientE
 pub fn main() fails { kafka.ClientError, kafka.SendError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
             for v in hello("hello-blood")? { examples.say(v) }
         }
     }

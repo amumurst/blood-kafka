@@ -28,7 +28,7 @@ fn agreed_newest<A: kafka.protocol.ApiKind>(t: kafka.protocol.Versions) -> bool 
 }
 
 /// Runs ApiVersions on a fresh connection and returns what it agreed on.
-fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ClientError } {
+fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ClientError } {
     let v = kafka.protocol.first_api_versions()
     let id = c.correlation_id()
     let frame = kafka.protocol.encode_api_versions_request(kafka.protocol.Header { version: v, correlation_id: id, client_id: c.client_id.clone() }, "blood-kafka", "0.1.0")
@@ -40,7 +40,7 @@ fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { std.sys.Net, 
 
 @tag("it", "broker")
 test "broker: the broker agrees on the newest version of every API both sides speak" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
@@ -71,7 +71,7 @@ test "broker: the broker agrees on the newest version of every API both sides sp
 
 @tag("it", "broker")
 test "broker: an ApiVersions v0 request gets the broker's ranges" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
@@ -88,7 +88,7 @@ test "broker: an ApiVersions v0 request gets the broker's ranges" {
 
 @tag("it", "broker")
 test "broker: Metadata lists the broker" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()

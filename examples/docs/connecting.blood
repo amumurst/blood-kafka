@@ -6,7 +6,7 @@ namespace examples.docs.connecting
 struct Order { id: i64, item: str }
 
 pub fn main() fails { kafka.ClientError } {
-    provide { std.sys.Host, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }) } {
         publish(Order { id: 1, item: "lamp" })?
     }
 }

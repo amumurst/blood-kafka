@@ -56,7 +56,7 @@ pub fn run(transactional_id: str, topic: str) -> bool needs { kafka.Kafka } fail
 pub fn main() fails { kafka.ClientError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
             let fenced = run("orders-batches", "orders.batches")?
             examples.say(if fenced { "fenced: another instance took over" } else { "sent every batch" })
         }

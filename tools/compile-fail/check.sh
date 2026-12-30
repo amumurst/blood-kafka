@@ -26,7 +26,7 @@ run_case() {
     work=$(mktemp -d)
     members='"kafka"'
     # `kafka` reaches `schedule` through `http`.
-    grants='Grant { via: ["http", "schedule"], caps: [.Clock] }'
+    grants='Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }'
     cp -R "$root/kafka" "$work/kafka"
     for dir in "$@"; do
         cp -R "$root/$dir" "$work/$dir"

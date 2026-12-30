@@ -21,7 +21,7 @@ test "registry: versions register with Confluent's ids, an incompatible one is r
     provide { std.sys.Host } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let run = std.sys.Clock.now()
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: "it-orders-$run" }
             let v1 = vid(writer(old)?)
             let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: "it-orders-$run" }
@@ -51,12 +51,12 @@ test "registry: versions register with Confluent's ids, an incompatible one is r
 
 @tag("it", "registry")
 test "registry: produce with the old schema and the new, consume as the new, through a real broker" {
-    provide { std.sys.Host, kafka.Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let run = std.sys.Clock.now()
         let topic = "it-avro-$run"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
                 kafka.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
                 let old: kafka.Topic<str, Avro<OrderV1>> = kafka.Topic { name: topic.clone() }
@@ -91,11 +91,11 @@ test "registry: produce with the old schema and the new, consume as the new, thr
 
 @tag("it", "registry")
 test "registry: Avro keys and logical types through a real registry and broker" {
-    provide { std.sys.Host, kafka.Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let topic = "it-avro-keys-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
                 kafka.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
                 let invoices: kafka.Topic<Avro<InvoiceKey>, Avro<Invoice>> = kafka.Topic { name: topic.clone() }
@@ -187,11 +187,11 @@ fn java_lines() -> Vec<str> {
 
 @tag("it", "registry")
 test "registry: every key layout, with and without keys and values, through a real broker" {
-    provide { std.sys.Host, kafka.Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let run = "it-layouts-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
             provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
                 let names: Vec<str> = ["$run-plain-int", "$run-plain-str", "$run-avro-int", "$run-avro-record"]
                 let topics: Vec<kafka.NewTopic> = []
@@ -244,11 +244,11 @@ test "registry: every key layout, with and without keys and values, through a re
 // KAFKA_IT_BOOTSTRAP as for `registry`).
 @tag("it", "java-avro")
 test "java avro: topics written by Confluent's serializers, with plain int, Avro int and Avro record keys" {
-    provide { std.sys.Host, kafka.Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO")?
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
                 let plain = read_topic("$prefix-plain-int", 4)?
                 let avro_int = read_topic("$prefix-avro-int", 4)?
@@ -287,7 +287,7 @@ test "registry: lookup only finds a registered schema, names a missing subject o
     provide { std.sys.Host } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let topic = "it-lookup-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
             let look = WriterConfig { mode: .LookUp }
             let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
             let none = try { let _ = writer_with(orders, look)?; "" } catch { e => registry_failure(e) }
@@ -309,7 +309,7 @@ test "registry: an older type writes with the latest version's id, in its shape;
     provide { std.sys.Host } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let topic = "it-latest-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             let v1 = Registry.register("$topic-value", OrderV1.avro_schema(), SchemaOptions {})?
             let latest_cfg = WriterConfig { mode: .Latest }
             let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
@@ -336,7 +336,7 @@ test "registry: normalized, a schema written another way is the same schema" {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let topic = "it-normalize-${std.sys.Clock.now()}"
         let subject = "$topic-value"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
             // Order as Java might write it: a separate namespace, other key orders, a wrapped primitive.
             let java_style = "{\"type\": \"record\", \"namespace\": \"shop\", \"name\": \"Order\", \"fields\": [{\"type\": \"long\", \"name\": \"id\"}, {\"name\": \"item\", \"type\": {\"type\": \"string\"}}, {\"default\": null, \"name\": \"status\", \"type\": [\"null\", {\"symbols\": [\"Placed\", \"Shipped\"], \"type\": \"enum\", \"name\": \"Status\", \"namespace\": \"kafka.avro\"}]}]}"
             let id = post_schema(url, "/subjects/$subject/versions?normalize=true", std.json.encode(RegisterBody { schema: java_style }))?
@@ -359,7 +359,7 @@ test "registry: a schema with a reference to another subject, registered over RE
     provide { std.sys.Host } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let run = "it-refs-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()) } {
             let money = "$run-money"
             let _ = post_schema(url, "/subjects/$money/versions", std.json.encode(RegisterBody { schema: Money.avro_schema().json() }))?
             let refs: Vec<SchemaReference> = [SchemaReference { name: "shop.Money", subject: money.clone(), version: 1 }]
@@ -400,11 +400,11 @@ test "registry: a schema with a reference to another subject, registered over RE
 // blood test --tag java-avro-refs (with KAFKA_IT_REGISTRY and KAFKA_IT_BOOTSTRAP as for `registry`).
 @tag("it", "java-avro-refs")
 test "java avro: a value schema that takes shop.Money from another subject by reference" {
-    provide { std.sys.Host, kafka.Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, kafka.Network.Live } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let servers = it_var("KAFKA_IT_BOOTSTRAP")?
         let prefix = it_var("KAFKA_IT_JAVA_AVRO_REFS")?
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url) } {
             provide { kafka.Kafka.Live(kafka.ClientConfig { bootstrap: servers, client_id: "blood-kafka-avro-it" }) } {
                 let records = read_topic("$prefix-purchases", 2)?
                 let purchases: kafka.Topic<str, Avro<Purchase>> = kafka.Topic { name: "$prefix-purchases" }
@@ -436,7 +436,7 @@ test "registry: subjects named after the record, alone or with the topic" {
     provide { std.sys.Host } {
         let url = it_var("KAFKA_IT_REGISTRY")?
         let topic = "it-naming-${std.sys.Clock.now()}"
-        provide { http.DnsLookup, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(local_http()), Registry.Live(url.clone()) } {
             let by_record = WriterConfig { value_naming: .TopicRecordName }
             let orders: kafka.Topic<str, Avro<Order>> = kafka.Topic { name: topic.clone() }
             let invoices: kafka.Topic<str, Avro<Invoice>> = kafka.Topic { name: topic.clone() }

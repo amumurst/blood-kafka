@@ -20,7 +20,7 @@ From [`examples/events.blood`](../examples/events.blood):
 pub fn main() fails { kafka.ClientError, kafka.SendError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed } {
             produce_some("events-example")?
             examples.say(summary(kafka.EventMetrics.counts()))
         }

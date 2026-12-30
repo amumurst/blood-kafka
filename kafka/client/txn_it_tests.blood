@@ -57,7 +57,7 @@ fn failing_transaction(mut p: TransactionalProducer, records: [ProducerRecord]) 
 
 @tag("it", "broker")
 test "txn broker: committed records become visible together, aborted ones never do" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -110,7 +110,7 @@ fn scenario_committed_records_become_visible_together_aborted() needs { Kafka, s
 
 @tag("it", "broker")
 test "txn broker: a second producer with the same transactional id fences the first" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -156,7 +156,7 @@ fn scenario_a_second_producer_with_the_same() needs { Kafka, std.sys.Clock } fai
 
 @tag("it", "broker")
 test "txn broker: progress a later poll superseded aborts the transaction, and commits nothing" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -210,7 +210,7 @@ fn scenario_stale_progress_aborts() needs { Kafka, std.sys.Clock } fails { Clien
 
 @tag("it", "broker")
 test "txn broker: a Txn of another producer is refused" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -251,7 +251,7 @@ fn scenario_a_txn_of_another_producer_is() needs { Kafka, std.sys.Clock } fails 
 
 @tag("it", "broker")
 test "txn broker: consume, transform, produce: an aborted transaction's input comes back, a committed one's offsets commit with it" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?

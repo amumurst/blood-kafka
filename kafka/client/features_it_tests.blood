@@ -11,7 +11,7 @@ fn it_topic(base: str) -> str needs { std.sys.Env } {
 
 @tag("it", "broker")
 test "broker: a batch over the topic's max.message.bytes is split and written in order, with consecutive sequences" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             let topic = it_topic("it-split")
@@ -39,7 +39,7 @@ test "broker: a batch over the topic's max.message.bytes is split and written in
 
 @tag("it", "broker")
 test "broker: offsets by time, log starts and ends, a consumer starting from a time, and group lag" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             let topic = it_topic("it-times")
@@ -84,7 +84,7 @@ test "broker: offsets by time, log starts and ends, a consumer starting from a t
 
 @tag("it", "broker")
 test "broker: list_topics lists a new topic with its partitions, and no internal topic" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             let topic = it_topic("it-list")
@@ -111,7 +111,7 @@ test "broker: list_topics lists a new topic with its partitions, and no internal
 
 @tag("it", "broker")
 test "broker: Kafka.Observed counts requests, connections and a group consumer's partitions" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config), Events.Counting, Kafka.Observed } {
             let topic = it_topic("it-events")

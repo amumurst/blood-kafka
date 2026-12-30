@@ -97,6 +97,7 @@ priv fn transport_error(op: str, e: tls.Error) -> ConnectionError {
     match e {
         .Io { fault } => io_error(op, fault)
         .Cert { .. } | .Alert { .. } | .Protocol { .. } | .Truncated { .. } => ConnectionError.Tls { reason: "$op: ${std.text.show(e)}" }
+        .Disabled => ConnectionError.Tls { reason: "$op: TLS is disabled: provide tls.Unaudited or tls.awslc.Live, not tls.Disabled" }
     }
 }
 
@@ -174,7 +175,7 @@ priv fn prepare_socket(fd: std.os.Fd, raw_fd: i32) -> std.sys.Poller needs { std
 
 /// Resolves `host`, connects to the first address that accepts and, with `options.tls`, runs the
 /// TLS handshake, checking the broker's certificate against the trusted roots and `host`.
-pub fn Connection.open(host: str, port: u16, options: ConnectOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
+pub fn Connection.open(host: str, port: u16, options: ConnectOptions) -> Connection needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
     let fd = connect_socket(host, port, duration_ms(options.connect_timeout))?
     let raw_fd = fd.borrow().raw_fd()
     let prepared = try prepare_socket(fd, raw_fd)
@@ -212,7 +213,7 @@ pub fn Connection.open(host: str, port: u16, options: ConnectOptions) -> Connect
     }
 }
 
-priv fn tls_handshake(mut poll: std.sys.Poller, raw_fd: i32, move fd: std.os.Fd, host: str, cfg: TlsConfig, timeout_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
+priv fn tls_handshake(mut poll: std.sys.Poller, raw_fd: i32, move fd: std.os.Fd, host: str, cfg: TlsConfig, timeout_ms: u64) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ConnectionError } {
     let server_name = try { tls.ServerName.parse(host)? } catch {
         _ => {
             std.sys.Net.close_quiet(move fd)
@@ -227,7 +228,9 @@ priv fn tls_handshake(mut poll: std.sys.Poller, raw_fd: i32, move fd: std.os.Fd,
     }
     let client = tls.ClientConfig { server_name, roots: cfg.roots.clone() }
     let deadline = deadline_after(timeout_ms)
-    let hs = tls.io.Handshake.client_manual(client, move fd, seed, std.sys.Clock.wall())
+    let hs = try { tls.io.Handshake.client_manual(client, move fd, seed, std.sys.Clock.wall())? } catch {
+        e => fail transport_error("handshake with $host", e)
+    }
     loop (current: tls.io.Handshake = hs) {
         let drive = try { current.advance()? } catch {
             e => fail ConnectionError.Tls { reason: "handshake with $host: ${std.text.show(e)}" }
@@ -252,13 +255,13 @@ priv fn tls_handshake(mut poll: std.sys.Poller, raw_fd: i32, move fd: std.os.Fd,
     }
 }
 
-pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+pub fn Connection.close(move c: Connection) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let Connection { io, poll, .. } = move c
     std.sys.Poll.close(mut poll) ?? ()
     close_transport(move io)
 }
 
-priv fn close_transport(move io: Option<Transport>) needs { std.sys.Net } {
+priv fn close_transport(move io: Option<Transport>) needs { tls.Tls, std.sys.Net } {
     match move io {
         .Some(Transport.Plain { wire }) => wire.close()
         .Some(Transport.Tls { stream }) => {
@@ -281,7 +284,7 @@ pub fn Connection.is_open(c: Connection) -> bool {
 }
 
 /// Sends one frame, waiting at most the request timeout for the socket to take it.
-pub fn Connection.send(mut c: Connection, frame: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.send(mut c: Connection, frame: [u8]) needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let deadline = deadline_after(c.timeout_ms)
     let op = "sending to ${c.host}:${c.port}"
     let taken = std.mem.take(mut c.io)
@@ -320,7 +323,7 @@ priv fn drain_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, d
     }
 }
 
-priv fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, frame: [u8], deadline: u64, op: str) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+priv fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, frame: [u8], deadline: u64, op: str) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let accepted = loop (current: tls.io.Stream = stream) {
         let (s, flow) = current.write(frame)
         match flow {
@@ -352,7 +355,7 @@ priv fn write_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream,
 }
 
 /// Waits for the socket, closing the stream when the deadline passes or polling fails.
-priv fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, interest: std.sys.Interest, deadline: u64, op: str) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+priv fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, interest: std.sys.Interest, deadline: u64, op: str) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let ready = try wait_ready(mut poll, fd, interest, deadline)
     if ready is .Ok(true) {
         return stream
@@ -366,12 +369,12 @@ priv fn wait_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, 
 
 /// Reads the next response frame and returns its body, after the response header. The header's
 /// correlation id must be `correlation_id`: this connection keeps one request in flight at a time.
-pub fn Connection.receive(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.receive(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     c.receive_within(header, correlation_id, c.timeout_ms)?
 }
 
 /// `receive` with its own timeout, for requests the broker may hold for long (such as JoinGroup).
-pub fn Connection.receive_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.receive_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, timeout_ms: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let deadline = deadline_after(timeout_ms)
     c.fill(4, deadline)?
     let head = std.bytes.Reader.new(c.rx.view_of())
@@ -401,25 +404,25 @@ pub fn Connection.receive_within(mut c: Connection, header: kafka.protocol.Respo
 }
 
 /// Sends a request frame built with the id from `correlation_id()` and returns the response body.
-pub fn Connection.round_trip(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.round_trip(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8]) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     c.send(frame)?
     c.receive(header, correlation_id)?
 }
 
 /// `round_trip` waiting up to `timeout_ms` for the response.
-pub fn Connection.round_trip_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+pub fn Connection.round_trip_within(mut c: Connection, header: kafka.protocol.ResponseHeader, correlation_id: i32, frame: [u8], timeout_ms: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     c.send(frame)?
     c.receive_within(header, correlation_id, timeout_ms)?
 }
 
 /// Closes the socket after a protocol violation: what follows in the stream can't be trusted.
-priv fn Connection.fail_closed(mut c: Connection) needs { std.sys.Net } {
+priv fn Connection.fail_closed(mut c: Connection) needs { tls.Tls, std.sys.Net } {
     let io = std.mem.take(mut c.io)
     close_transport(move io)
     c.rx.clear()
 }
 
-priv fn Connection.fill(mut c: Connection, want: u64, deadline: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+priv fn Connection.fill(mut c: Connection, want: u64, deadline: u64) needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     let op = "reading from ${c.host}:${c.port}"
     while c.rx.len() < want {
         let taken = std.mem.take(mut c.io)
@@ -465,7 +468,7 @@ priv fn read_plain(mut poll: std.sys.Poller, fd: i32, move wire: tls.io.Wire, mu
 }
 
 /// Reads one TLS record's plaintext into `rx`, waiting until one arrives.
-priv fn read_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, mut rx: std.bytes.Bytes, deadline: u64, op: str) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
+priv fn read_tls(mut poll: std.sys.Poller, fd: i32, move stream: tls.io.Stream, mut rx: std.bytes.Bytes, deadline: u64, op: str) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ConnectionError } {
     loop (current: tls.io.Stream = stream) {
         let (s, flow) = current.read(mut rx)
         match flow {

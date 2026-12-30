@@ -78,7 +78,7 @@ pub fn main() fails { kafka.ClientError, kafka.SendError, kafka.avro.RegistryErr
         let url = examples.registry_url()
         // snippet: wiring
         let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }   // HTTPS to public hosts only, by default
-        provide { kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
             produce()?
             examples.say("read ${read_back()?.len()} orders")
         }

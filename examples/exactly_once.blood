@@ -59,7 +59,7 @@ fn log_abort(reason: kafka.ClientError) {
 pub fn main() fails { kafka.ClientError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
             examples.say("enriched ${enrich_orders(std.u64.MAX)?} records")
         }
     }

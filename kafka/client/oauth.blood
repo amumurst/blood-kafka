@@ -37,7 +37,7 @@ pub layer TokenSource.Static(move token: std.Redacted<str>): TokenSource {
 
 /// The network, handing new connections their SASL/OAUTHBEARER token from `TokenSource`. Provide it
 /// next to `Network.Live` (or `Network.Memory`) when `ClientConfig.sasl` is `Sasl.OAuthBearer`:
-/// `provide { std.sys.Host, kafka.Network.Live, kafka.TokenSource.Static(token), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
+/// `provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.TokenSource.Static(token), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
 /// Without it, `Kafka.Live` fails to start with `ClientError.Config`.
 pub layer Network.Tokens: Network needs { Network, TokenSource } {
     fn oauth_token() -> Option<std.Redacted<str>> fails { TokenError } {

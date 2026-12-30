@@ -341,7 +341,7 @@ priv fn remember_token(cache: std.sync.Shared<std.sync.Mutex<OidcCache>>, token:
 /// Tokens from an OAuth 2.0 / OIDC token endpoint with the client credentials grant: Java's
 /// `sasl.oauthbearer.token.endpoint.url` with `OAuthBearerLoginCallbackHandler`. Provide it with an
 /// `http.Client` layer and `Network.Tokens`:
-/// `provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
+/// `provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), tls.Unaudited, kafka.Network.Live, kafka.TokenSource.Oidc(oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) }`.
 ///
 /// The first `token()` asks the endpoint; later ones get the same token until 80% of its lifetime
 /// has passed (see `OidcConfig.refresh_buffer`), then ask again. If asking again fails while the

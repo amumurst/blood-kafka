@@ -38,7 +38,7 @@ fn refused_with(e: Option<ClientError>) -> str {
 
 @tag("it", "tls")
 test "tls broker: connects over TLS and loads metadata" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let t = tls_target(9094)?
         let roots = trust_from_pem(t.ca)?
         provide { Kafka.Live(tls_config(t.bootstrap, roots, .None)) } {
@@ -49,7 +49,7 @@ test "tls broker: connects over TLS and loads metadata" {
 
 @tag("it", "tls")
 test "tls broker: produces and consumes over TLS" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let t = tls_target(9094)?
         let config = tls_config(t.bootstrap, trust_from_pem(t.ca)?, .None)
         provide { Kafka.Live(config) } {
@@ -71,7 +71,7 @@ test "tls broker: produces and consumes over TLS" {
 
 @tag("it", "tls")
 test "tls broker: a certificate from an untrusted CA is refused" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let t = tls_target(9094)?
         let e = refusal(tls_config(t.bootstrap, tls.TrustStore.new(), .None))
         std.test.assert_msg(e is .Some(ClientError.Connection { error: ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
@@ -80,7 +80,7 @@ test "tls broker: a certificate from an untrusted CA is refused" {
 
 @tag("it", "tls")
 test "tls broker: a certificate for another host name is refused" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let t = tls_target(9094)?
         // The certificate names `localhost`, not the address.
         let e = refusal(tls_config("127.0.0.1:9094", trust_from_pem(t.ca)?, .None))
@@ -90,7 +90,7 @@ test "tls broker: a certificate for another host name is refused" {
 
 @tag("it", "tls")
 test "tls broker: SASL/PLAIN over TLS" {
-    provide { std.sys.Host, Network.Live } {
+    provide { std.sys.Host, tls.Unaudited, Network.Live } {
         let t = tls_target(9095)?
         let sasl: Option<Sasl> = .Some(Sasl.Plain { username: "alice", password: std.Redacted.new("alice-secret") })
         provide { Kafka.Live(tls_config(t.bootstrap.clone(), trust_from_pem(t.ca)?, sasl)) } {

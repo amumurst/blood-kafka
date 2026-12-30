@@ -56,7 +56,7 @@ layer kafka.TokenSource.File(move path: str): kafka.TokenSource needs { std.sys.
 /// tokens to the connections; `TokenSource.Static(token)` would do for a fixed one.
 priv fn brokers_with_oauth(bootstrap: str) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
     let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
-    provide { kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+    provide { tls.Unaudited, kafka.Network.Live, kafka.TokenSource.File("/var/run/kafka/token"), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
         kafka.Kafka.broker_ids().len()
     }
 }
@@ -78,7 +78,7 @@ priv fn oidc(client_secret: str) -> kafka.OidcConfig {
 /// and keeps each token until 80% of its lifetime has passed.
 priv fn brokers_with_oidc(bootstrap: str, move oidc: kafka.OidcConfig) -> u64 needs { std.sys.Host } fails { kafka.ClientError } {
     let config = try { oauth_over_tls(bootstrap)? } catch { e => fail kafka.ClientError.Config { error: e } }
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}), tls.Unaudited, kafka.Network.Live, kafka.TokenSource.Oidc(move oidc), kafka.Network.Tokens, kafka.Kafka.Live(config) } {
         kafka.Kafka.broker_ids().len()
     }
 }
@@ -111,7 +111,7 @@ priv fn settings() -> (kafka.ProducerConfig, kafka.GroupConfig, kafka.TxnConfig)
 pub fn main() fails { kafka.ClientError } {
     provide { std.sys.Host } {
         let config = try { from_env()? } catch { e => fail kafka.ClientError.Config { error: e } }
-        provide { kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
             examples.say("brokers: ${kafka.Kafka.broker_ids().len()}")
         }
     }

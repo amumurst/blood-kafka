@@ -34,7 +34,7 @@ runs:
     - name: Cache packages and the compiler store
       uses: actions/cache@v4
       with:
-        # Blood 0.0.26 keeps its default store in the user cache, not in the workspace.
+        # Blood keeps its default store in the user cache, not in the workspace.
         path: |
           .blood/pkgs
           ~/.cache/blood
