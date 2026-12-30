@@ -12,7 +12,6 @@ Package {
     ]
     grants: [
         Grant { via: ["kafka", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
-        Grant { via: ["kafka", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]
 }
