@@ -1,0 +1,115 @@
+namespace tls_it
+
+// TLS against tools/tls-broker.sh: SSL on 9094, SASL_SSL on 9095, certificates for `localhost`, through
+// AWS-LC (`tls.awslc`).
+// KAFKA_IT_TLS_CA=<dir>/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test --tag tls
+
+struct TlsTarget {
+    host: str
+    ca: Vec<u8>
+}
+
+/// The broker's host and CA from the environment. Unset, the test fails instead of passing without
+/// checking anything.
+fn tls_target() -> TlsTarget needs { std.sys.Env, std.sys.Fs } fails { kafka.ClientError } {
+    let servers = std.sys.Env.var("KAFKA_IT_TLS_BOOTSTRAP") ?? ""
+    let ca_path = std.sys.Env.var("KAFKA_IT_TLS_CA") ?? ""
+    let ca = if ca_path.is_empty() { [] } else { std.sys.Fs.read(ca_path) ?? [] }
+    let first = servers[0..(servers.find(",") ?? servers.len())].clone()
+    let host = first[0..(first.rfind(":") ?? first.len())].clone()
+    if host.is_empty() || ca.is_empty() {
+        let reason = "KAFKA_IT_TLS_BOOTSTRAP and KAFKA_IT_TLS_CA must name the broker and its CA (unit tests only: blood test --skip-tag it)"
+        let _ = dbg(reason.clone())
+        fail kafka.ClientError.Config { error: kafka.ConfigError { reason } }
+    }
+    TlsTarget { host, ca }
+}
+
+fn tls_config(move bootstrap: str, move roots: tls.TrustStore, move sasl: Option<kafka.Sasl>) -> kafka.ClientConfig {
+    kafka.ClientConfig { bootstrap, client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5), tls: .Some(kafka.TlsConfig { roots }), sasl }
+}
+
+/// The error a refused connection failed with; `.None` if it connected.
+fn refusal(move config: kafka.ClientConfig) -> Option<kafka.ClientError> needs { kafka.Network, std.sys.Clock } {
+    let r = try { provide { kafka.Kafka.Live(config) } { kafka.Kafka.broker_ids() } }
+    r.err()
+}
+
+/// What `refusal` returned, for a failed assertion's message.
+fn refused_with(e: Option<kafka.ClientError>) -> str {
+    match e {
+        .Some(err) => err.show()
+        .None => "a connection"
+    }
+}
+
+@tag("it", "tls")
+test "tls broker: connects over TLS and loads metadata" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live } {
+        let t = tls_target()?
+        let roots = kafka.trust_from_pem(t.ca)?
+        provide { kafka.Kafka.Live(tls_config("${t.host}:9094", roots, .None)) } {
+            assert kafka.Kafka.broker_ids().len() >= 1
+        }
+    }
+}
+
+@tag("it", "tls")
+test "tls broker: produces and consumes over TLS" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live } {
+        let t = tls_target()?
+        let config = tls_config("${t.host}:9094", kafka.trust_from_pem(t.ca)?, .None)
+        provide { kafka.Kafka.Live(config) } {
+            let topic = "it-tls-${std.sys.Clock.now()}"
+            kafka.create_topics([kafka.NewTopic { name: topic.clone(), partitions: .Count(1) }], std.time.seconds(10), .CreateIfMissing)?
+            // A large value spans several TLS records (16 KiB each).
+            let big: Vec<u8> = Vec.filled(100_000, 0x61u8)
+            let p = kafka.Producer.new(kafka.ProducerConfig {})?
+            let sent = try p.send([kafka.ProducerRecord { topic: topic.clone(), value: .Some(big.clone()) }])
+            let written = match move sent {
+                .Ok(meta) => meta
+                .Err(e) => fail e.cause
+            }
+            assert written.len() == 1
+            let consumer = kafka.Consumer.new(kafka.ConsumerConfig {})
+            consumer.assign(topic, .Some([0]), .Offset { offset: written[0].offset })?
+            let got = consumer.poll()?
+            assert got.len() >= 1
+            let size = if got[0].value is .Some(v) { v.len() } else { 0 }
+            std.test.assert_eq("the value's size", size, 100_000u64)
+        }
+    }
+}
+
+@tag("it", "tls")
+test "tls broker: a certificate from an untrusted CA is refused" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live } {
+        let t = tls_target()?
+        let e = refusal(tls_config("${t.host}:9094", tls.TrustStore.new(), .None))
+        std.test.assert_msg(e is .Some(kafka.ClientError.Connection { error: kafka.ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
+    }
+}
+
+@tag("it", "tls")
+test "tls broker: a certificate for another host name is refused" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live } {
+        let t = tls_target()?
+        // The certificate names `localhost`, not the address.
+        let e = refusal(tls_config("127.0.0.1:9094", kafka.trust_from_pem(t.ca)?, .None))
+        std.test.assert_msg(e is .Some(kafka.ClientError.Connection { error: kafka.ConnectionError.Tls { .. } }), "a TLS error, not ${refused_with(e)}")
+    }
+}
+
+@tag("it", "tls")
+test "tls broker: SASL/PLAIN over TLS" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live } {
+        let t = tls_target()?
+        let sasl: Option<kafka.Sasl> = .Some(kafka.Sasl.Plain { username: "alice", password: std.Redacted.new("alice-secret") })
+        provide { kafka.Kafka.Live(tls_config("${t.host}:9095", kafka.trust_from_pem(t.ca)?, sasl)) } {
+            assert kafka.Kafka.broker_ids().len() >= 1
+        }
+        let wrong: Option<kafka.Sasl> = .Some(kafka.Sasl.Plain { username: "alice", password: std.Redacted.new("nope") })
+        let e = refusal(tls_config("${t.host}:9095", kafka.trust_from_pem(t.ca)?, wrong))
+        std.test.assert_msg(e is .Some(kafka.ClientError.Auth { .. }), "an authentication error, not ${refused_with(e)}")
+    }
+}

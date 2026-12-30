@@ -43,7 +43,7 @@ fn it_topics(t: ItTopics) needs { Kafka } fails { ClientError } {
 
 @tag("it", "broker")
 test "broker: produce keyed records lands them on the Java client's partitions" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -80,7 +80,7 @@ fn scenario_keyed_records_land_on_java_partitions(t: ItTopics) needs { Kafka } f
 
 @tag("it", "broker")
 test "broker: producing to a missing topic fails with UnknownTopic after max_block" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -95,7 +95,7 @@ test "broker: producing to a missing topic fails with UnknownTopic after max_blo
 
 @tag("it", "broker")
 test "broker: a consumer reads back what the producer wrote, in partition order" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -143,7 +143,7 @@ fn scenario_consumer_reads_back_in_partition_order(t: ItTopics) needs { Kafka, s
 
 @tag("it", "broker")
 test "broker: Latest starts after existing records, Earliest at the log start" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -200,7 +200,7 @@ fn read_all_values(topic: str, isolation: Isolation, want: u64) -> Vec<str> need
 
 @tag("it", "broker")
 test "broker: read_committed hides aborted transactions, read_uncommitted shows them" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -217,7 +217,7 @@ test "broker: read_committed hides aborted transactions, read_uncommitted shows 
 
 @tag("it", "broker")
 test "broker: a group member owns every partition, commits what it processed, and a successor resumes from the commit" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -281,7 +281,7 @@ fn scenario_group_member_commits_what_it_processed(t: ItTopics) needs { Kafka, s
 
 @tag("it", "broker")
 test "broker: an unfinished lease is fetched again, and stale progress is refused" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -350,7 +350,7 @@ fn scenario_unfinished_lease_fetched_again(t: ItTopics) needs { Kafka, std.sys.C
 // prints each assignment change.
 @tag("it", "java")
 test "broker: shares a group with a Java consumer" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let group = it_env("KAFKA_IT_MIXED_GROUP")?
         let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
         let config = it_config()?
@@ -390,7 +390,7 @@ test "broker: shares a group with a Java consumer" {
 // partitions first; joining moves some to Blood in two rounds without either member giving up the rest.
 @tag("it", "java")
 test "broker: shares a cooperative group with a Java consumer" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let group = it_env("KAFKA_IT_MIXED_COOP_GROUP")?
         let seconds = std.num.parse_u64(std.sys.Env.var("KAFKA_IT_MIXED_SECONDS") ?? "20") ?? 20
         let config = it_config()?
@@ -449,7 +449,7 @@ fn raw_batches(topic: str, partition: i32, offset: i64) -> Vec<kafka.records.Rec
 
 @tag("it", "broker")
 test "broker: an idempotent producer numbers its batches per partition" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -480,7 +480,7 @@ test "broker: an idempotent producer numbers its batches per partition" {
 
 @tag("it", "broker")
 test "broker: a resent idempotent batch is not written twice" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -530,7 +530,7 @@ fn read_partition(topic: str) -> Vec<ConsumerRecord> needs { Kafka } fails { Cli
 
 @tag("it", "broker")
 test "broker: a compacted topic: gaps where records were removed, tombstones kept, and a group reads and commits across them" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?

@@ -1,0 +1,11 @@
+// The TLS integration tests, in a package of their own: they need a real TLS implementation, AWS-LC,
+// which a test may only provide from its package's `deps`, and `kafka` itself stays free of C.
+Package {
+    name: "tls_it"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "kafka", source: .Path { path: "../kafka" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+}

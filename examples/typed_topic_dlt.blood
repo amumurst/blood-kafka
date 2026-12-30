@@ -84,7 +84,7 @@ pub fn consume(want: u64) -> Vec<Order> needs { kafka.Kafka } fails { kafka.Clie
 pub fn main() fails { kafka.ClientError, kafka.SendError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) } {
+        provide { tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live, kafka.Kafka.Live(config) } {
             produce()?
             examples.say("handled ${consume(4)?.len()} orders")
         }

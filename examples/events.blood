@@ -26,7 +26,7 @@ pub fn summary(c: kafka.EventCounts) -> str {
 pub fn main() fails { kafka.ClientError, kafka.SendError } {
     provide { std.sys.Host } {
         let config = kafka.ClientConfig { bootstrap: examples.bootstrap() }
-        provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed } {
+        provide { tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live, kafka.Kafka.Live(config), kafka.Events.Counting, kafka.Kafka.Observed } {
             produce_some("events-example")?
             examples.say(summary(kafka.EventMetrics.counts()))
         }

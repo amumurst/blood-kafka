@@ -12,7 +12,7 @@ fn sasl_config(password: str, use_sasl: bool) -> ClientConfig needs { std.sys.En
 
 @tag("it", "sasl")
 test "sasl broker: PLAIN with the right password connects and loads metadata" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = sasl_config("alice-secret", true)?
         provide { Kafka.Live(config) } {
             assert Kafka.broker_ids().len() == 1
@@ -22,7 +22,7 @@ test "sasl broker: PLAIN with the right password connects and loads metadata" {
 
 @tag("it", "sasl")
 test "sasl broker: a wrong password fails with an authentication error" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let r = connect_with(sasl_config("wrong", true)?)
         match r {
             .Ok(_) => assert false
@@ -33,7 +33,7 @@ test "sasl broker: a wrong password fails with an authentication error" {
 
 @tag("it", "sasl")
 test "sasl broker: connecting without SASL is refused" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let r = connect_with(sasl_config("", false)?)
         match r {
             .Ok(_) => assert false
@@ -61,7 +61,7 @@ fn connect_outcome(r: Result<Vec<kafka.protocol.NodeId>, ClientError>) -> str {
 
 @tag("it", "sasl")
 test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let r256 = connect_with(scram_config(.Sha256, "alice-secret")?)
         std.test.assert_eq_str("SCRAM-SHA-256", connect_outcome(r256), "connected")
         let r512 = connect_with(scram_config(.Sha512, "alice-secret")?)
@@ -71,7 +71,7 @@ test "sasl broker: SCRAM-SHA-256 and SCRAM-SHA-512 connect" {
 
 @tag("it", "sasl")
 test "sasl broker: SCRAM with a wrong password fails with an authentication error" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let r = connect_with(scram_config(.Sha512, "wrong")?)
         match r {
             .Ok(_) => assert false
@@ -94,7 +94,7 @@ fn oauth_it_config() -> ClientConfig needs { std.sys.Env } fails { ClientError }
 
 @tag("it", "sasl")
 test "sasl broker: OAUTHBEARER with an unsigned token and an extension connects" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
         let r = connect_with(oauth_it_config()?)
         std.test.assert_eq_str("OAUTHBEARER", connect_outcome(r), "connected")
     }
@@ -102,7 +102,7 @@ test "sasl broker: OAUTHBEARER with an unsigned token and an extension connects"
 
 @tag("it", "sasl")
 test "sasl broker: an expired OAUTHBEARER token is refused with the broker's status" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, TokenSource.Static(std.Redacted.new(IT_EXPIRED_JWT.clone())), Network.Tokens } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, TokenSource.Static(std.Redacted.new(IT_EXPIRED_JWT.clone())), Network.Tokens } {
         let r = connect_with(oauth_it_config()?)
         match r {
             .Ok(_) => assert false
@@ -113,7 +113,7 @@ test "sasl broker: an expired OAUTHBEARER token is refused with the broker's sta
 
 @tag("it", "sasl")
 test "sasl broker: an OAUTHBEARER connection re-authenticates before its 10 s session ends" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, TokenSource.Static(std.Redacted.new(IT_JWT.clone())), Network.Tokens } {
         let config = oauth_it_config()?
         provide { Kafka.Live(config), Events.Counting, Kafka.Observed } {
             let none: Vec<str> = []
@@ -153,7 +153,7 @@ fn oidc_it_http() -> http.ClientFetchConfig {
 
 @tag("it", "sasl")
 test "sasl broker: OAUTHBEARER with tokens from an OIDC token endpoint connects, Basic and form credentials" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
         let basic = oidc_it_config("blood-it-secret", .SecretBasic)?
         provide { TokenSource.Oidc(basic), Network.Tokens } {
             let r = connect_with(oauth_it_config()?)
@@ -169,7 +169,7 @@ test "sasl broker: OAUTHBEARER with tokens from an OIDC token endpoint connects,
 
 @tag("it", "sasl")
 test "sasl broker: a wrong client secret fails with the token endpoint's invalid_client" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
         let config = oidc_it_config("wrong", .SecretBasic)?
         let direct = try config.fetch_token()
         std.test.assert_msg(direct is .Err(OidcError.Refused { status, error, .. }) && status == 401 && error == "invalid_client", "invalid_client from fetch_token")
@@ -185,7 +185,7 @@ test "sasl broker: a wrong client secret fails with the token endpoint's invalid
 
 @tag("it", "sasl")
 test "sasl broker: a connection with an OIDC token re-authenticates with the cached token" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
+    provide { std.sys.Host, tls.Disabled, Network.Live, http.DnsLookup, http.ClientFetch(oidc_it_http()) } {
         let oidc = oidc_it_config("blood-it-secret", .SecretBasic)?
         provide { TokenSource.Oidc(oidc), Network.Tokens } {
             let config = oauth_it_config()?

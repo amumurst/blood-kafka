@@ -116,7 +116,7 @@ fn it_kafka_major() -> u64 needs { std.sys.Env } {
 
 @tag("it", "broker")
 test "broker: two members on the consumer group protocol, or Unsupported before Kafka 4.0" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let run = std.sys.Env.var("KAFKA_IT_RUN") ?? "0"
         let major = it_kafka_major()
         let config = it_config()?
@@ -149,7 +149,7 @@ test "broker: two members on the consumer group protocol, or Unsupported before 
 // tools/it.sh java starts it on Kafka 4.0 and newer; before 4.0 there is nothing to share.
 @tag("it", "java")
 test "broker: shares a consumer-protocol group with a Java consumer" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let major = std.num.parse_u64(std.text.split(it_env("KAFKA_IT_VERSION")?, ".")[0]) ?? 0
         if major < 4 {
             test_log("Kafka major version $major: no consumer group protocol to share")

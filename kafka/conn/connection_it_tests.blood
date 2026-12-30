@@ -40,7 +40,7 @@ fn handshake(mut c: Connection) -> kafka.protocol.Versions needs { tls.Tls, std.
 
 @tag("it", "broker")
 test "broker: the broker agrees on the newest version of every API both sides speak" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
@@ -71,7 +71,7 @@ test "broker: the broker agrees on the newest version of every API both sides sp
 
 @tag("it", "broker")
 test "broker: an ApiVersions v0 request gets the broker's ranges" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()
@@ -88,7 +88,7 @@ test "broker: an ApiVersions v0 request gets the broker's ranges" {
 
 @tag("it", "broker")
 test "broker: Metadata lists the broker" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let bootstrap = it_bootstrap()?
         let c = Connection.open(bootstrap.0, bootstrap.1, ConnectOptions { client_id: "blood-kafka-it", connect_timeout: std.time.seconds(5) })?
         defer c.close()

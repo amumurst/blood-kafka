@@ -82,7 +82,7 @@ fn fenced_outcome(move p: TransactionalProducer, marker: str) -> str needs { Kaf
 
 @tag("it", "broker")
 test "txn broker: owned transactions hand the producer back after commit and abort" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -115,7 +115,7 @@ fn scenario_owned_transactions_hand_the_producer_back() needs { Kafka, std.sys.C
 
 @tag("it", "broker")
 test "txn broker: a fenced owned transaction takes the producer away" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?
@@ -173,7 +173,7 @@ fn owned_commit_with(move p: TransactionalProducer, mut g: GroupConsumer, move d
 
 @tag("it", "broker")
 test "txn broker: an owned transaction commits the group's progress with it" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             it_topics(it_names())?

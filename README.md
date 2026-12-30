@@ -31,6 +31,7 @@ Package {
         Dep { name: "avro", source: .Git { url: "https://github.com/amumurst/blood-kafka", branch: "main", path: "avro" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["kafka", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
@@ -96,8 +97,8 @@ blood test examples/ -k hello                                   # the memory bro
 blood run examples.hello.main -- localhost:9092                 # a real broker
 ```
 
-`main` provides the services a real program uses: `std.sys.Host` for sockets and the clock, `tls.Unaudited` for the
-TLS implementation, `kafka.Network.Live` for TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
+`main` provides the services a real program uses: `std.sys.Host` for sockets and the clock, `tls.awslc.Sys` and
+`tls.awslc.Live` for TLS (AWS-LC), `kafka.Network.Live` for TCP and TLS, and `kafka.Kafka.Live(config)` for the cluster.
 
 ## Features
 

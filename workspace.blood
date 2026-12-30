@@ -1,5 +1,5 @@
 Workspace {
-    members: ["kafka", "avro", "kafka_avro", "avro_avsc", "avsc", "examples"]
+    members: ["kafka", "avro", "kafka_avro", "avro_avsc", "avsc", "examples", "tls_it"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]

@@ -97,7 +97,7 @@ priv fn transport_error(op: str, e: tls.Error) -> ConnectionError {
     match e {
         .Io { fault } => io_error(op, fault)
         .Cert { .. } | .Alert { .. } | .Protocol { .. } | .Truncated { .. } => ConnectionError.Tls { reason: "$op: ${std.text.show(e)}" }
-        .Disabled => ConnectionError.Tls { reason: "$op: TLS is disabled: provide tls.Unaudited or tls.awslc.Live, not tls.Disabled" }
+        .Disabled => ConnectionError.Tls { reason: "$op: TLS is disabled: provide a TLS implementation such as tls.awslc.Live, not tls.Disabled" }
     }
 }
 

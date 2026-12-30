@@ -160,7 +160,8 @@ scala tools/oidc-token-endpoint.scala -- 8090 &
 KAFKA_IT_SASL_BOOTSTRAP=localhost:9093 KAFKA_IT_OIDC_ENDPOINT=http://127.0.0.1:8090/token blood test --tag sasl
 
 # tls: a test CA and a certificate for localhost in DIR; SSL on 9094, SASL_SSL on 9095. On macOS keep DIR
-# under your home directory: the podman VM doesn't share /tmp.
+# under your home directory: the podman VM doesn't share /tmp. These tests live in tls_it/, a package of their own that
+# depends on AWS-LC (tls.awslc), so kafka itself needs no C; every other test provides tls.Disabled.
 tools/tls-broker.sh ~/kafka-tls
 KAFKA_IT_TLS_CA=~/kafka-tls/ca.pem KAFKA_IT_TLS_BOOTSTRAP=localhost:9094 blood test --tag tls
 

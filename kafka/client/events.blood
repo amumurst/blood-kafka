@@ -3,7 +3,7 @@
 /// service, and only when the cluster is provided with the `Kafka.Observed` wrapper on top:
 ///
 /// ```blood
-/// provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }), kafka.Events.Logging, kafka.Kafka.Observed } {
+/// provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live, kafka.Kafka.Live(kafka.ClientConfig { bootstrap: "localhost:9092" }), kafka.Events.Logging, kafka.Kafka.Observed } {
 ///     let p = kafka.Producer.new(kafka.ProducerConfig {})?
 ///     let _ = p.send([kafka.ProducerRecord { topic: "orders", value: .Some(std.bytes.of_str("o-1")) }])?
 /// }

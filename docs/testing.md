@@ -1,7 +1,7 @@
 # Testing without a broker
 
 `Kafka.Live` reaches brokers only through the `Network` service. `Network.Live` is TCP/TLS; an application provides it
-next to the host services: `provide { std.sys.Host, tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config) }`. Tests provide
+next to the host services: `provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live, kafka.Kafka.Live(config) }`. Tests provide
 `kafka.Network.Memory` instead, an in-process broker (one node unless a test adds more), under the same `Kafka.Live`,
 pointed at `kafka.memory_bootstrap()`. With it and the std test clock, code that needs `kafka.Kafka` runs without
 sockets or containers, deterministically. `Network.Memory` needs only the clock. Randomness comes through

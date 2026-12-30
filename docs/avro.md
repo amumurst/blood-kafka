@@ -59,7 +59,7 @@ Wiring both services is one `provide`:
 <!-- from: examples/avro_registry.blood#wiring -->
 ```blood
 let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }   // HTTPS to public hosts only, by default
-provide { tls.Unaudited, kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
+provide { tls.awslc.Sys, tls.awslc.Live, kafka.Network.Live, kafka.Kafka.Live(config), http.DnsLookup, http.ClientFetch(local), kafka.avro.Registry.Live(url) } {
     produce()?
     examples.say("read ${read_back()?.len()} orders")
 }
@@ -119,14 +119,14 @@ lookups by subject, schema text and options, so each is asked for once; the late
 ## Registry auth
 
 Credentials go on the HTTP client, as layers under `Registry.Live`. Basic auth, Confluent's
-`basic.auth.credentials.source=USER_INFO` with `basic.auth.user.info=user:password`:
+`basic.auth.credentials.source=USER_INFO` with `basic.auth.user.info=user:password` (`http.ClientFetch` needs `tls.Tls`, which
+`main` provides, such as `tls.awslc.Sys, tls.awslc.Live`):
 
 <!-- from: examples/docs/avro.blood#auth -->
 ```blood
 let user = std.sys.Env.var("REGISTRY_USER") ?? ""
 let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
 provide {
-    tls.Unaudited,
     http.DnsLookup,
     http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
     http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),

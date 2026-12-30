@@ -69,7 +69,7 @@ test "memory configs: a broker's own config and the cluster-wide default, set an
 
 @tag("it", "broker")
 test "broker: a topic's configs set at creation, changed, reset, appended to and subtracted from" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             scenario_topic_configs(it_named("it-configs"))?
@@ -79,7 +79,7 @@ test "broker: a topic's configs set at creation, changed, reset, appended to and
 
 @tag("it", "broker")
 test "broker: a broker's own config and the cluster-wide default, set and reset" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             scenario_broker_configs(it_named("it-broker-configs"))?
@@ -89,7 +89,7 @@ test "broker: a broker's own config and the cluster-wide default, set and reset"
 
 @tag("it", "broker")
 test "broker: partitions added to a topic, validated, refused when the count doesn't grow" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             scenario_create_partitions(it_named("it-grow"))?
@@ -99,7 +99,7 @@ test "broker: partitions added to a topic, validated, refused when the count doe
 
 @tag("it", "broker")
 test "broker: a group listed, described, its offsets reset and deleted, and the group deleted once its member left" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             let topic = it_named("it-group-admin")
@@ -112,7 +112,7 @@ test "broker: a group listed, described, its offsets reset and deleted, and the 
 
 @tag("it", "broker")
 test "broker: without an authorizer, ACL calls are SECURITY_DISABLED" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let config = it_config()?
         provide { Kafka.Live(config) } {
             let described = try describe_acls(AclFilter {})
@@ -124,7 +124,7 @@ test "broker: without an authorizer, ACL calls are SECURITY_DISABLED" {
 
 @tag("it", "acl")
 test "acl: ACLs created, described by resource, pattern, principal and operation, and deleted" {
-    provide { std.sys.Host, tls.Unaudited, Network.Live } {
+    provide { std.sys.Host, tls.Disabled, Network.Live } {
         let servers = it_env("KAFKA_IT_ACL_BOOTSTRAP")?
         provide { Kafka.Live(ClientConfig { bootstrap: servers, client_id: "blood-kafka-it" }) } {
             scenario_acls(it_named("acl"))?

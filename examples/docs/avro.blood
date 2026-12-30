@@ -108,13 +108,12 @@ priv fn modes() needs { kafka.avro.Registry } fails { kafka.avro.RegistryError }
 }
 
 /// A writer that looks its schema up in a registry that wants basic auth.
-priv fn with_auth() needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env } fails { kafka.avro.RegistryError } {
+priv fn with_auth() needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, tls.Tls } fails { kafka.avro.RegistryError } {
     let orders = orders()
     // snippet: auth
     let user = std.sys.Env.var("REGISTRY_USER") ?? ""
     let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
     provide {
-        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig {}),     // HTTPS to public addresses only, by default
         http.Client.DefaultHeader("Authorization", kafka.avro.basic_auth(user, password)),
